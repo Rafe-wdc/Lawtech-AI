@@ -35,10 +35,26 @@ _MIN_SCORE = 10.0
 # Shared helpers
 # ================================================================
 
+def _dedupe_key(src: dict, es_id: str) -> tuple:
+    """Same judgment, same key. The index holds exact copies of some
+    judgments under different ids (one Bombay HC order three times in one
+    top-10, 2026-11-10), which crowd real results out of the slots."""
+    pet = src.get("petitioner_names") or []
+    pet = pet[0] if isinstance(pet, list) and pet else pet
+    parts = (str(src.get("court_name") or "").lower(), str(src.get("case_number") or ""),
+             str(src.get("judgment_date") or ""), str(pet or "").lower())
+    return parts if any(parts) else ("id", es_id)
+
+
 def _format_hits(hits: list[dict]) -> list[dict]:
-    """Convert raw ES hits to standardized format with all metadata."""
-    return [
-        {
+    """Convert raw ES hits to standardized format with all metadata, one per judgment."""
+    out, seen = [], set()
+    for h in hits:
+        key = _dedupe_key(h["_source"], h.get("_id", ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
             "content": h["_source"]["page_content"],
             "source": h["_source"].get("source", "unknown"),
             "court_name": h["_source"].get("court_name", ""),
@@ -54,9 +70,8 @@ def _format_hits(hits: list[dict]) -> list[dict]:
             "bench_judge_names": h["_source"].get("bench_judge_names", ""),
             "judgment_date": h["_source"].get("judgment_date"),
             "score": h["_score"],
-        }
-        for h in hits
-    ]
+        })
+    return out
 
 
 def _has_good_results(hits: list[dict], min_hits: int = _MIN_GOOD_HITS) -> bool:
@@ -66,11 +81,52 @@ def _has_good_results(hits: list[dict], min_hits: int = _MIN_GOOD_HITS) -> bool:
     return (hits[0].get("score", 0) or 0) >= _MIN_SCORE
 
 
+# Supreme Court judgments do not belong to the High Court agent.
+#
+# Measured 2026-11-13: the `judgements` index holds ~3,900 documents with
+# court_name "supreme court" that are whole judgments (median 32k chars, p90
+# 125k, max 231k), while High Court entries are ~2k-char chunks. They out-score
+# the chunks on any topical query, so the agent's generate call carried 176k
+# and 792k input tokens on two probe questions (~6k each in September) — the
+# single largest token and latency cost in the product, and billed against the
+# user's plan. The Supreme Court agent searches its own index for the same
+# documents, so nothing is lost by leaving them out here. Explicit kill switch
+# for rollback: HC_SEARCH_INCLUDE_SUPREME_COURT=1.
+_SUPREME_COURT_LABEL = "supreme court"
+
+
+def _supreme_court_excluded() -> bool:
+    import os
+    return os.getenv("HC_SEARCH_INCLUDE_SUPREME_COURT", "").strip().lower() not in ("1", "true", "yes", "on")
+
+
+def _without_supreme_court(body: dict) -> dict:
+    """Return `body` with a `must_not` on the Supreme Court label added to its
+    top-level bool query (wrapping a non-bool query). The input is not
+    mutated. A no-op when the kill switch is set."""
+    if not _supreme_court_excluded():
+        return body
+    clause = {"match_phrase": {"court_name": _SUPREME_COURT_LABEL}}
+    query = body.get("query")
+    if isinstance(query, dict) and isinstance(query.get("bool"), dict):
+        bool_q = dict(query["bool"])
+        must_not = list(bool_q.get("must_not") or [])
+        if clause not in must_not:
+            must_not.append(clause)
+        bool_q["must_not"] = must_not
+        new_query = {"bool": bool_q}
+    elif query is None:
+        new_query = {"bool": {"must_not": [clause]}}
+    else:
+        new_query = {"bool": {"must": [query], "must_not": [clause]}}
+    return {**body, "query": new_query}
+
+
 def _es_search(body: dict, timeout: int = 30) -> list[dict]:
     """Execute ES search on judgment index and return formatted hits."""
     es = get_es_client()
     resp = es.search(
-        index=INDEX, body=body, request_timeout=timeout,
+        index=INDEX, body=_without_supreme_court(body), request_timeout=timeout,
     )
     return resp["hits"]["hits"]
 
@@ -452,6 +508,42 @@ def search_by_legal_provision(
 # Smart Multi-Strategy Search
 # ================================================================
 
+_SECTION_PHRASE_MAX = 40
+
+
+def search_by_section_phrase(
+    section: str, query: str = "", court: str | None = None,
+) -> tuple[list[dict], bool]:
+    """Judgments whose text names `section` exactly ("154B-29", "13(1)(ia)").
+
+    Returns (hits, complete): complete is True when every matching judgment
+    fits in one result page, i.e. the database holds few enough that this is
+    all of them. The query words only rank; the phrase decides membership.
+    """
+    from core.section_cases import phrase_variants
+    phrase = {"bool": {"should": [{"match_phrase": {"page_content": p}}
+                                  for p in phrase_variants(section)],
+                       "minimum_should_match": 1}}
+    filters = [phrase]
+    if court:
+        filters.append({"match_phrase": {"court_name": court.lower()}})
+    should = [{"match": {"page_content": {"query": query, "boost": 3}}}] if query else []
+    es = get_es_client()
+    # Count first (cheap, no documents); fetch only when the set is small.
+    # Fetching 40 full judgments for a common section and then discarding
+    # them added ~25 s to "498A" questions.
+    probe = es.search(index=INDEX, request_timeout=10, body={
+        "size": 0, "track_total_hits": _SECTION_PHRASE_MAX + 1,
+        "query": {"bool": {"filter": filters}}})
+    total = (probe["hits"].get("total") or {}).get("value", 0)
+    if not total or total > _SECTION_PHRASE_MAX:
+        return [], False
+    resp = es.search(index=INDEX, request_timeout=10, body={
+        "size": _SECTION_PHRASE_MAX,
+        "query": {"bool": {"filter": filters, "should": should}}})
+    return _format_hits(resp["hits"]["hits"]), True
+
+
 def smart_judgment_search(
     query: str,
     petitioner: str = "",
@@ -566,6 +658,28 @@ def smart_judgment_search(
             }
 
     # --- Strategy 4: Case type specialized search ---
+    # A distinctive section ("154B-29", "498A", "13(1)(ia)") searched as an
+    # exact phrase. Used only when the database holds few enough judgments
+    # naming it that one page is all of them; otherwise the strategies below
+    # run as before. The loose word match below returned general
+    # co-operative cases for "154B-29" and missed judgments that name it.
+    from core.section_cases import section_in
+    _sec = section_in(query) or section_in(lexical_query or "")
+    if _sec:
+        strategies_tried.append("section_phrase")
+        try:
+            results, complete = search_by_section_phrase(_sec.section, lexical_query or query, court)
+        except Exception as e:
+            log.warning("section phrase search failed", section=_sec.section, error=str(e)[:120])
+            results, complete = [], False
+        if results and complete:
+            log.info("section phrase match", section=_sec.section, hits=len(results))
+            return {
+                "hits": results,
+                "strategy_used": "section_phrase",
+                "strategies_tried": strategies_tried,
+            }
+
     case_type = detect_case_type(query)
     if case_type:
         strategies_tried.append(f"case_type:{case_type}")

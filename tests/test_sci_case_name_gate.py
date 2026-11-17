@@ -94,7 +94,8 @@ def test_unknown_petitioner_is_absent(monkeypatch):
     es = _ES([], [], [])
     monkeypatch.setattr("core.clients.get_es_client", lambda: es)
     assert sj._party_in_sci_index("Korshi Virpar Dadhlia Shah", "State of Maharashtra and ors") == (False, [])
-    assert "full_text" in str(es.bodies[-1])      # the text check ran and found nothing
+    assert any("full_text" in str(b) for b in es.bodies)   # the text check ran and found nothing
+    assert "fuzziness" in str(es.bodies[-1])                # then the spelling-variant check
 
 
 def test_gate_falls_back_to_respondent_when_petitioner_is_the_state(monkeypatch):
@@ -312,6 +313,236 @@ def test_node_checks_judgements_index_before_answering_not_found():
     assert src.index("_sc_judgment_in_judgements_index") < src.index("_cited_only = _lookup")
     assert "react_query = query + _hc_index_directive(_in_hc_index)" in src
     assert "sources.insert(0, SourceMetadata(" in src
+
+
+# --- request words around the title (prod 2026-11-17) ----------------------
+# "Give me the PDF of State of Maharashtra v. Sitaram Popat Vetal" answered
+# "No matching Supreme Court case found" for a judgment the index holds: the
+# petitioner was read as "PDF of State of Maharashtra".
+
+@pytest.mark.parametrize("q", [
+    "State of Maharashtra v. Sitaram Popat Vetal, (2004) 7 SCC 521",
+    "Give me the PDF of State of Maharashtra v. Sitaram Popat Vetal, (2004) 7 SCC 521",
+    "pdf of State of Maharashtra v. Sitaram Popat Vetal",
+    "share the judgment copy of State of Maharashtra v. Sitaram Popat Vetal",
+    "full text of State of Maharashtra vs Sitaram Popat Vetal",
+    "download State of Maharashtra v. Sitaram Popat Vetal",
+    "I need the pdf of State of Maharashtra v. Sitaram Popat Vetal",
+    "Can you send me State of Maharashtra v. Sitaram Popat Vetal judgment",
+    "kindly provide State of Maharashtra v. Sitaram Popat Vetal",
+    "is State of Maharashtra v. Sitaram Popat Vetal available",
+    "what was held in State of Maharashtra v. Sitaram Popat Vetal",
+    "State of Maharashtra v. Sitaram Popat Vetal full text",
+    "State of Maharashtra v. Sitaram Popat Vetal pdf link",
+])
+def test_request_words_are_not_part_of_the_party_name(q):
+    assert sj._case_name_lookup(q) == ("State of Maharashtra", "Sitaram Popat Vetal")
+    # the State petitioner is recognised, so the gate keys on the private party
+    assert sj._gate_parties(*sj._case_name_lookup(q)) == (["sitaram", "popat", "vetal"],
+                                                           "State of Maharashtra", "maharashtra")
+
+
+@pytest.mark.parametrize("q,pet,resp", [
+    ("Give me the PDF of Arnesh Kumar v. State of Bihar", "Arnesh Kumar", "State of Bihar"),
+    ("judgment copy of Laxman B. Kamble vs MHADA and ors.", "Laxman B. Kamble", "MHADA and ors"),
+    ("Arnesh Kumar v. State of Bihar pdf", "Arnesh Kumar", "State of Bihar"),
+])
+def test_request_words_with_private_petitioners(q, pet, resp):
+    assert sj._case_name_lookup(q) == (pet, resp)
+
+
+def test_gate_rank_orders_verdicts():
+    assert sj._GATE_RANK[True] > sj._GATE_RANK[None] > sj._GATE_RANK["cited"] > sj._GATE_RANK[False]
+
+
+def _run_node_until_research(monkeypatch, state, verdicts):
+    """Run the node with the gate scripted per (petitioner, respondent); stop
+    at the LLM build. Returns (result, gate calls)."""
+    import asyncio
+    calls = []
+
+    def gate(pet, resp):
+        calls.append((pet, resp))
+        return verdicts.get((pet, resp), (False, []))
+
+    class _Stop(Exception):
+        pass
+
+    def stop(**kw):
+        raise _Stop("research started")
+
+    monkeypatch.setattr(sj, "_party_in_sci_index", gate)
+    monkeypatch.setattr(sj, "_sc_judgment_in_judgements_index", lambda *a: None)
+    monkeypatch.setattr(sj, "get_gemini_flash_full", stop)
+    monkeypatch.setattr(sj, "progress", lambda *a, **k: None)
+    monkeypatch.setattr("core.metrics.record_agent_error", lambda *a, **k: None, raising=False)
+    out = asyncio.run(sj.sci_judgment_node(state))
+    return out["agent_results"]["SCI_Judgment"], calls
+
+
+def test_rewritten_query_rescues_a_title_the_users_sentence_garbled(monkeypatch):
+    # Hinglish "bhejo" (send) is not a known request word: the user's sentence
+    # reads the petitioner as "Bhejo State of Maharashtra"; the orchestrator's
+    # rewrite names the case cleanly and the index holds it -> research runs.
+    state = {"original_query": "Bhejo State of Maharashtra v. Sitaram Popat Vetal",
+             "agent_queries": {"SCI_Judgment": "State of Maharashtra v. Sitaram Popat Vetal judgment"}}
+    result, calls = _run_node_until_research(monkeypatch, state, {
+        ("State of Maharashtra", "Sitaram Popat Vetal"): (True, []),
+    })
+    assert calls == [("Bhejo State of Maharashtra", "Sitaram Popat Vetal"),
+                     ("State of Maharashtra", "Sitaram Popat Vetal")]
+    assert "No Supreme Court judgment titled" not in (result.content or "")
+
+
+def test_absent_title_still_short_circuits_after_both_readings(monkeypatch):
+    state = {"original_query": "Bhejo Korshi Virpar Shah vs State of Maharashtra",
+             "agent_queries": {"SCI_Judgment": "Korshi Virpar Shah vs State of Maharashtra judgment"}}
+    result, calls = _run_node_until_research(monkeypatch, state, {})
+    assert len(calls) == 2
+    assert "No Supreme Court judgment titled" in result.content and result.tokens_consumed == 0
+
+
+def test_present_title_needs_no_second_reading(monkeypatch):
+    state = {"original_query": "Give me the PDF of State of Maharashtra v. Sitaram Popat Vetal",
+             "agent_queries": {"SCI_Judgment": "Sitaram Popat Vetal v. State judgment"}}
+    _result, calls = _run_node_until_research(monkeypatch, state, {
+        ("State of Maharashtra", "Sitaram Popat Vetal"): (True, []),
+    })
+    assert calls == [("State of Maharashtra", "Sitaram Popat Vetal")]
+
+
+# --- titles written in full vs the index's abbreviations (2026-11-17) --------
+# 3,000 titles spelt by another source: 22% of those the index holds were
+# gated because one petitioner word was abbreviated in `parties`.
+
+@pytest.mark.parametrize("name,tokens", [
+    ("New India Assurance Company Limited", ["new", "assurance"]),          # NEW INDIA ASSURANCE CO. LTD.
+    ("Messrs Maharashtra State Seeds Corporation Limited", ["maharashtra", "seeds"]),  # M/S. ... CORPN. LTD.
+    ("Shrimati Dayawati", ["dayawati"]),                                     # SMT. DAYAWATI
+    ("Maniben Wife Of Danabhai Tulshibai Maheria", ["maniben", "danabhai", "tulshibai", "maheria"]),  # W/O
+    ("Indian Hume Pipe Company Limited", ["indian", "hume", "pipe"]),
+])
+def test_generic_words_the_index_abbreviates_are_not_matched(name, tokens):
+    assert sj._significant_party_tokens(name) == tokens
+
+
+@pytest.mark.parametrize("q,pet,resp", [
+    ("Sri Marthanda Varma (Deceased) through LRS. and Others v. State of Kerala and Others",
+     "Sri Marthanda Varma", "State of Kerala and Others"),
+    ("I need the pdf of Suresh Chandra(deceased) Thr. Lrs v. Parasram", "Suresh Chandra", "Parasram"),
+    ("Raja Ram Kumar Bhargava (Dead) By Lrs. v. Union of India", "Raja Ram Kumar Bhargava", "Union of India"),
+    ("Kantilal And Others Et Cetera v. Shantilal And Others Et Cetera", "Kantilal", "Shantilal And Others Et Cetera"),
+    ("Prithi Nath Singh and Others v. Suraj Ahir and Others", "Prithi Nath Singh", "Suraj Ahir and Others"),
+    ("Mandakini Diwan And Another v. The High Court Of Chhattisgarh And Others",
+     "Mandakini Diwan", "The High Court Of Chhattisgarh"),
+    ("State (nct Of Delhi) v. Ahmed Jaan Criminal Appeal No. 1262 of 2008", "State (nct Of Delhi)", "Ahmed Jaan"),
+])
+def test_party_furniture_is_not_part_of_the_name(q, pet, resp):
+    got_pet, got_resp = sj._case_name_lookup(q)
+    assert got_pet == pet and got_resp.startswith(resp)
+
+
+def test_high_court_respondent_is_a_public_party_keyed_on_its_state():
+    assert sj._gate_parties("Mandakini Diwan", "The High Court Of Chhattisgarh And Others") == (
+        ["mandakini", "diwan"], "The High Court Of Chhattisgarh And Others", "chhattisgarh")
+    assert sj._other_party_is_government("MANDAKINI DIWAN VS THE HIGH COURT OF CHHATTISGARH",
+                                         ["mandakini", "diwan"]) is True
+
+
+@pytest.mark.parametrize("parties,pet,key,govt,expected", [
+    ("NEW INDIA ASSURANCE CO. LTD. VS C. PADMA", ["new", "assurance"], "padma", False, True),
+    ("GOVERNING COUNCIL OF KIDWAI M.INSTT. VS DR. PANDURANG GODWAL", ["kidwai"], "pandurang", False, True),
+    ("SUNIL KUMAR VS STATE OF BIHAR", ["ram", "kumar"], "bihar", True, False),   # cites, is not, Ram Kumar
+    ("DASHRATH RUPSINGH RATHOD VS STATE OF MAHARASHTRA", ["bhaskaran"], "sankaran", False, False),
+    ("R.S.SHARMA VS UNION OF INDIA", ["sharma"], None, True, True),
+    ("R.S.SHARMA VS AJAY KUMAR", ["sharma"], None, True, False),
+    ("ANIL KUMAR VITTHAL SHETE AND ORS. VS STATE OF MAHARASHTRA", ["anil", "kumar", "vitihal", "shete"], "maharashtra", True, True),
+])
+def test_parties_match_title(parties, pet, key, govt, expected):
+    assert sj._parties_match_title(parties, pet, key, govt) is expected
+
+
+def test_text_hit_that_is_the_judgment_itself_counts_as_present(monkeypatch):
+    # parties word-match fails (glued "C.PADMA"), but the judgment's own text
+    # carries the title and its record names the same sides.
+    es = _ES([], [], [], [], ["NEW INDIA ASSURANCE CO.LTD. VS C.PADMA"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("New India Assurance Company Limited", "C. Padma and Another") == (True, [])
+    assert "full_text" in str(es.bodies[-1])
+
+
+def test_cause_title_with_names_far_apart_counts_as_present(monkeypatch):
+    # slop 4 finds nothing; the cause title (slop 15) is the judgment itself
+    es = _ES([], [], [], [], [], ["NEW INDIA ASSURANCE CO.LTD. VS C.PADMA"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("New India Assurance Company Limited", "C. Padma") == (True, [])
+    assert es.bodies[-1]["query"]["match_phrase"]["full_text"]["slop"] == 15
+
+
+@pytest.mark.parametrize("a,b,expected", [
+    ("pralhad", "prahlad", True), ("agarwal", "agrawal", True), ("suarana", "surana", True),
+    ("messhram", "meshram", True), ("sarabjit", "sarbjit", True), ("cooper", "copper", True),
+    ("sharma", "verma", False), ("kumar", "kumari", True), ("ram", "raj", False),
+    ("bhaskaran", "bhaskar", False), ("singh", "sing", False),
+])
+def test_near_spelling(a, b, expected):
+    assert sj._near(a, b) is expected
+
+
+def test_spelling_variant_of_the_title_counts_as_present(monkeypatch):
+    # every exact check misses; the fuzzy parties match is verified word by word
+    # stage 1, stage 2, glued, glued+key, text (slop 4), cause title (slop 15),
+    # petitioner-only text, then the fuzzy parties match
+    es = _ES([], [], [], [], [], [], [], ["KEDAR NATH MOTANI AND OTHERS VS PRAHLAD RAI AND OTHERS"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("Kedar Nath Motani", "Pralhad Rai and others") == (True, [])
+    assert "fuzziness" in str(es.bodies[-1])
+
+
+def test_fuzzy_hit_naming_a_different_person_is_rejected(monkeypatch):
+    es = _ES([], [], [], [], [], [], [], ["KEDAR NATH MOTANI VS SURAJ RAI"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("Kedar Nath Motani", "Pralhad Rai and others")[0] is False
+
+
+@pytest.mark.parametrize("q,pet,resp", [
+    ("Rattan Lal And Others Etcetera v. State Of Haryana And Others", "Rattan Lal", "State Of Haryana"),
+    ("Padmasinghji Bajirao Patil And Others Et Cetara Et Cetara v. State Of Maharashtra",
+     "Padmasinghji Bajirao Patil", "State Of Maharashtra"),
+    ("Consolidated Coffee Limited And Other Parties v. Coffee Board", "Consolidated Coffee", "Coffee Board"),
+    ("Panipat Woollen And General Mills Company Limited And Another v. Union Of India",
+     "Panipat Woollen And General Mills", "Union Of India"),
+    ("Messrs Michigan Rubber (india) Pvt. Ltd. v. The State Of Karnataka", "Messrs Michigan Rubber (india)",
+     "The State Of Karnataka"),
+    ("State of Tamil Nadu v. Ravi alias Nehru", "State of Tamil Nadu", "Ravi"),
+    ("Suresh Kumar Through General Power Of Attorney v. Anil Kakaria And Others", "Suresh Kumar", "Anil Kakaria"),
+    ("State Of Orissa v. Messrs Dinabandhu Sahu And Sons Civil Appeal No. 12 of 1970",
+     "State Of Orissa", "Messrs Dinabandhu Sahu And Sons"),
+])
+def test_more_party_furniture(q, pet, resp):
+    got_pet, got_resp = sj._case_name_lookup(q)
+    assert got_pet == pet and got_resp.startswith(resp)
+
+
+def test_state_bank_is_not_the_state():
+    # keyed on the bank, not swapped onto "Krishnappa v. <any State>"
+    assert sj._gate_parties("State Bank Of Mysore", "M.C. Krishnappa") == (
+        ["bank", "mysore"], "M.C. Krishnappa", "krishnappa")
+    assert sj._other_party_is_government("M.C. KRISHNAPPA VS STATE BANK OF MYSORE", ["krishnappa"]) is False
+    assert sj._other_party_is_government("M.C. KRISHNAPPA VS STATE OF KARNATAKA", ["krishnappa"]) is True
+    assert sj._GOVT_PARTY_RE.match("State of Kerala") and sj._GOVT_PARTY_RE.match("The State")
+    assert sj._GOVT_PARTY_RE.match("State (NCT of Delhi)") and not sj._GOVT_PARTY_RE.match("State Transport Corporation")
+
+
+def test_proceeding_words_before_the_title_keep_the_title():
+    assert sj._case_name_lookup("civil appeals decided in Arnesh Kumar v. State of Bihar") == (
+        "Arnesh Kumar", "State of Bihar")
+
+
+def test_a_citing_judgment_is_still_cited_only(monkeypatch):
+    es = _ES([], [], [], [], ["SUNIL KUMAR VS STATE OF BIHAR"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("Ram Kumar", "State of Bihar") == ("cited", [])
 
 
 def test_no_forced_topic_search_when_the_judgment_text_was_supplied():

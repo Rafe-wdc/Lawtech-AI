@@ -1705,17 +1705,22 @@ async def chat_with_files(
                             force_ocr=bool(force_ocr),
                             batch_id=_batch_id,
                             page_counts=page_counts,
+                            # So the page-by-page OCR of scanned pages
+                            # stops inside the envelope below and reports
+                            # what it could not read, instead of the whole
+                            # upload being dropped at the timeout.
+                            time_budget_s=_FILE_PROC_TOTAL_TIMEOUT,
                         )
                     finally:
                         _fp_events.put_nowait(_FP_SENTINEL)
 
-                _fp_task = asyncio.create_task(_run_fp())
                 # Wall-clock envelope on the whole file-processing phase.
                 # Per-file inner timeouts (60–180s each) don't bound the
                 # aggregate; 30 files hitting their ceiling serially can
                 # blow past the outer 300s SSE envelope with no user
                 # signal. 240s here leaves 60s for the graph phase.
                 _FILE_PROC_TOTAL_TIMEOUT = 240.0
+                _fp_task = asyncio.create_task(_run_fp())
                 _fp_start = time.time()
                 try:
                     while True:

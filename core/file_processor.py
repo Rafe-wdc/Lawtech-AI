@@ -23,7 +23,7 @@ import shutil
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _futures_wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -70,6 +70,25 @@ VISION_DPI = VISION_DPI_LOW      # default; _vision_ocr_pdf may escalate
 # Throughput is still handled by VISION_MAX_CONCURRENT parallel calls.
 VISION_BATCH_SIZE = 1
 VISION_MAX_CONCURRENT = 4       # max parallel OCR batch calls
+# Parallel calls for the page-by-page path (`_vision_ocr_pdf_pages`). Each
+# call carries one page, so it can run wider than the whole-file batches.
+# Measured 2026-11-20 on a 390-page writ petition: 108 scanned pages took
+# 218 s at 4 calls and 67 s at 12, with no rate-limit errors.
+VISION_PAGE_MAX_CONCURRENT = int(os.environ.get("OCR_PAGE_CONCURRENCY", "12"))
+# Left for embedding + bookkeeping after the page-by-page OCR when the
+# caller gave `process_files` a time budget (CHROMA_STORE_TIMEOUT_S + slack).
+_POST_OCR_RESERVE_S = 40.0
+# The page-by-page OCR always gets at least this long, however little of
+# the caller's budget is left.
+_PAGE_OCR_MIN_BUDGET_S = 20.0
+# Written in place of a scanned page that could not be read, so the agents
+# know the page exists and say so instead of answering as if the file ended.
+UNREAD_PAGE_NOTE = "[This scanned page could not be read.]"
+# A page with NO text at all is read when an image covers this much of it.
+# Lower than `_SCANNER_LAYER_MIN_COVERAGE`: there is no layer to lose, and a
+# scan cropped to its margins measured 0.71 on the same writ petition. A
+# letterhead logo or a signature on an otherwise empty sheet stays below it.
+_UNREAD_PAGE_MIN_COVERAGE = 0.25
 OCR_CACHE_DIR = os.path.join(CHROMA_STORE_ROOT, ".ocr_cache")
 
 # Bump when the OCR prompt or model changes so pre-existing cache entries
@@ -873,6 +892,40 @@ def _detect_junk_ocr_layer(
     }
 
 
+def _detect_unread_scanned_pages(
+    per_page_texts: list[str], per_page_coverage: list[float],
+) -> list[int]:
+    """Scanned pages of a text-bearing PDF that have no usable text layer.
+
+    A court bundle mixes typed pages with scans. PyMuPDF returns "" (or a
+    page number and a stamp) for a scan nobody ran OCR on, and because the
+    file as a whole has text, the scanned-PDF branch never ran: on a
+    390-page writ petition 109 pages were invisible to every agent, with no
+    warning (2026-11-20).
+
+    Returned, 0-indexed:
+      - pages with no text at all and an image over at least
+        `_UNREAD_PAGE_MIN_COVERAGE` of the page, and
+      - pages that are a placed raster image (coverage >=
+        `_SCANNER_LAYER_MIN_COVERAGE`) with fewer than
+        `_SCANNER_LAYER_MIN_TOKENS` tokens of text. That is exactly the set
+        `_detect_junk_ocr_layer` cannot judge, so every image-backed page
+        is either scored there or re-read here.
+    A page with no image behind it (a blank or a typed page) is never
+    returned.
+    """
+    out: list[int] = []
+    for i, ptext in enumerate(per_page_texts):
+        cov = per_page_coverage[i] if i < len(per_page_coverage) else 0.0
+        tokens = len((ptext or "").split())
+        if tokens == 0:
+            if cov >= _UNREAD_PAGE_MIN_COVERAGE:
+                out.append(i)
+        elif cov >= _SCANNER_LAYER_MIN_COVERAGE and tokens < _SCANNER_LAYER_MIN_TOKENS:
+            out.append(i)
+    return out
+
+
 def _extract_pdf_text(file_path: str) -> tuple[str, int]:
     """Extract text from PDF with PyMuPDF. Returns (text, page_count)."""
     import fitz
@@ -1521,6 +1574,8 @@ def _vision_ocr_pdf_pages(
     file_path: str, pages: list[int],
     emit: Optional[Callable[[dict], None]] = None,
     file_name: str = "",
+    budget_s: Optional[float] = None,
+    failed: Optional[set] = None,
 ) -> dict[int, str]:
     """Vision OCR for a SUBSET of a PDF's pages.
 
@@ -1535,12 +1590,19 @@ def _vision_ocr_pdf_pages(
     the caller can splice it into its own per-page list, and is "" for a
     page that produced nothing. Never raises: a page that fails is "" and
     logged, which the caller reports as an unread page.
+
+    `budget_s` bounds the wall clock: pages are read in the order given,
+    and whatever is not back when the budget ends is given up on, so a
+    large bundle costs the request its unread pages and not the whole file.
+    `failed`, when passed, receives the pages that errored or ran out of
+    time - "" alone cannot tell those from a page that is simply blank.
     """
     import contextvars as _ctxvars
     from core.clients import get_gemini_vision
 
     label = file_name or os.path.basename(file_path)
-    wanted = sorted({int(p) for p in pages})
+    # Caller's order is kept: it is the priority when the budget runs short.
+    wanted = list(dict.fromkeys(int(p) for p in pages))
     results: dict[int, str] = {}
     if not wanted:
         return results
@@ -1559,14 +1621,13 @@ def _vision_ocr_pdf_pages(
             "type": "file_processing",
             "stage": "ocr_start",
             "message": (
-                f"{label}: re-reading {len(wanted)} page(s) whose built-in "
-                f"text is unreliable"
+                f"{label}: reading {len(wanted)} scanned page(s) directly"
                 + (f" ({len(results)} from cache)" if results else "")
                 + "..."
             ),
             "file": label,
             "pages": len(wanted),
-            "page_numbers": [i + 1 for i in wanted],
+            "page_numbers": sorted(i + 1 for i in wanted),
             "dpi": VISION_DPI_LOW,
         })
     if not todo:
@@ -1597,42 +1658,72 @@ def _vision_ocr_pdf_pages(
             return high if len(high) > len(low) else low
 
         done = 0
+        deadline = (time.monotonic() + budget_s) if budget_s is not None else None
         with log_time(log, "Selective Vision OCR", pages=len(todo)):
-            with ThreadPoolExecutor(max_workers=VISION_MAX_CONCURRENT) as executor:
+            executor = ThreadPoolExecutor(max_workers=VISION_PAGE_MAX_CONCURRENT)
+            try:
                 futures = {
                     executor.submit(
                         _ctxvars.copy_context().run, _page_with_escalation, i,
                     ): i
                     for i in todo
                 }
-                for future in futures:
-                    i = futures[future]
-                    try:
-                        # Two passes at most, each bounded like a single-page
-                        # batch in `_ocr_pdf_at_dpi` (45s + 40s per page).
-                        txt = future.result(timeout=2 * 85)
-                    except Exception as e:
-                        log.warning("Selective OCR page failed",
-                                    file=label, page=i + 1, error=str(e)[:200])
-                        txt = ""
-                    results[i] = txt
-                    usable, _ = _ocr_result_is_usable(txt)
-                    if txt.strip() and usable:
-                        _save_ocr_cache(f"{pdf_hash}_p{i}", txt)
-                    done += 1
-                    if emit:
-                        emit({
-                            "type": "file_processing",
-                            "stage": "ocr_progress",
-                            "message": (
-                                f"{label}: re-read page {i + 1} "
-                                f"({done} of {len(todo)})"
-                            ),
-                            "file": label,
-                            "done": done,
-                            "total": len(todo),
-                            "pages": len(wanted),
-                        })
+                pending = set(futures)
+                while pending:
+                    # Two passes at most per page, each bounded like a
+                    # single-page batch in `_ocr_pdf_at_dpi` (45s + 40s):
+                    # nothing coming back for that long means a stall.
+                    wait_s = 2 * 85.0
+                    if deadline is not None:
+                        wait_s = min(wait_s, deadline - time.monotonic())
+                    if wait_s <= 0:
+                        break
+                    finished, pending = _futures_wait(
+                        pending, timeout=wait_s, return_when=FIRST_COMPLETED)
+                    if not finished:
+                        break
+                    for future in finished:
+                        i = futures[future]
+                        try:
+                            txt = future.result()
+                        except Exception as e:
+                            log.warning("Selective OCR page failed",
+                                        file=label, page=i + 1, error=str(e)[:200])
+                            txt = ""
+                            if failed is not None:
+                                failed.add(i)
+                        results[i] = txt
+                        usable, _ = _ocr_result_is_usable(txt)
+                        if txt.strip() and usable:
+                            _save_ocr_cache(f"{pdf_hash}_p{i}", txt)
+                        done += 1
+                        if emit:
+                            emit({
+                                "type": "file_processing",
+                                "stage": "ocr_progress",
+                                "message": (
+                                    f"{label}: read page {i + 1} "
+                                    f"({done} of {len(todo)})"
+                                ),
+                                "file": label,
+                                "done": done,
+                                "total": len(todo),
+                                "pages": len(wanted),
+                            })
+                if pending:
+                    _left = sorted(futures[f] for f in pending)
+                    log.warning("Selective Vision OCR ran out of time",
+                                file=label, unread=len(_left), read=done,
+                                budget_s=budget_s,
+                                page_numbers=[i + 1 for i in _left][:40])
+                    for future in pending:
+                        future.cancel()
+                    if failed is not None:
+                        failed.update(_left)
+            finally:
+                # Never wait here for calls already in flight: the caller's
+                # clock is what the budget protects.
+                executor.shutdown(wait=False, cancel_futures=True)
     except Exception as e:
         log.error("Selective Vision OCR failed", file=label, error=str(e)[:200])
         if emit:
@@ -1650,7 +1741,7 @@ def _vision_ocr_pdf_pages(
         emit({
             "type": "file_processing",
             "stage": "ocr_done",
-            "message": f"{label}: re-read {read} of {len(wanted)} page(s)",
+            "message": f"{label}: read {read} of {len(wanted)} scanned page(s)",
             "file": label,
             "pages": len(wanted),
             "read": read,
@@ -2666,6 +2757,7 @@ async def process_files(
     force_ocr: bool = False,
     batch_id: str = "",
     page_counts: Optional[dict[str, int]] = None,
+    time_budget_s: Optional[float] = None,
 ) -> FileContext:
     """Process uploaded files with local storage + Gemini Files API persistence.
 
@@ -2678,6 +2770,10 @@ async def process_files(
             instead of dead silence during 60-180s extraction / upload / embed
             stages. Defaults to a no-op so callers that don't care (tests,
             background OCR) still work.
+        time_budget_s: Wall clock the caller allows for the whole call (the
+            chat endpoint drops every file when it is exceeded). When set,
+            the page-by-page OCR of scanned pages stops in time to leave
+            the rest of the work its share; unread pages are reported.
 
     Returns:
         FileContext with gemini_file_parts, inline_text, and chromadb_collections.
@@ -2686,6 +2782,7 @@ async def process_files(
 
     # Default to a no-op so every emit call can be unconditional.
     emit = writer or _noop_writer
+    _fp_deadline = (time.monotonic() + time_budget_s) if time_budget_s else None
 
     ctx = FileContext()
 
@@ -2945,6 +3042,8 @@ async def process_files(
                 # garble above: drop the layer, invalidate the Gemini URI
                 # (the native PDF reader would see the same junk bytes) and
                 # let the scanned branch below run Vision OCR.
+                _targets: list[int] = []
+                _ocr_read: set[int] = set()   # pages now holding Vision OCR text
                 if text.strip() and not is_scanned:
                     _junk = _detect_junk_ocr_layer(per_page_texts, page_coverages)
                     if _junk["junk"] and _junk["whole_doc"]:
@@ -2972,62 +3071,125 @@ async def process_files(
                         text = ""
                         pf.gemini_uri = None
                         pf.gemini_name = None
-                    elif _junk["junk"]:
-                        # A minority of pages: re-read just those and splice
-                        # the OCR text over the junk. The clean pages, the
-                        # text layer and the Gemini URI are kept.
+                    else:
+                        # Page-by-page repair. Two kinds of page are read
+                        # directly and spliced into the text layer; the
+                        # clean pages and the Gemini URI are kept:
+                        #   - junk pages (a minority, or the branch above
+                        #     would have taken the whole file), and
+                        #   - scanned pages with no usable text layer at
+                        #     all (`_detect_unread_scanned_pages`), which
+                        #     used to be left out without a word.
                         _bad = list(_junk["junk_pages"])
-                        log.warning("Junk OCR text layer on some image-backed pages "
-                                    "- re-reading those pages with Vision OCR",
+                        _bad_set = set(_bad)
+                        _blank = [i for i in _detect_unread_scanned_pages(
+                            per_page_texts, page_coverages) if i not in _bad_set]
+                        # Junk first: its text is dropped whether or not the
+                        # re-read succeeds, so it has the most to lose when
+                        # the time budget runs short.
+                        _targets = _bad + _blank
+                    if text.strip() and not is_scanned and _targets:
+                        log.warning("Scanned pages need Vision OCR "
+                                    "- reading those pages directly",
                                     file=pf.original_name, junk_pages=len(_bad),
+                                    no_text_pages=len(_blank),
                                     checked_pages=_junk["checked_pages"],
                                     page_count=_junk["page_count"],
                                     junk_pct=_junk["junk_pct"],
-                                    page_numbers=[i + 1 for i in _bad][:40])
-                        emit({
-                            "type": "file_processing",
-                            "stage": "pdf_layer_rejected",
-                            "scope": "pages",
-                            "message": (
-                                f"{pf.original_name}: the built-in text on "
-                                f"{len(_bad)} of {page_count} page(s) is "
-                                f"unreliable, so I'm reading those pages "
-                                f"directly..."
-                            ),
-                            "file": pf.original_name,
-                            "junk_pages": len(_bad),
-                            "page_numbers": [i + 1 for i in _bad],
-                            "page_count": _junk["page_count"],
-                        })
+                                    page_numbers=sorted(i + 1 for i in _targets)[:40])
+                        if _bad:
+                            emit({
+                                "type": "file_processing",
+                                "stage": "pdf_layer_rejected",
+                                "scope": "pages",
+                                "message": (
+                                    f"{pf.original_name}: the built-in text on "
+                                    f"{len(_bad)} of {page_count} page(s) is "
+                                    f"unreliable, so I'm reading those pages "
+                                    f"directly..."
+                                ),
+                                "file": pf.original_name,
+                                "junk_pages": len(_bad),
+                                "page_numbers": [i + 1 for i in _bad],
+                                "page_count": _junk["page_count"],
+                            })
+                        if _blank:
+                            emit({
+                                "type": "file_processing",
+                                "stage": "pdf_scanned_pages",
+                                "message": (
+                                    f"{pf.original_name}: {len(_blank)} of "
+                                    f"{page_count} page(s) are scans with no "
+                                    f"built-in text, so I'm reading those "
+                                    f"pages directly..."
+                                ),
+                                "file": pf.original_name,
+                                "scanned_pages": len(_blank),
+                                "page_numbers": [i + 1 for i in _blank],
+                                "page_count": page_count,
+                            })
+                        if _fp_deadline is not None:
+                            _ocr_budget = max(
+                                _PAGE_OCR_MIN_BUDGET_S,
+                                _fp_deadline - time.monotonic() - _POST_OCR_RESERVE_S,
+                            )
+                            _ocr_wait = _ocr_budget + 15
+                        else:
+                            _ocr_budget = None
+                            _ocr_wait = min(900, 90 + 60 * len(_targets))
+                        _failed: set = set()
                         try:
                             _fixed = await asyncio.wait_for(
                                 asyncio.to_thread(
-                                    _vision_ocr_pdf_pages, local_path, _bad,
+                                    _vision_ocr_pdf_pages, local_path, _targets,
                                     emit, pf.original_name,
+                                    budget_s=_ocr_budget, failed=_failed,
                                 ),
-                                timeout=min(900, 90 + 60 * len(_bad)),
+                                timeout=_ocr_wait,
                             )
                         except asyncio.TimeoutError:
                             log.error("Selective Vision OCR timed out",
-                                      file=pf.original_name, pages=len(_bad))
+                                      file=pf.original_name, pages=len(_targets))
                             _fixed = {}
+                            _failed = set(_targets)
                         _unread: list[int] = []
                         for _i in _bad:
                             _t = (_fixed.get(_i) or "").strip()
                             per_page_texts[_i] = _t   # junk never reaches the agents
                             if not _t:
                                 _unread.append(_i)
+                            else:
+                                _ocr_read.add(_i)
+                        for _i in _blank:
+                            _t = (_fixed.get(_i) or "").strip()
+                            _had = per_page_texts[_i].strip()
+                            if _i in _failed and not _t:
+                                # Not read. A page that had nothing is
+                                # reported; a thin layer (page number,
+                                # stamp) is kept as it was.
+                                if not _had:
+                                    _unread.append(_i)
+                            elif len(_t) > len(_had):
+                                per_page_texts[_i] = _t
+                                _ocr_read.add(_i)
+                            # else: a blank page, or the layer already
+                            # held all there is to read.
+                        _unread_set = set(_unread)
                         text = "\n\n".join(
-                            f"--- Page {i + 1} ---\n{t.strip()}"
-                            for i, t in enumerate(per_page_texts) if t.strip()
+                            f"--- Page {i + 1} ---\n"
+                            + (UNREAD_PAGE_NOTE if i in _unread_set else t.strip())
+                            for i, t in enumerate(per_page_texts)
+                            if t.strip() or i in _unread_set
                         )
                         _ill = sum(count_illegible_markers(per_page_texts[_i])
-                                   for _i in _bad)
-                        log.info("Selective re-OCR spliced into text layer",
-                                 file=pf.original_name, pages=len(_bad),
+                                   for _i in _targets)
+                        log.info("Selective OCR spliced into text layer",
+                                 file=pf.original_name, pages=len(_targets),
+                                 junk_pages=len(_bad), no_text_pages=len(_blank),
                                  unread=len(_unread), illegible_markers=_ill,
                                  chars=len(text))
-                        if _unread or _ill >= _ILLEGIBLE_WARN_THRESHOLD * len(_bad):
+                        if _unread or _ill >= _ILLEGIBLE_WARN_THRESHOLD * len(_targets):
+                            _unread.sort()
                             emit({
                                 "type": "file_processing",
                                 "stage": "partial_read_warning",
@@ -3056,7 +3218,16 @@ async def process_files(
                 # multimodal vision still works on the native PDF; OCR is the
                 # grounding anchor for inline_text + ChromaDB.
                 if text.strip() and not is_scanned:
-                    garble = _detect_garbled_pdf(per_page_texts)
+                    # Pages just read by Vision OCR are left out: this check
+                    # judges the file's own text layer, and its remedy is
+                    # the same OCR. Scoring OCR output here (tables, form
+                    # pages, `[illegible]` runs) sent a 390-page bundle
+                    # through a second, whole-file OCR of 437 s (2026-11-20).
+                    garble = _detect_garbled_pdf(
+                        ["" if i in _ocr_read else t
+                         for i, t in enumerate(per_page_texts)]
+                        if _ocr_read else per_page_texts
+                    )
                     if garble["garbled"]:
                         log.warning(
                             "Garbled Latin text-layer detected — re-OCR via "

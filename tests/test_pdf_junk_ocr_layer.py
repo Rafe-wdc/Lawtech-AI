@@ -399,7 +399,7 @@ def _run_pdf(pdf_path: str, ocr_text: str, *, force_ocr: bool = False,
         ocr_calls.append(("whole", page_count))
         return ocr_text
 
-    def fake_page_ocr(path, pages, emit, name):
+    def fake_page_ocr(path, pages, emit, name, **kw):
         ocr_calls.append(("pages", list(pages)))
         return {i: (page_ocr or {}).get(i, "") for i in pages}
 
@@ -474,7 +474,8 @@ class TestPdfBranch:
             warn = [e for e in events if e.get("stage") == "partial_read_warning"]
             assert warn and warn[0]["unread_pages"] == [2]
             assert len(stored) == 1 and "viwimen" not in stored[0]
-            assert "--- Page 2 ---" not in stored[0]   # blank, not junk
+            # the page is named as unread, never passed off as junk or dropped
+            assert "--- Page 2 ---\n[This scanned page could not be read.]" in stored[0]
 
     def test_clean_layer_never_calls_vision_ocr(self):
         with tempfile.TemporaryDirectory() as tmp:

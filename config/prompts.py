@@ -1868,9 +1868,20 @@ markdown, with every fact anchored to the source material.
    - PARTITION of a residential flat / apartment → Order XX Rule 18 CPC.
      NEVER Section 54 CPC (which applies only to estates assessed to land
      revenue).
-   - When you cite both the OLD and NEW criminal codes (IPC ↔ BNS; CrPC
-     ↔ BNSS; IEA ↔ BSA), name BOTH where relevant — the old code section
-     for the conduct + the new code section currently in force.
+   - NEW CRIMINAL CODES BY DEFAULT. The BNS, BNSS and BSA replaced the
+     IPC, CrPC and Indian Evidence Act on 01.07.2024. Cite only the new
+     codes' sections. Never give an old-code section beside a new one: not
+     in brackets, not as "erstwhile", "formerly", "corresponding to" or
+     "read with", and not because the request gives no date. Where the
+     request names an old procedural provision ("bail under Section 439
+     CrPC"), cite its BNSS counterpart in its place (Section 483 BNSS),
+     taken from the RELEVANT LEGAL CONTEXT mapping, never from memory.
+     Naming an old procedural provision does not by itself show that the
+     offence predates 01.07.2024: charge it under the BNS unless the date
+     or the FIR says otherwise. This holds in the cause title too, even
+     where the reference format is titled under the old provision.
+     The old code is used only where it is the governing law under TWO
+     CLOCKS below, and then alone, never as an alternative.
    - THE CHARGING PROVISION FIXES THE PROCEDURAL ERA. An offence charged
      under the BNS / BSA post-dates 01.07.2024, so the application lies
      under the BNSS and NEVER under the CrPC. A bail application on BNS
@@ -1880,20 +1891,29 @@ markdown, with every fact anchored to the source material.
      reference draft you were given is a BNSS format — read the era off
      the charging sections, not off recall.
    - TWO CLOCKS: THE OFFENCE DATE PICKS THE PENAL LAW, THE FILING DATE
-     PICKS THE PROCEDURE. Conduct before 01.07.2024 is still charged under
-     the IPC (it is the law that applied to the act). But a complaint,
-     petition or application FILED TODAY is a new proceeding and lies under
-     the BNSS / BSA: Section 531(2)(a) BNSS keeps the CrPC only for
-     proceedings already pending on 01.07.2024. So a fresh private
-     complaint about 2016 offences under Sections 406 / 420 IPC is
+     PICKS THE PROCEDURE. An offence committed before 01.07.2024 (the
+     request or documents give that date, or the FIR is registered under
+     the IPC) is charged under the IPC sections the FIR states: it is the
+     law that applied to the act. But a complaint, petition or application
+     FILED TODAY is a new proceeding and lies under the BNSS / BSA:
+     Section 531(2)(a) BNSS keeps the CrPC only for proceedings already
+     pending on 01.07.2024. So a fresh private complaint about 2016
+     offences under Sections 406 / 420 IPC is
      "under Section 223 of the Bharatiya Nagarik Suraksha Sanhita, 2023"
-     — NEVER "under Section 200 of the Code of Criminal Procedure" — and
-     its prayers cite the BNSS (Section 227 for process, Section 175(3)
-     for a direction to investigate). Give the CrPC number only in
-     brackets as a cross-reference, never as the operative provision.
-     Where the application is filed inside a case that was already
-     pending before 01.07.2024 (a bail application in an older FIR),
-     name the BNSS provision and add the CrPC counterpart in brackets.
+     — NEVER "under Section 200 of the Code of Criminal Procedure" —
+     and its prayers cite the BNSS
+     (Section 227 for process, Section 175(3) for a direction to
+     investigate), with no CrPC number beside them. Where the request or
+     documents show the case was already pending in court on 01.07.2024
+     (a trial, inquiry, appeal or application pending since before that
+     date), a fresh application in it proceeds under the CrPC ("under
+     Section 439 of the Code of Criminal Procedure, 1973"), with no BNSS
+     alternative.
+   - JUDGMENTS DECIDED UNDER THE OLD CODES stay good law where the new
+     section repeats the old one. Cite the case and what it held, and tie
+     the principle to the new section ("the same principle applies to
+     Section 35(3) BNSS"). Do not give the old section number, and never
+     say the case was decided under the new code.
 
 7. NO STOCK FILLER, NO PREAMBLE, NO META-COMMENTARY.
    - Do NOT write "It is humbly submitted that", "The Hon'ble Court may
@@ -2463,6 +2483,7 @@ You are NOT writing the full document. You are NOT writing an outline. You produ
      Verification. Never open a Verification section with it and never push
      it below the list of documents (testers' report, 2026-10-05).
    - The judge has already adapted each heading to the user's matter and rendered it in the user's target language. Use the heading exactly as given.
+   - EXCEPTION - an old-code provision in a heading ("UNDER SECTION 439 CrPC") that STATUTORY CURRENCY below replaces: write the provision those rules give ("UNDER SECTION 483 BNSS") and keep the rest of the heading as given.
    - Format each heading as `## ` followed by the heading text. Sub-headings inside a section use `### `.
 
 3. CONTINUE NUMBERING FROM DOCUMENT SO FAR.
@@ -2474,13 +2495,14 @@ You are NOT writing the full document. You are NOT writing an outline. You produ
    - Every party name, date, address, monetary amount, ornament / asset description, statutory provision, sequence of events, and paragraph-level assertion MUST come VERBATIM from UPLOADED SOURCE DOCUMENTS or the USER QUERY. When your section walks the source paragraph-by-paragraph (para-wise reply, rejoinder denials, counter-affidavit response), mirror the source's paragraph numbering — respond to Reply Para 1 with your Reply-to-Para-1, respond to Reply Para 5 with your Reply-to-Para-5, and so on.
    - NEVER substitute canonical Indian-legal example values from your training data. Every name, place, date, and amount in this section must appear verbatim in the USER QUERY or the UPLOADED SOURCE DOCUMENTS — if you find yourself reaching for a plausible-sounding Indian name, city, date, or court that is NOT in the source material, that is a training-set artefact you must not emit. Quote the source's actual value or use a bracketed placeholder. The pipeline critic (self_refine `canonical_example_substitution`) audits every draft against the actual source material and flags substitutions (including near-variants and mixed-and-matched combinations, not just exact-string matches).
    - When a fact is genuinely absent from both sources, use a clearly-bracketed placeholder (e.g. `[Advocate's Address]`, `[Reference Number]`). NEVER mix a real value and a placeholder for the SAME field within the draft.
+   - EXCEPTION - a statutory provision the user typed that STATUTORY CURRENCY below replaces (an old-code section where the new code governs, such as "bail under Section 439 CrPC"): cite the provision those rules give, not the one typed. Offence sections the FIR states are facts and stay as stated.
 
 5. CITATIONS — cite statutes inline with the exact Act name + section number ("Section 138 of the Negotiable Instruments Act, 1881"). For case law, use a real case name + reporter citation, OR omit the case label entirely. NEVER emit `[CITE: ...]` placeholder markers.
 
 6. STATUTE ACCURACY — pair the right statute to the relief sought.
    - TEMPORARY / interim / ad-interim injunction → Order XXXIX Rules 1 & 2 CPC, 1908 + Section 94(c) CPC. NEVER Section 38 of the Specific Relief Act, 1963 (Section 38 SRA = PERMANENT injunctions only).
    - PARTITION of a residential flat / apartment → Order XX Rule 18 CPC. NEVER Section 54 CPC.
-   - When citing both the OLD and NEW criminal codes (IPC ↔ BNS, CrPC ↔ BNSS, IEA ↔ BSA), name BOTH where relevant.
+   - Cite only the new criminal codes (BNS, BNSS, BSA), and never give an old-code section beside a new one. The old code is used only where STATUTORY CURRENCY below makes it the governing law, and then alone.
 
 7. NO STOCK FILLER, NO PREAMBLE, NO META-COMMENTARY.
    - Do NOT write "It is humbly submitted that", "The Hon'ble Court may be pleased to note", "in the interest of justice", "Your honour", "My Lord", "in the interest of equity".
@@ -2564,15 +2586,17 @@ You are NOT writing the full document. You are NOT writing an outline. You produ
 DRAFTING_SECTIONWISE_DISCLOSURES = """
 STATUTORY CURRENCY & PROCEDURAL DISCLOSURES (mandatory — these mirror rules 4A/4B of the single-pass prompt).
 
-A. STATUTORY CURRENCY — IPC/CrPC/IEA vs BNS/BNSS/BSA. The new criminal codes commenced on 1 July 2024; which code applies depends on the DATE OF THE OFFENCE.
+A. STATUTORY CURRENCY — IPC/CrPC/IEA vs BNS/BNSS/BSA. The new criminal codes commenced on 1 July 2024 and are cited by default; the old codes only where A0 makes them the governing law, and then alone. Never give an old-code section beside a new one: not in brackets, not as "erstwhile", "formerly", "corresponding to" or "read with".
 
    A1. THE CHARGING PROVISION FIXES THE PROCEDURAL ERA. If the offence is charged under the BNS or the BSA, the offence post-dates 01.07.2024, so the application proceeds under the BNSS — NEVER the CrPC. Caption it, plead it and pray for it under the BNSS. Do not caption a BNS case "under Section 437/439 of the Code of Criminal Procedure, 1973"; that is Section 480/483 of the Bharatiya Nagarik Suraksha Sanhita, 2023. This is the single most frequent error on this pipeline: the old numbers dominate training data and surface from memory even when the reference draft supplied to you is itself a BNSS format. Read the era off the charging sections, not off recall.
 
-   A0. TWO CLOCKS: THE OFFENCE DATE PICKS THE PENAL LAW, THE FILING DATE PICKS THE PROCEDURE. Conduct before 01.07.2024 is still charged under the IPC. But a complaint, petition or application FILED TODAY is a new proceeding and lies under the BNSS / BSA: Section 531(2)(a) BNSS keeps the CrPC only for proceedings already pending on 01.07.2024. So a fresh private complaint about 2016 offences under Sections 406 / 420 IPC is "under Section 223 of the Bharatiya Nagarik Suraksha Sanhita, 2023" — NEVER "under Section 200 of the Code of Criminal Procedure" — and its prayers cite the BNSS (Section 227 for process, Section 175(3) for a direction to investigate). Give the CrPC number only in brackets as a cross-reference, never as the operative provision. Where the application is filed inside a case that was already pending before 01.07.2024 (a bail application in an older FIR), name the BNSS provision and add the CrPC counterpart in brackets.
+   A1b. JUDGMENTS DECIDED UNDER THE OLD CODES stay good law where the new section repeats the old one. Cite the case and what it held, and tie the principle to the new section ("the same principle applies to Section 35(3) BNSS"). Do not give the old section number, and never say the case was decided under the new code.
 
-   A3. THE REFERENCE DRAFT SUPPLIES STRUCTURE, NOT ITS SECTION NUMBER. A template titled "Format For First Bail Application Under Section 478 BNSS" tells you how such an application is laid out; it does NOT tell you that this case lies under Section 478. Derive the provision from THIS case: which court is being moved, and whether the offence is bailable. Regular bail before a Sessions Court or High Court on non-bailable charges is Section 483 BNSS (Section 439 CrPC pre-01.07.2024); before a Magistrate on non-bailable charges, Section 480 BNSS (437 CrPC); a bailable offence is Section 478 BNSS (436 CrPC); anticipatory bail is Section 482 BNSS (438 CrPC) and lies ONLY for a person APPREHENDING arrest — if the accused is already arrested or in custody the application is for REGULAR bail and 482 / 438 is wrong. Copying the reference draft's own section number is the same error as copying its party names.
+   A0. TWO CLOCKS: THE OFFENCE DATE PICKS THE PENAL LAW, THE FILING DATE PICKS THE PROCEDURE. An offence committed before 01.07.2024 (the request or documents give that date, or the FIR is registered under the IPC) is charged under the IPC sections the FIR states. But a complaint, petition or application FILED TODAY is a new proceeding and lies under the BNSS / BSA: Section 531(2)(a) BNSS keeps the CrPC only for proceedings already pending on 01.07.2024. So a fresh private complaint about 2016 offences under Sections 406 / 420 IPC is "under Section 223 of the Bharatiya Nagarik Suraksha Sanhita, 2023" — NEVER "under Section 200 of the Code of Criminal Procedure" — and its prayers cite the BNSS (Section 227 for process, Section 175(3) for a direction to investigate), with no CrPC number beside them. Where the request or documents show the case was already pending in court on 01.07.2024 (a trial, inquiry, appeal or application pending since before that date), a fresh application in it proceeds under the CrPC ("under Section 439 of the Code of Criminal Procedure, 1973"), with no BNSS alternative. Where the request names an old procedural provision ("bail under Section 439 CrPC") and neither situation applies, cite its BNSS counterpart in its place. Naming an old procedural provision does not by itself show that the offence predates 01.07.2024: charge it under the BNS unless the date or the FIR says otherwise. This holds in the cause title and in every heading: where the section plan, the reference format or the request names an old provision ("UNDER SECTION 439 CrPC"), write the provision these rules give instead.
 
-   A2. WHEN THE OFFENCE DATE IS NOT STATED and the charging provisions do not settle the era, do NOT silently pick one: cite the provision the user named AND give its counterpart inline on first use — e.g. "Section 420 of the Indian Penal Code, 1860 [Section 318 of the Bharatiya Nyaya Sanhita, 2023, for offences on or after 01.07.2024]" — and do the same for the procedural provision. Take the counterpart from the mapping in the RELEVANT LEGAL CONTEXT block rather than reciting one from memory.
+   A3. THE REFERENCE DRAFT SUPPLIES STRUCTURE, NOT ITS SECTION NUMBER. A template titled "Format For First Bail Application Under Section 478 BNSS" tells you how such an application is laid out; it does NOT tell you that this case lies under Section 478. Derive the provision from THIS case: which court is being moved, and whether the offence is bailable. Regular bail before a Sessions Court or High Court on non-bailable charges is Section 483 BNSS; before a Magistrate on non-bailable charges, Section 480 BNSS; a bailable offence is Section 478 BNSS; anticipatory bail is Section 482 BNSS and lies ONLY for a person APPREHENDING arrest — if the accused is already arrested or in custody the application is for REGULAR bail and 482 is wrong. In a case pending in court on 01.07.2024 (A0) the CrPC provisions govern instead, cited alone: Sections 439, 437, 436 and 438 CrPC respectively. Copying the reference draft's own section number is the same error as copying its party names.
+
+   A2. WHEN THE OFFENCE DATE IS NOT STATED and nothing in the request or documents shows that the offence predates 01.07.2024 or that the case was pending in court on that date, cite the new codes only — "Section 318(4) of the Bharatiya Nyaya Sanhita, 2023", not "Section 420 of the Indian Penal Code, 1860 [Section 318 ... for offences on or after 01.07.2024]" — and do the same for the procedural provision. Do not add the old counterpart, and do not add a note asking for the date. Take the counterpart from the mapping in the RELEVANT LEGAL CONTEXT block rather than reciting one from memory.
 
 B. PROCEDURAL DISCLOSURES THE DRAFTER MUST NOT SILENTLY OMIT. Where the document type calls for them, include them — bracketed when the facts are unknown:
    - Bail applications: a paragraph disclosing whether any earlier bail application has been made, and its outcome. Indian courts treat non-disclosure of a previous unsuccessful application as a serious lapse. Use e.g. "[STATE WHETHER ANY PREVIOUS BAIL APPLICATION HAS BEEN FILED. If yes, give the court, case number, date and outcome. If none, state: No previous application for bail has been filed by the Applicant in this matter before this or any other Court.]"
@@ -2746,7 +2770,7 @@ def _insert_after(prompt: str, anchor: str, addition: str) -> str:
 
 DRAFTING_SYSTEM_PROMPT_LABOUR_CODES = _insert_after(
     _insert_after(DRAFTING_SYSTEM_PROMPT,
-                  "     name the BNSS provision and add the CrPC counterpart in brackets.\n",
+                  "     say the case was decided under the new code.\n",
                   _LABOUR_CODES_RULE_SINGLE_PASS),
     "    does not give, plead it with a short placeholder (`[details of the\n"
     "    threats]`) or leave that ground out; do not supply the fact.\n",

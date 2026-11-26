@@ -743,11 +743,26 @@ violations specific to Indian drafting practice:
     complaint about 2016 offences under Sections 384-506 IPC captioned
     "UNDER SECTION 200 OF THE CODE OF CRIMINAL PROCEDURE, 1973" — it is
     Section 223 BNSS. MAJOR.
-    NOT a violation when the old code is named in its own right: quoting
-    a pre-2024 judgment, describing a proceeding that began before
-    01.07.2024, charging pre-2024 conduct under the IPC, or giving the
-    old provision alongside the new one as a cross-reference. Only the
-    operative provision the document proceeds under is in scope.
+    ALSO a violation (the firm's lawyers' rule, 2026-11-26: new codes
+    only): an old-code section given beside a new one, in brackets or as
+    "erstwhile", "formerly", "corresponding to" or "read with" ("Section
+    483 BNSS read with Section 439 CrPC", "Section 318(4) BNS [Section 420
+    IPC, for offences before 01.07.2024]"), including where the request
+    gives no date or names the old provision; and a judgment described
+    with its old section number ("held under Section 41A CrPC"); and a
+    fresh application in a case the request or documents say was pending
+    in court on 01.07.2024 captioned under the BNSS — Section 531(2)(a)
+    BNSS keeps the CrPC there; and the reverse, a document filed today
+    that proceeds under the CrPC (caption, body or prayer) although the
+    request and documents do not show the case was pending in court on
+    01.07.2024 — including where the request itself names the CrPC
+    provision ("bail under Section 439 CrPC" is Section 483 BNSS). MAJOR.
+    NOT a violation when the old code is the governing law, cited alone:
+    charging an offence committed before 01.07.2024 under the IPC
+    sections the FIR states; captioning under the CrPC a document in a
+    case pending in court on 01.07.2024; describing a proceeding as it
+    began (an FIR registered under the IPC, an order passed under the
+    CrPC).
 
   bail_provision_mismatch — the bail section cited does not match the
     relief the draft actually seeks. Read the facts of the draft itself:

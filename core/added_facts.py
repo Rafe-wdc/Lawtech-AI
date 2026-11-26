@@ -42,8 +42,10 @@ HOW IT WORKS
    and the rest of the sentence are untouched. A correction that brings in
    words of its own is refused, except a [placeholder].
 
-The details taken out are listed in a short note at the end of the draft,
-so the lawyer can put one back when the client confirms it.
+The draft carries no note about what was taken out (user's decision,
+2026-11-26: the answer is the draft alone); the details are logged
+("Added-facts check: details taken out"). `removal_note` is kept for
+drafts saved before then, which core/lawyer_notes still strips on export.
 
 Fails closed (CLAUDE.md "Verifier fail-closed discipline"). If a call fails
 or times out, the draft ships unchanged, the request is marked unverified,
@@ -921,7 +923,9 @@ async def check_added_facts(draft: str, source: str, *, llm=None,
                  confirmed=len(unsupported))
         return res
     res.removed = [it.added for it in landed]
-    res.draft = new.rstrip() + removal_note(res.removed)
+    # The answer is the draft alone (user's decision, 2026-11-26): no
+    # "Details taken out" note. What was taken out is logged below.
+    res.draft = new.rstrip()
     res.status = "edited"
     log.info("Added-facts check: details taken out", found=len(items),
              confirmed=len(unsupported), applied=len(landed),

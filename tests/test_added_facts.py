@@ -401,16 +401,18 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def test_a_detail_both_confirm_passes_reject_is_taken_out_and_listed(monkeypatch):
+def test_a_detail_both_confirm_passes_reject_is_taken_out_without_a_note(monkeypatch):
     monkeypatch.setenv("ADDED_FACTS_CHECK", "on")
     # Item 2 ("at gunpoint") is supported by the second confirm pass only.
     llm = _FakeLLM(ITEMS, confirms=[set(), {2}])
     res = _run(check_added_facts(DRAFT, "source", llm=llm))
     assert res.status == "edited"
-    assert "illiterate" not in res.draft.split("---")[0]
+    assert "illiterate" not in res.draft
     assert "at gunpoint" in res.draft                      # one pass supported it: kept
     assert res.removed == ["illiterate"]
-    assert af.NOTE_MARKER in res.draft and '"illiterate"' in res.draft
+    # 2026-11-26, user's decision: the answer is the draft alone, so no
+    # "Details taken out" note; res.removed still records what went.
+    assert af.NOTE_MARKER not in res.draft and "---" not in res.draft
     assert llm.calls == ["_Found", "_Verdicts", "_Verdicts"]
 
 

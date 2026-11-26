@@ -63,7 +63,9 @@ def test_sci_topic_search_uses_match_as_must_and_phrase_as_boost(monkeypatch):
 # ------------------------------------------------------------ 2. bail overlay
 def test_regular_bail_overlay_maps_bnss_sections_correctly():
     from config.drafting_niches import BAIL_APPLICATION_REGULAR as O
-    assert "Section 483 BNSS" in O and "erstwhile Section 439 CrPC" in O
+    assert "Section 483 BNSS" in O
+    # 2026-11-26, the firm's lawyers: new sections only, no "erstwhile" CrPC beside them.
+    assert "erstwhile Section" not in O and "formerly Section" not in O
     assert "Section 480 BNSS (bail powers of Court of Session / High Court)" not in O
     assert "Magistrate's court: Section 480 BNSS" in O
     assert "Bailable offences: Section 478 BNSS" in O
@@ -81,7 +83,7 @@ def test_anticipatory_bail_example_and_notice_section():
 def test_other_overlay_mappings_corrected():
     from config import drafting_niches as N
     src = inspect.getsource(N)
-    assert "Sections 210, 227 BNSS / former 190, 204 CrPC" in src
+    assert "Sections 210, 227 BNSS)" in src and "former 190, 204 CrPC" not in src
     assert "Section 297 BNSS (formerly Section 297 CrPC)" not in src and "Section 336 BNSS" in src
     assert "Section 149 MV Act (insurer" not in src and "Section 150 MV Act" in src
     assert "+50% for age <40 as future prospects for a permanent employee" in src

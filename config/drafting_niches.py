@@ -99,10 +99,10 @@ NICHE_KEYS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # Bail — regular bail application under Section 480 BNSS (formerly s.437/439 CrPC)
 # ---------------------------------------------------------------------------
-BAIL_APPLICATION_REGULAR = """## NICHE OVERLAY — REGULAR BAIL APPLICATION (Sections 480 / 483 BNSS / erstwhile Sections 437 & 439 CrPC)
+BAIL_APPLICATION_REGULAR = """## NICHE OVERLAY — REGULAR BAIL APPLICATION (Sections 480 / 483 BNSS)
 
 **Structural skeleton (in this order):**
-1. Cause title — Court name, "BAIL APPLICATION NO. ___ OF [YEAR]", "IN THE MATTER OF: FIR No. ___ / [Year] at P.S. [name], u/s [BNS/IPC sections]", Applicant vs State (through the PP).
+1. Cause title — Court name, "BAIL APPLICATION NO. ___ OF [YEAR]", "IN THE MATTER OF: FIR No. ___ / [Year] at P.S. [name], u/s [sections as the FIR states them]", Applicant vs State (through the PP).
 2. Memo of parties — Applicant details, State represented by the concerned Public Prosecutor.
 3. "MOST RESPECTFULLY SHOWETH" — opening line.
 4. FACTS OF THE CASE — chronological, source-anchored, paragraph-numbered from 1.
@@ -113,10 +113,11 @@ BAIL_APPLICATION_REGULAR = """## NICHE OVERLAY — REGULAR BAIL APPLICATION (Sec
 9. VERIFICATION — separate paragraphs of FACT (personal knowledge) from paragraphs of LEGAL SUBMISSION (advice of counsel).
 
 **Mandatory statutory anchors:**
-- Section 483 BNSS (special powers of the Court of Session / High Court regarding bail; erstwhile Section 439 CrPC) — primary enabling provision before those courts.
-- Where in Magistrate's court: Section 480 BNSS (erstwhile Section 437 CrPC). Bailable offences: Section 478 BNSS (erstwhile Section 436 CrPC).
-- Statutory bail: Section 187(3) BNSS (formerly Section 167(2) CrPC).
-- Cite the actual BNS/IPC sections invoked in the FIR (both, per statutory-currency Rule 4A of the base prompt).
+- Section 483 BNSS (special powers of the Court of Session / High Court regarding bail) — primary enabling provision before those courts.
+- Where in Magistrate's court: Section 480 BNSS. Bailable offences: Section 478 BNSS.
+- Statutory bail: Section 187(3) BNSS.
+- Cite the offence sections the FIR invokes, as the FIR states them: IPC for an offence committed before 01.07.2024, BNS otherwise. Never both.
+- In a case pending in court on 01.07.2024 the CrPC governs instead (Section 531(2)(a) BNSS): cite Section 439 / 437 / 436 / 167(2) CrPC alone, without the BNSS section.
 
 **Doctrinal anchors (cite where on point — real citations only):**
 - Sanjay Chandra v. CBI, (2012) 1 SCC 40 (economic offences ≠ automatic denial).
@@ -130,7 +131,7 @@ BAIL_APPLICATION_REGULAR = """## NICHE OVERLAY — REGULAR BAIL APPLICATION (Sec
 (b) pass any such other or further order(s) as this Hon'ble Court may deem fit and proper in the facts and circumstances of the case in the interest of justice."
 
 **Do not do:**
-- Do not cite Section 439 CrPC as the operative enabling provision for offences on or after 01.07.2024 without also naming the BNSS counterpart (Section 483 BNSS before the Court of Session / High Court; Section 480 BNSS before a Magistrate).
+- Do not give the CrPC section beside the BNSS one (no brackets, "erstwhile", "formerly" or "read with"). Cite Section 483 BNSS before the Court of Session / High Court and Section 480 BNSS before a Magistrate; the CrPC only in a case pending in court on 01.07.2024, and then alone.
 - Do not omit the previous-bail-applications disclosure paragraph — Indian courts treat non-disclosure as a serious lapse.
 - Do not cite the police report / FIR as if it were proved — say "as per the FIR" or "as alleged".
 """
@@ -139,14 +140,14 @@ BAIL_APPLICATION_REGULAR = """## NICHE OVERLAY — REGULAR BAIL APPLICATION (Sec
 # ---------------------------------------------------------------------------
 # Bail — anticipatory bail under Section 482 BNSS (formerly s.438 CrPC)
 # ---------------------------------------------------------------------------
-BAIL_APPLICATION_ANTICIPATORY = """## NICHE OVERLAY — ANTICIPATORY BAIL APPLICATION (Section 482 BNSS / erstwhile Section 438 CrPC)
+BAIL_APPLICATION_ANTICIPATORY = """## NICHE OVERLAY — ANTICIPATORY BAIL APPLICATION (Section 482 BNSS)
 
 **Structural skeleton (in this order):**
-1. Cause title — Court of Session / High Court, "ANTICIPATORY BAIL APPLICATION NO. ___ OF [YEAR]", "IN THE MATTER OF: Apprehended arrest in FIR No. ___ / [Year] at P.S. [name] u/s [BNS/IPC sections]".
+1. Cause title — Court of Session / High Court, "ANTICIPATORY BAIL APPLICATION NO. ___ OF [YEAR]", "IN THE MATTER OF: Apprehended arrest in FIR No. ___ / [Year] at P.S. [name] u/s [sections as the FIR states them]".
 2. Memo of parties.
 3. "MOST RESPECTFULLY SHOWETH".
-4. FACTS AND CIRCUMSTANCES — chronological, including the apprehension of arrest (notice u/s 41A CrPC / 35(3) BNSS received, allegations reaching applicant, or otherwise).
-5. GROUNDS FOR ANTICIPATORY BAIL — 10-15 numbered grounds; MANDATORY subheadings: (i) no prima facie case / mala fide implication (ii) roots in society / no flight risk (iii) cooperation with investigation offered (iv) custodial interrogation NOT required — explain why written interrogation / notice u/s 35(3) BNSS (erstwhile 41A CrPC) / production of documents would suffice.
+4. FACTS AND CIRCUMSTANCES — chronological, including the apprehension of arrest (notice u/s 35(3) BNSS received, allegations reaching applicant, or otherwise).
+5. GROUNDS FOR ANTICIPATORY BAIL — 10-15 numbered grounds; MANDATORY subheadings: (i) no prima facie case / mala fide implication (ii) roots in society / no flight risk (iii) cooperation with investigation offered (iv) custodial interrogation NOT required — explain why written interrogation / notice u/s 35(3) BNSS / production of documents would suffice.
 6. CUSTODIAL INTERROGATION — separate paragraph explaining why the applicant's custodial interrogation is not warranted. This is dispositive in most anticipatory-bail matters — do not omit.
 7. PREVIOUS ANTICIPATORY BAIL APPLICATIONS — mandatory disclosure paragraph.
 8. PRAYER — grant of anticipatory bail on terms u/s 482(2) BNSS.
@@ -156,7 +157,7 @@ BAIL_APPLICATION_ANTICIPATORY = """## NICHE OVERLAY — ANTICIPATORY BAIL APPLIC
 **Mandatory statutory anchors:**
 - Section 482 BNSS (anticipatory bail) — primary enabling provision.
 - Section 482(2) BNSS — conditions the Court may impose (attend investigation, no threat to witnesses, no leave country without leave).
-- Sections 35 & 41A (notice of appearance) BNSS / CrPC — for cooperation ground.
+- Section 35(3) BNSS (notice of appearance) — for cooperation ground.
 
 **Doctrinal anchors (cite where on point):**
 - Sushila Aggarwal v. State (NCT of Delhi), (2020) 5 SCC 1 (anticipatory bail need not be time-bound; can continue till end of trial).
@@ -172,10 +173,10 @@ BAIL_APPLICATION_ANTICIPATORY = """## NICHE OVERLAY — ANTICIPATORY BAIL APPLIC
 # ---------------------------------------------------------------------------
 # Quashing petition — Section 528 BNSS (formerly s.482 CrPC)
 # ---------------------------------------------------------------------------
-QUASHING_PETITION_BNSS528 = """## NICHE OVERLAY — QUASHING PETITION (Section 528 BNSS / erstwhile Section 482 CrPC)
+QUASHING_PETITION_BNSS528 = """## NICHE OVERLAY — QUASHING PETITION (Section 528 BNSS)
 
 **Structural skeleton:**
-1. Cause title — "IN THE HIGH COURT OF [___] AT [___]", "CRIMINAL MISC. APPLICATION (QUASHING) NO. ___ OF [YEAR] UNDER SECTION 528 BNSS", "IN THE MATTER OF: FIR No. ___ / [Year] / P.S. [name] u/s [BNS/IPC sections]".
+1. Cause title — "IN THE HIGH COURT OF [___] AT [___]", "CRIMINAL MISC. APPLICATION (QUASHING) NO. ___ OF [YEAR] UNDER SECTION 528 BNSS", "IN THE MATTER OF: FIR No. ___ / [Year] / P.S. [name] u/s [sections as the FIR states them]".
 2. Memo of parties — Petitioner (accused), Respondent No. 1 State through PP, Respondent No. 2 the complainant (if a party is required).
 3. Prefatory paragraph — statement that the petition is filed under Section 528 BNSS invoking the Court's inherent powers to prevent abuse of process and secure the ends of justice.
 4. FACTS — chronology of the FIR / complaint / summoning order sought to be quashed.
@@ -185,8 +186,8 @@ QUASHING_PETITION_BNSS528 = """## NICHE OVERLAY — QUASHING PETITION (Section 5
 8. VERIFICATION.
 
 **Mandatory statutory anchors:**
-- Section 528 BNSS (formerly Section 482 CrPC) — primary enabling provision.
-- Where a Magistrate's summoning order is challenged, cite the relevant Sections of BNSS on cognizance / process (Sections 210, 227 BNSS / former 190, 204 CrPC).
+- Section 528 BNSS — primary enabling provision (Section 482 CrPC alone only where the proceedings were pending in court on 01.07.2024).
+- Where a Magistrate's summoning order is challenged, cite the relevant Sections of BNSS on cognizance / process (Sections 210, 227 BNSS).
 
 **Doctrinal anchors (cite by exact category invoked):**
 - State of Haryana v. Bhajan Lal, 1992 Supp (1) SCC 335 — the seven Bhajan Lal categories are the gold standard; identify which of the seven applies to your matter and quote the language of that category.
@@ -546,7 +547,7 @@ CHEQUE_BOUNCE_COMPLAINT_S138 = """## NICHE OVERLAY — CRIMINAL COMPLAINT UNDER 
 4. NUMBERED FACT PARAGRAPHS — (i) parties and relationship (ii) source of the legally enforceable debt (iii) issuance of the cheque with cheque number, date, amount, drawee bank branch (iv) presentation of the cheque with date of presentation (v) dishonour with date of the bank memo and the specific reason (vi) issuance of the statutory demand notice with date of dispatch, mode, and date of service (vii) expiry of the 15-day period without payment (viii) date of accrual of cause of action — the day after expiry of the 15 days.
 5. CAUSE OF ACTION AND JURISDICTION — Section 142(1)(a) NI Act (cognizance on complaint); Section 142(2)(a) (territorial jurisdiction — location of the payee's bank branch, per amendment post-Dashrath Rupsingh).
 6. LIMITATION — Section 142(1)(b) NI Act — complaint must be filed within one month of accrual of cause of action (subject to condonation under proviso).
-7. PRAYER — take cognizance, issue summons to the Accused, try and convict for the offence under Section 138 NI Act, and impose the maximum fine (twice the cheque amount) plus compensation under Section 357 CrPC / 395 BNSS.
+7. PRAYER — take cognizance, issue summons to the Accused, try and convict for the offence under Section 138 NI Act, and impose the maximum fine (twice the cheque amount) plus compensation under Section 395 BNSS.
 8. Place / Date / Signature — of Complainant AND Advocate.
 9. VERIFICATION.
 10. Affidavit-in-support u/s 145 NI Act (evidence on affidavit).
@@ -706,7 +707,7 @@ REVIEW_PETITION = """## NICHE OVERLAY — REVIEW PETITION
 - Section 114 CPC (right to apply for review).
 - Article 137 of the Constitution (SC review jurisdiction).
 - Order XLVII of the Supreme Court Rules, 2013 (SC review procedure).
-- Section 362 CrPC / Section 403 BNSS (criminal review — court cannot alter or review its judgment except to correct clerical / arithmetical error) — cite where relevant.
+- Section 403 BNSS (criminal review — court cannot alter or review its judgment except to correct clerical / arithmetical error) — cite where relevant.
 
 **Doctrinal anchors:**
 - Kamlesh Verma v. Mayawati, (2013) 8 SCC 320 (scope of review — narrow, not a rehearing).
@@ -725,13 +726,13 @@ REVIEW_PETITION = """## NICHE OVERLAY — REVIEW PETITION
 TRANSFER_PETITION = """## NICHE OVERLAY — TRANSFER PETITION
 
 **Structural skeleton:**
-1. Cause title — "IN THE SUPREME COURT OF INDIA / HIGH COURT OF [___]", "TRANSFER PETITION (CIVIL / CRIMINAL) NO. ___ OF [YEAR]", "[UNDER SECTION 25 CPC / SECTION 447 BNSS (formerly SECTION 406 CrPC) / ARTICLE 139A CONSTITUTION]", Petitioner v. Respondent.
+1. Cause title — "IN THE SUPREME COURT OF INDIA / HIGH COURT OF [___]", "TRANSFER PETITION (CIVIL / CRIMINAL) NO. ___ OF [YEAR]", "[UNDER SECTION 25 CPC / SECTION 447 BNSS / ARTICLE 139A CONSTITUTION]", Petitioner v. Respondent.
 2. Memo of parties.
 3. Prefatory paragraph — statement that the petition seeks transfer of [case name and number] from [transferor court] to [transferee court] on the grounds set out below.
 4. FACTS — (i) parties and cause of action of the underlying proceeding; (ii) court in which the proceeding is currently pending; (iii) stage of the proceeding.
 5. GROUNDS FOR TRANSFER — 3-6 numbered grounds, each fitting the statutory tests:
    For CPC transfer (Section 25 SC / Section 24 HC): expedient for the ends of justice — convenience of the parties and witnesses, avoidance of parallel proceedings, uniform adjudication.
-   For CrPC / BNSS transfer (Section 447 BNSS): reasonable apprehension that a fair and impartial trial cannot be had in the transferor court, or expedient for the ends of justice.
+   For a criminal transfer (Section 447 BNSS): reasonable apprehension that a fair and impartial trial cannot be had in the transferor court, or expedient for the ends of justice.
    For matrimonial transfer petitions (SC): financial hardship, safety concerns, minor children with the transferor.
 6. CONVENIENCE OF THE PARTIES — a separate paragraph analysing convenience of both parties, witnesses, and documents.
 7. PRAYER — transfer of the case to the transferee court; interim stay of the proceedings before the transferor court pending disposal.
@@ -743,8 +744,8 @@ TRANSFER_PETITION = """## NICHE OVERLAY — TRANSFER PETITION
 **Mandatory statutory anchors:**
 - Section 25 CPC (SC's power to transfer suits from one HC / subordinate court to another).
 - Section 24 CPC (HC's power to transfer within its own jurisdiction).
-- Section 447 BNSS / erstwhile Section 406 CrPC (SC's power to transfer criminal cases).
-- Section 448 BNSS / erstwhile Section 407 CrPC (HC's power to transfer criminal cases).
+- Section 447 BNSS (SC's power to transfer criminal cases).
+- Section 448 BNSS (HC's power to transfer criminal cases).
 - Article 139A of the Constitution (SC's power to transfer cases involving common questions of law from HCs to itself).
 
 **Doctrinal anchors (cite selectively on point):**
@@ -810,10 +811,10 @@ AFFIDAVIT_GENERIC = """## NICHE OVERLAY — AFFIDAVIT (Order XIX CPC / Section 2
 
 **Mandatory statutory anchors:**
 - Order XIX Rules 1-3 CPC (affidavits — form, contents, verification).
-- Section 336 BNSS (formerly Section 297 CrPC) — authorities before whom affidavits may be sworn.
+- Section 336 BNSS — authorities before whom affidavits may be sworn.
 - Order XIX of the Code of Civil Procedure, 1908 — affidavits in civil proceedings.
 - Notaries Act, 1952 — for notarised affidavits.
-- Sections 191-193 IPC / Sections 227-229 BNS — perjury (false statement on oath).
+- Sections 227-229 BNS — perjury (false statement on oath).
 
 **Do not do:**
 - Do not mix argument or legal submission into the numbered deposition paragraphs — an affidavit deposes to FACTS. Legal submissions belong in a written note of arguments or the pleading itself.

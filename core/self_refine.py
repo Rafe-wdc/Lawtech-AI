@@ -1459,8 +1459,14 @@ these MAJOR violations:
     numbers, saying that a repealed Act the query names was repealed and
     replaced by the Code and that accrued rights are saved; describing an
     uploaded document or an earlier award, settlement or order as it reads;
-    or a document filed in a proceeding that began under the old Act before
-    21.11.2025. Suggested_fix: delete the old Act's section number (the
+    a document filed in a proceeding that began under the old Act before
+    21.11.2025; or THE ONE CASE (the firm's lawyers, 2026-11-26): money due
+    under the Industrial Disputes Act that the query or documents show fell
+    due wholly before 21.11.2025, claimed under Section 33C(2) or 33C(1) of
+    that Act, cited alone, with one sentence on the saving by section 104
+    of the Code and section 6(e) of the General Clauses Act. In that case
+    the violation is the reverse: claiming that money under Section 59 of
+    the Industrial Relations Code. Suggested_fix: delete the old Act's section number (the
     whole bracket, clause or "read with" phrase); where it was the operative
     provision, use the Code section the draft already cites for the same
     point, or "Section [__] of the <Code>" when it cites none. For a
@@ -1491,7 +1497,10 @@ these MAJOR violations:
     under the Code on Wages goes to the authority appointed under its
     Section 45 (not the Industrial Tribunal); an adjudication under the
     Industrial Relations Code to the Industrial Tribunal (or the National
-    Industrial Tribunal); gratuity to the Controlling Authority. ALSO a
+    Industrial Tribunal); gratuity to the Controlling Authority. A Section
+    33C(2) application under the Industrial Disputes Act for dues from
+    before 21.11.2025 also goes to the Industrial Tribunal, never a Labour
+    Court. ALSO a
     violation: a prayer asking the Tribunal itself to issue the recovery
     certificate. Under Section 59 of the Industrial Relations Code the
     Tribunal decides the amount and the appropriate Government issues the

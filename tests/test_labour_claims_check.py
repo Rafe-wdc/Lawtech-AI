@@ -68,6 +68,15 @@ class TestCritiqueTemplate:
         assert "ONE sentence, without section numbers" in rule
 
 
+    def test_pre_code_industrial_disputes_dues_are_not_flagged_and_go_to_the_tribunal(self):
+        # 2026-11-26, the firm's lawyers: answer 5 = A, forum = Industrial Tribunal.
+        flat = " ".join(LABOUR_CRITIQUE_RULES.split())
+        rule = flat[flat.index("repealed_labour_act_cited"):flat.index("claim_outside_remedy")]
+        assert "THE ONE CASE (the firm's lawyers, 2026-11-26)" in rule
+        assert "claiming that money under Section 59 of the Industrial Relations Code" in rule
+        forum = flat[flat.index("wrong_labour_forum"):flat.index("unsupported_legal_assumption")]
+        assert "33C(2) application under the Industrial Disputes Act for dues from before 21.11.2025 also goes to the Industrial Tribunal" in forum
+
 class TestSelfRefineForwardsTheRules:
     def _run(self, **kw):
         seen = []

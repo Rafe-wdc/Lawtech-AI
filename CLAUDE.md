@@ -245,14 +245,15 @@ judge call that decides single-pass vs per-section. Before touching
      part of the draft, list details the client's account does not state;
      two Flash confirm calls must both
      find a detail unsupported. Code, not the model, then takes the words
-     out and refuses any correction that adds words of its own. A closing
-     note lists what was taken out. It fails closed: on error or a short
+     out and refuses any correction that adds words of its own. No note is
+     added (2026-11-26, user's decision: the answer is the draft alone); what
+     was taken out is logged. It fails closed: on error or a short
      budget the draft ships unchanged and the request is marked unverified.
      `ADDED_FACTS_CHECK=on|shadow|off`.
 
    **Notes for the lawyer never reach the filed copy (2026-11-12).** The
    warnings and notes a draft carries are for the screen (chat and draft
-   panel): "Details taken out", "Please check before filing", "Draft
+   panel): "Details taken out" (drafts saved before 2026-11-26), "Please check before filing", "Draft
    incomplete", the language and case-law warnings, and the failed-search
    line. `/pyapi/export` (Word and PDF, Markdown and panel paths) removes
    them via `core/lawyer_notes.py`. A new note must open with a bold lead,

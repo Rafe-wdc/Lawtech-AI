@@ -108,6 +108,19 @@ class TestLawInForceNote:
         assert "describe the holding without the old section number" in note
         assert "never say it was decided under the Code" in note
 
+    def test_pre_code_industrial_disputes_dues_take_section_33c(self):
+        # 2026-11-26, the firm's lawyers: answer 5 = A (Section 33C(2) of the
+        # ID Act for dues from before 21.11.2025), forum = Industrial Tribunal.
+        note = ss.law_in_force_note(["Industrial Disputes Act, 1947"], user_named=["Industrial Disputes Act"])
+        flat = " ".join(note.split())
+        assert "THE ONE CASE: money due under the Industrial Disputes Act, 1947 that fell due wholly before 21 November 2025" in flat
+        assert "Section 33C(2) of the Industrial Disputes Act, 1947" in flat
+        assert "section 6(e) of the General Clauses Act, 1897" in flat
+        assert "Address a Section 33C(2) application to the Industrial Tribunal" in flat
+        assert "never to a Labour Court" in flat
+        assert "Where the period is not given, or any part of the dues fell due on or after 21 November 2025, proceed under the Code" in flat
+        assert "except in the one case below where the old Act governs" in flat
+
     def test_old_act_not_named_by_the_user_is_not_to_be_cited(self):
         # 2026-11-25, user's decision: no old section unless the user asks for it.
         note = ss.law_in_force_note(["Payment of Wages Act, 1936", "Code on Wages, 2019"])

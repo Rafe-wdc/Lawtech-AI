@@ -226,6 +226,12 @@ def law_in_force_note(names: Iterable[str], user_named: Iterable[str] = ()) -> s
     never mentioned that Act. The 2026-11-25 wording still put "read with
     Section 33C(2) ... (since repealed)" into the title when the user named
     the Industrial Disputes Act, and the draft repeated it 12 times.
+
+    One case takes the old Act (the lawyers' answer 5, 2026-11-26): money
+    due under the Industrial Disputes Act that fell due wholly before the
+    Codes came into force is claimed under its section 33C, before the
+    Industrial Tribunal (their forum decision). The other repealed Acts
+    stay on the Codes until the lawyers decide them.
     """
     names = [n for n in names if n]
     if not involves_labour_law(names):
@@ -256,16 +262,29 @@ def law_in_force_note(names: Iterable[str], user_named: Iterable[str] = ()) -> s
         "- Proceed under the Code alone: the title, the body and the prayer cite only "
         "the Code's own section numbers. Do not cite a Code section unless its text, "
         "as retrieved, supports the point.",
-        "- Never cite a section number of a repealed Act: not in the title, body, "
-        "prayer or verification, not in brackets, and not as the \"erstwhile\", "
+        "- Never cite a section number of a repealed Act, except in the one case "
+        "below where the old Act governs: not in the title, body, prayer or "
+        "verification, not in brackets, and not as the \"erstwhile\", "
         "\"corresponding\" or \"saved\" provision. Do not mention a repealed Act the "
         "user's request or uploaded documents do not name.",
         "- Where the request names a repealed Act, or one of its sections (\"Section "
-        "33C(2)\"), use the Code section that replaces it and mention the named Act "
-        "ONCE, in one sentence and without its section numbers: the Code repealed and "
-        "replaced it (name the Code's repeal section), and the rights that accrued "
-        "under it are saved by that section and by section 6 of the General Clauses "
-        "Act, 1897.",
+        "33C(2)\"), and that case does not apply, use the Code section that replaces "
+        "it and mention the named Act ONCE, in one sentence and without its section "
+        "numbers: the Code repealed and replaced it (name the Code's repeal section), "
+        "and the rights that accrued under it are saved by that section and by "
+        "section 6 of the General Clauses Act, 1897.",
+        f"- THE ONE CASE: money due under the Industrial Disputes Act, 1947 that fell "
+        f"due wholly before {when} (the request or the documents give a period or date "
+        f"ending before then). The application proceeds under the Act's own provision, "
+        "cited alone as the operative one: Section 33C(2) of the Industrial Disputes "
+        "Act, 1947 to have money or a benefit computed, or Section 33C(1) for money "
+        "due under a settlement or award (the provisions sections 59(2) and 59(1) of "
+        "the Code replaced). Section 104 of the Industrial Relations Code, 2020 and "
+        "section 6(e) of the General Clauses Act, 1897 let a remedy for an accrued "
+        "right be started as if the Act were not repealed; say so once. Address a "
+        "Section 33C(2) application to the Industrial Tribunal, which took over the "
+        "Labour Courts' work, never to a Labour Court. Where the period is not given, "
+        f"or any part of the dues fell due on or after {when}, proceed under the Code.",
         "- A judgment decided under a repealed Act may be cited for what it held: "
         "describe the holding without the old section number, and never say it was "
         "decided under the Code.",

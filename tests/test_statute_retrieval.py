@@ -292,6 +292,12 @@ class TestWriterPrompts:
             assert "mention the named Act ONCE, in one sentence without its section numbers" in flat
             assert "since repealed" not in flat
             assert "EVERY CLAIM MUST LIE IN THIS DOCUMENT'S REMEDY AND FORUM" in flat
+            # 2026-11-26, the firm's lawyers: ID Act dues from before 21.11.2025
+            # go under Section 33C, before the Industrial Tribunal.
+            assert "ONE CASE TAKES THE OLD ACT" in flat and "except in the ONE CASE below" in flat
+            assert "\"Section 33C(2) of the Industrial Disputes Act, 1947\" to have it computed" in flat
+            assert "A Section 33C(2) application is addressed to the Industrial Tribunal, never to a Labour Court" in flat
+            assert "any part of the dues fell due on or after 21.11.2025, proceed under the Code" in flat
             assert "The Codes have no Labour Court" in flat
             # 2026-11-25: a Code on Wages claim was addressed to the Industrial
             # Tribunal when the rule named only the IR Code's forum.

@@ -9,7 +9,7 @@ signature. The /pyapi/export endpoint removes them on both download paths:
 the Markdown one (core/export.py) and the draft panel's block one
 (core/draft_docx.py).
 
-Six notes are written only into drafts, so they are removed wherever they
+Five notes are written only into drafts, so they are removed wherever they
 appear. The failed-court-search line is also written into research
 answers, where a saved memo should keep it, so it is removed only when the
 export is known to be a draft.
@@ -27,7 +27,6 @@ DRAFT_NOTE_MARKERS = (
     "**This draft came back in English",      # agents/drafting, language safety net
     "**Verify the case law before filing.**",  # agents/drafting, unverifiable citation
     "**Short version.**",                     # agents/document._BRIEF_NOTE, compact summary after a timeout
-    "**Claims left out**",                    # agents/drafting._claims_left_out_note
 )
 # agents/orchestrator._missing_sources_banner
 _SEARCH_FAILED_RE = re.compile(r"The .{1,80}? judgment search could not be completed in this run")

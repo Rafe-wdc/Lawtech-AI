@@ -1426,6 +1426,110 @@ Response to audit:
 """
 
 
+# Added to CRITIQUE_PROMPT, before "## What NOT to do", only for drafts on
+# labour law (agents/drafting passes it when the statute retrieval found
+# labour law, so DRAFTING_STATUTE_RETRIEVAL=off never sends it). Measured on
+# dev, 2026-11-25, with the Labour Codes fix live: a recovery application
+# pleaded gratuity and an invented retrenchment non-compliance, addressed
+# "the Labour Court / Industrial Tribunal", and an unpaid-wages application
+# that never named the Payment of Wages Act cited it in its title and beside
+# every definition.
+LABOUR_CRITIQUE_RULES = """## Labour-law drafts (this draft is on labour law)
+
+The four Labour Codes (Code on Wages, 2019; Industrial Relations Code, 2020;
+Code on Social Security, 2020; Occupational Safety, Health and Working
+Conditions Code, 2020) came into force on 21.11.2025 and repealed 29 Acts,
+among them the Industrial Disputes Act, 1947, the Payment of Wages, Minimum
+Wages, Payment of Bonus and Payment of Gratuity Acts, the EPF and ESI Acts,
+the Factories Act and the Contract Labour Act. ALSO audit this draft for
+these MAJOR violations:
+
+  repealed_labour_act_cited — a section number of a repealed Act is cited
+    anywhere in the draft, even when the user query names that Act or
+    section: in the title ("Section 59(2) of the Industrial Relations Code,
+    2020 read with Section 33C(2) of the Industrial Disputes Act, 1947
+    (since repealed)"), the body, the prayer or the verification, in
+    brackets ("[where the dues accrued before 21 November 2025: read with
+    Section 15 of the Payment of Wages Act, 1936]"), as "the erstwhile",
+    "corresponding" or "saved" provision, beside a definition ("Section
+    2(zr) of the Code and Section 2(s) of the Industrial Disputes Act"), or
+    in describing what a judgment held. ALSO a violation: a repealed Act the
+    user query does not name is mentioned at all; or one the query names is
+    mentioned more than once. NOT a violation: ONE sentence, without section
+    numbers, saying that a repealed Act the query names was repealed and
+    replaced by the Code and that accrued rights are saved; describing an
+    uploaded document or an earlier award, settlement or order as it reads;
+    or a document filed in a proceeding that began under the old Act before
+    21.11.2025. Suggested_fix: delete the old Act's section number (the
+    whole bracket, clause or "read with" phrase); where it was the operative
+    provision, use the Code section the draft already cites for the same
+    point, or "Section [__] of the <Code>" when it cites none. For a
+    judgment, keep the case and what it held, drop the old section number,
+    and never say the case was decided under the Code. Never supply a Code
+    section number from memory.
+
+  claim_outside_remedy — the draft pleads or prays for a head of claim its
+    own remedy cannot grant. A recovery application under Section 59 of the
+    Industrial Relations Code, 2020 covers money due under a settlement, an
+    award or the Code's lay-off, retrenchment and closure provisions, and a
+    benefit capable of being computed in money. It does NOT cover gratuity
+    (Controlling Authority), provident fund or ESI dues (their own
+    authorities), reinstatement, back wages not already awarded, or a
+    declaration that a termination or retrenchment was illegal (each needs
+    an industrial dispute decided first). ALSO a violation: a head the user
+    query never mentions, pleaded as the client's actual claim, for example
+    "non-compliance with the conditions precedent to retrenchment" on a
+    request that gives no facts of a retrenchment. In `issue`, name the head
+    and where it lies in one plain sentence; it is shown to the lawyer.
+    Suggested_fix: remove the head from the body and the prayer (do not
+    leave it as an option) and renumber.
+
+  wrong_labour_forum — a document filed today addresses "the Labour Court"
+    or "the Labour Court / Industrial Tribunal", or a forum other than the
+    one the Code names for it. The Codes have no Labour Court, and cases
+    pending before Labour Courts were transferred to the Tribunal. A claim
+    under the Code on Wages goes to the authority appointed under its
+    Section 45 (not the Industrial Tribunal); an adjudication under the
+    Industrial Relations Code to the Industrial Tribunal (or the National
+    Industrial Tribunal); gratuity to the Controlling Authority. ALSO a
+    violation: a prayer asking the Tribunal itself to issue the recovery
+    certificate. Under Section 59 of the Industrial Relations Code the
+    Tribunal decides the amount and the appropriate Government issues the
+    certificate to the Collector. Suggested_fix: name the forum the Code
+    names; route a Section 59 certificate prayer through the Government.
+
+  unsupported_legal_assumption — the draft states as fact a premise the
+    user never gave: that the dues accrued before (or after) 21.11.2025,
+    that a settlement or an award exists, a number of workers, an admission
+    by the employer. Suggested_fix: a placeholder, or one bracketed choice,
+    in place of the assertion.
+
+  repeated_ground — the same legal proposition is argued in three or more
+    paragraphs (for example "the claim is a pre-existing right capable of
+    computation" restated in the facts, the grounds and the limitation
+    paragraph). Suggested_fix: keep the fullest statement, delete the
+    repeats, renumber.
+
+  verification_reference_mismatch — the Verification cites paragraph
+    numbers the draft does not have ("paragraphs 1 to 20" in a draft of 14
+    paragraphs), or a range that leaves numbered paragraphs out.
+    Suggested_fix: give the draft's actual paragraph range.
+"""
+
+_WHAT_NOT_TO_DO = "\n## What NOT to do\n"
+
+
+def _critique_template(extra_rules: str) -> str:
+    """CRITIQUE_PROMPT, with `extra_rules` inserted before "What NOT to do".
+
+    The extra rules are literal text, so their braces are escaped for the
+    template. With no extra rules the prompt is CRITIQUE_PROMPT unchanged."""
+    if not (extra_rules or "").strip():
+        return CRITIQUE_PROMPT
+    block = extra_rules.replace("{", "{{").replace("}", "}}").rstrip("\n")
+    return CRITIQUE_PROMPT.replace(_WHAT_NOT_TO_DO, "\n" + block + "\n" + _WHAT_NOT_TO_DO, 1)
+
+
 REFINE_PROMPT = INJECTION_GUARD_PREAMBLE + """You are a senior Indian legal practitioner refining a draft response.
 
 A previous attempt was generated and an auditor found specific violations of
@@ -1785,6 +1889,7 @@ async def _critique(
     response: str,
     critic_llm=None,
     retrieved_sources_whitelist: str = "",
+    extra_rules: str = "",
 ) -> Critique:
     """Run a single critique LLM call. Returns a Critique (passes + violations).
 
@@ -1835,7 +1940,7 @@ async def _critique(
                 temperature=0.0, max_output_tokens=4096, thinking_budget=0,
             )).with_structured_output(Critique, include_raw=True)
             intent_json = intent.model_dump_json(indent=2)
-            prompt = _prompt_for(CRITIQUE_PROMPT, critic_llm)
+            prompt = _prompt_for(_critique_template(extra_rules), critic_llm)
             chain = prompt | llm
             # Bound the critic call. Without this, a hung Gemini Flash
             # blocks the caller's drafting semaphore slot until gunicorn
@@ -2092,6 +2197,7 @@ async def self_refine(
     placeholder_mode: bool = False,
     shrink_floor: float = 0.7,
     cumulative_shrink_floor: float = 0.65,
+    extra_critique_rules: str = "",
 ) -> tuple[str, list[Critique]]:
     """Generate-critique-refine loop over an existing response.
 
@@ -2113,6 +2219,11 @@ async def self_refine(
       the audit layer — localize_prompt's directive is the primary
       defence, but the critic is the safety net when Gemini ignores
       the directive.
+
+    `extra_critique_rules` is inserted into CRITIQUE_PROMPT before "What NOT
+    to do" on every critique of this call (drafting passes
+    LABOUR_CRITIQUE_RULES for labour-law drafts). Empty by default: the
+    prompt is then CRITIQUE_PROMPT unchanged.
 
     Returns:
       (final_response, list_of_Critiques) — the critique list is the
@@ -2210,6 +2321,7 @@ async def self_refine(
         critique = await _critique(
             user_query, critic_intent, current, critic_llm,
             retrieved_sources_whitelist=_whitelist,
+            extra_rules=extra_critique_rules,
         )
         # Q-19 fix: in placeholder mode (drafting produced a no-case-facts
         # draft whose case-specific fields are intentionally bracketed

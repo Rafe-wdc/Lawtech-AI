@@ -72,7 +72,7 @@ from core.language import (
 )
 from core.logger import get_logger, log_time, short_err
 from core.progress import progress
-from core.self_refine import self_refine
+from core.self_refine import self_refine, LABOUR_CRITIQUE_RULES
 
 log = get_logger("Drafting")
 
@@ -1927,8 +1927,19 @@ class _ContextBlocks(dict):
     A dict subclass rather than a tuple return so every existing caller and
     test that treats this as a plain `dict[str, str]` keeps working; consumers
     that want the registry read `getattr(ctx, "registry", None)`.
+
+    `labour_law` is True when the statute retrieval found the matter is on
+    labour law (it built the law-in-force note); drafting_node then gives
+    the critic LABOUR_CRITIQUE_RULES.
     """
     registry = None
+    labour_law = False
+
+
+def _labour_rules_apply(gathered_context) -> bool:
+    """The writers' *_LABOUR_CODES prompts: switch on AND a labour-law draft."""
+    from core.statute_retrieval import mode as _statute_mode
+    return _statute_mode() != "off" and bool(getattr(gathered_context, "labour_law", False))
 
 
 def _registry_from_hits(newacts_t, legis_t, judg_t):
@@ -2026,11 +2037,16 @@ def _registry_from_hits(newacts_t, legis_t, judg_t):
     return registry
 
 
-async def _gather_relevant_context(query: str) -> dict[str, str]:
+async def _gather_relevant_context(query: str,
+                                   named_acts: list[str] | None = None) -> dict[str, str]:
     """Run the domain retrievers in parallel; return labelled blocks.
 
     Each block is a string ready to drop into the generation prompt.
     Returns {} when ES is down — generation still proceeds (degraded).
+
+    `named_acts` (UserIntent.named_acts) drives the per-Act statute retrieval
+    in core.statute_retrieval; when it does not apply, the legislation block
+    is built exactly as before.
     """
     def _safe_invoke(tool, kwargs):
         try:
@@ -2078,8 +2094,10 @@ async def _gather_relevant_context(query: str) -> dict[str, str]:
         log.info("Statute retrieval filters parsed from query",
                  sections=_sec_nums, act=_act_name)
 
+    from core import statute_retrieval as _sr
+
     # Run all retrievers in parallel.
-    newacts_t, legis_t, judg_t, sci_t = await asyncio.gather(
+    newacts_t, legis_t, judg_t, sci_t, statute_ctx = await asyncio.gather(
         _run(search_newacts, _newacts_args),
         _run(search_legislation, {"query": query}),
         _run(search_judgments, {"query": query}),
@@ -2091,8 +2109,17 @@ async def _gather_relevant_context(query: str) -> dict[str, str]:
         # on precisely the requests that ask for case law.
         _run(sci_judgment_tools.search_by_topic,
              {"query": _topical_query(query), "top_k": 3}),
+        _sr.gather_statutes(query, named_acts),
         return_exceptions=False,
     )
+    # No statute named, but the old retrieval landed on a labour Act ("a
+    # claim for unpaid gratuity" -> Payment of Gratuity Act, repealed): run
+    # the statute retrieval from that Act so the Code that replaced it, and
+    # the law-in-force note, still reach the writer.
+    if statute_ctx is None:
+        _implicit = _sr.labour_acts_in(legis_t)
+        if _implicit:
+            statute_ctx = await _sr.gather_statutes(query, _implicit)
 
     def _format_es_hits(result, label: str, max_hits: int = 3,
                        max_chars_per_hit: int = 800) -> str:
@@ -2166,13 +2193,22 @@ async def _gather_relevant_context(query: str) -> dict[str, str]:
     blocks = _ContextBlocks()
     n = _format_es_hits(newacts_t, "RELEVANT BNS / BNSS / BSA SECTIONS")
     if n: blocks["newacts"] = n
-    l = _format_es_hits(legis_t, "RELEVANT LEGISLATION SECTIONS")
+    if statute_ctx is not None and statute_ctx.hits:
+        # Sections picked per named Act, in full, behind the law-in-force
+        # note. The registry is built from the same hits.
+        legis_t = {"hits": statute_ctx.hits, "source": statute_ctx.hits[0]["source"]}
+        l = _sr.format_block(statute_ctx)
+    else:
+        l = _format_es_hits(legis_t, "RELEVANT LEGISLATION SECTIONS")
+        if statute_ctx is not None and statute_ctx.note:
+            l = statute_ctx.note + "\n" + l
     if l: blocks["legislation"] = l
     j = _format_es_hits(judg_t, "RELEVANT HIGH COURT JUDGMENTS")
     if j: blocks["judgments"] = j
     s = _format_sci(sci_t)
     if s: blocks["sci"] = s
     blocks.registry = _registry_from_hits(newacts_t, legis_t, judg_t)
+    blocks.labour_law = bool(statute_ctx is not None and statute_ctx.note)
     log.info("Drafting source registry built",
              records=len(blocks.registry) if blocks.registry else 0)
 
@@ -2240,10 +2276,16 @@ async def _generate_single_pass(
     English legal terms of art). Empty string is a no-op — the base
     prompt handles the matter on its own.
     """
-    from config.prompts import DRAFTING_SYSTEM_PROMPT
+    from config.prompts import DRAFTING_SYSTEM_PROMPT, DRAFTING_SYSTEM_PROMPT_LABOUR_CODES
     from langchain_core.messages import SystemMessage, HumanMessage
 
-    system_prompt = localize_prompt(DRAFTING_SYSTEM_PROMPT, user_language, user_intent)
+    # The Labour Codes / no-facts rules reach only a draft the statute
+    # retrieval found to be on labour law, and only with the switch on; every
+    # other draft gets the previous prompt byte for byte (2026-11-26: the
+    # rules had reached every draft while the switch was on).
+    _base_prompt = (DRAFTING_SYSTEM_PROMPT_LABOUR_CODES if _labour_rules_apply(gathered_context)
+                    else DRAFTING_SYSTEM_PROMPT)
+    system_prompt = localize_prompt(_base_prompt, user_language, user_intent)
     if niche_overlay:
         system_prompt = system_prompt + "\n\n" + niche_overlay
     if review_and_redraft_mode:
@@ -2994,7 +3036,7 @@ async def _generate_section_pair(
     pair system prompt AFTER localisation so overlay statutory anchors
     and section headings survive the localiser.
     """
-    from config.prompts import DRAFTING_SECTION_PAIR_PROMPT
+    from config.prompts import DRAFTING_SECTION_PAIR_PROMPT, DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES
     from langchain_core.messages import SystemMessage, HumanMessage
 
     # In review-and-redraft mode, `reference_draft` is the entire uploaded
@@ -3038,7 +3080,9 @@ async def _generate_section_pair(
             )
 
     system_prompt = localize_prompt(
-        DRAFTING_SECTION_PAIR_PROMPT, user_language, user_intent,
+        DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES if _labour_rules_apply(gathered_context)
+        else DRAFTING_SECTION_PAIR_PROMPT,
+        user_language, user_intent,
     )
     if niche_overlay:
         system_prompt = system_prompt + "\n\n" + niche_overlay
@@ -3768,6 +3812,40 @@ def _fit_plan_to_budget(
 
 
 _UNRESOLVED_REVIEW_BANNER_MARKER = "**Please check before filing**"
+_CLAIMS_LEFT_OUT_MARKER = "**Claims left out**"
+
+
+def _claims_left_out_note(history) -> str:
+    """Closing note naming the claims the review took out of a labour draft.
+
+    The labour-law critic rules (core.self_refine.LABOUR_CRITIQUE_RULES)
+    flag `claim_outside_remedy`: a head the application cannot grant, such
+    as gratuity in a recovery application, which the refiner then removes.
+    The lawyer needs to know it went and where it lies. Listed only when the
+    first critique raised it and the closing critique, which did run, no
+    longer does, so the note never reports a removal that did not happen.
+    `history` is the Critique list self_refine returns. Pure function.
+    """
+    from core.self_refine import _critique_is_verifier_unavailable
+    if not history or len(history) < 2:
+        return ""
+    final = history[-1]
+    if _critique_is_verifier_unavailable(final):
+        return ""
+    def _flagged(c):
+        return [v for v in (getattr(c, "violations", None) or [])
+                if (getattr(v, "field", "") or "") == "claim_outside_remedy"]
+    if _flagged(final):
+        return ""
+    issues = [(getattr(v, "issue", "") or "").strip().rstrip(".") for v in _flagged(history[0])]
+    issues = [i for i in issues if i][:4]
+    if not issues:
+        return ""
+    return (
+        "\n\n---\n\n> ⚠ **Claims left out** — the review took these out of the "
+        "draft because this application cannot grant them:\n"
+        + "\n".join(f"> - {i}." for i in issues) + "\n"
+    )
 
 
 def _unresolved_review_banner(history) -> str:
@@ -5799,7 +5877,8 @@ async def drafting_node(state: LegalAgentState) -> dict:
             # No corpus lookup happened on this path, so there is no English
             # translation to plan against; the judge falls back to `query`.
             english_query = ""
-            gathered_ctx = await _gather_relevant_context(query)
+            gathered_ctx = await _gather_relevant_context(
+                query, getattr(intent_obj, "named_acts", None))
         elif _INLINED_PRIOR_DRAFT_MARKER in query:
             # (c) Directive follow-up whose query already carries the full
             #     prior draft (inlined by agents/memory.py). The prior draft
@@ -5821,7 +5900,8 @@ async def drafting_node(state: LegalAgentState) -> dict:
             reference_source = "<prior_turn:inlined>"
             reference_kind = "prior_turn"
             english_query = ""
-            gathered_ctx = await _gather_relevant_context(query)
+            gathered_ctx = await _gather_relevant_context(
+                query, getattr(intent_obj, "named_acts", None))
         else:
             # Resolve the niche BEFORE the reference lookup so it can pin the
             # canonical template and skip the LLM tie-break. Memoised in
@@ -5848,7 +5928,8 @@ async def drafting_node(state: LegalAgentState) -> dict:
                         niche_key=_early_niche_key,
                         user_facts=user_facts,
                     ),
-                    _gather_relevant_context(query),
+                    _gather_relevant_context(
+                        query, getattr(intent_obj, "named_acts", None)),
                 )
         if gathered_ctx:
             progress(
@@ -5977,6 +6058,7 @@ async def drafting_node(state: LegalAgentState) -> dict:
         # Long-term the critic prompt should gain a review-and-redraft mode
         # branch that trusts the uploaded document's shape; for now the
         # cleanest fix is to short-circuit the loop.
+        _claims_note = ""
         if draft and intent_obj is not None and not use_upload_as_ref:
             try:
                 progress(
@@ -6033,6 +6115,12 @@ async def drafting_node(state: LegalAgentState) -> dict:
                     # paragraph costs 1-2% of a 20K draft, not 13%.
                     shrink_floor=0.90,
                     cumulative_shrink_floor=0.85,
+                    # Labour-law checks (repealed Act cited, a claim the
+                    # remedy cannot grant, wrong forum, ...), only for drafts
+                    # the statute retrieval found to be on labour law.
+                    extra_critique_rules=(
+                        LABOUR_CRITIQUE_RULES
+                        if getattr(gathered_ctx, "labour_law", False) else ""),
                 )
                 # Did the critic's `statute_era_mismatch` category actually
                 # repair it? Same check, after the refiner, so the pair of
@@ -6079,6 +6167,7 @@ async def drafting_node(state: LegalAgentState) -> dict:
                         )
                     else:
                         draft = refined_draft
+                        _claims_note = _claims_left_out_note(refine_history)
                         # Audit 2026-09-15: the refiner re-emits the whole
                         # draft, so rerun the mechanical repairs (idempotent)
                         # or anything it reintroduces ships unrepaired.
@@ -6143,6 +6232,10 @@ async def drafting_node(state: LegalAgentState) -> dict:
         # by LLM passes against the client's own account, taken out word by
         # word in code. Why the critic cannot carry it: core/added_facts.py.
         draft = await _take_out_added_facts(draft, user_facts, original_query, state)
+        # After the added-facts check, so that check never reads the note as
+        # part of the document.
+        if _claims_note and _CLAIMS_LEFT_OUT_MARKER not in draft:
+            draft = draft.rstrip() + _claims_note
 
         # --- 9. Build AgentResult with source attribution ---
         if reference_kind == "es":

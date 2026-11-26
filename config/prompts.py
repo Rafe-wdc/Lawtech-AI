@@ -2612,6 +2612,20 @@ DRAFTING_SECTION_PAIR_PROMPT += (
 #   * The Labour Codes came into force on 21.11.2025 and repealed 29 Acts;
 #     drafts were still filed under s.33C(2) of the Industrial Disputes Act
 #     and cited the Bonus, Gratuity and Factories Acts as current law.
+#   * 2026-11-25: a repealed Act is cited only when the user names it, and
+#     then only as the provision saved for accrued rights, after the Code's
+#     (user's decision: no old section unless asked). The earlier wording gave
+#     the old provision as a bracketed alternative, which put the Payment of
+#     Wages Act into the title and every definition of an unpaid-wages
+#     application that never mentioned it. Recovery drafts also pleaded
+#     gratuity and retrenchment heads the remedy cannot grant, and named
+#     "Labour Court / Industrial Tribunal" as the forum.
+#   * 2026-11-26 (user's lawyer team: new sections only): a repealed Act's
+#     section numbers are never cited, even when the user names the Act; the
+#     named Act is mentioned once, without numbers. The 2026-11-25 wording put
+#     "read with Section 33C(2) ... (since repealed)" in the title of a
+#     recovery application that named the Industrial Disputes Act, and the
+#     draft repeated the old section 12 times.
 #   * With no facts given, drafts pleaded every head of claim as the
 #     client's and padded with rhetoric.
 # Kept apart so that a server with the switch off (production, via its .env)
@@ -2624,17 +2638,40 @@ _LABOUR_CODES_RULE_SINGLE_PASS = (
     "     Industrial Disputes Act, 1947, the Payment of Wages, Minimum Wages and\n"
     "     Payment of Bonus Acts, the Payment of Gratuity Act, the EPF and ESI\n"
     "     Acts, the Factories Act and the Contract Labour Act. A document filed\n"
-    "     today is grounded on the Code. A repealed Act still governs only what\n"
-    "     the Code's savings clause and section 6 of the General Clauses Act,\n"
-    "     1897 preserve (rights accrued, and proceedings begun, before\n"
-    "     21.11.2025). Where the facts place the matter in that period, cite the\n"
-    "     old provision with the Code's corresponding provision. Where they do\n"
-    "     not say when the right accrued, ground the document on the Code and\n"
-    "     give the old provision as one bracketed alternative — never cite the\n"
-    "     old Act and the Code together as joint bases. Code section\n"
-    "     numbers do not follow the old Acts' numbers: take them from the LAW IN\n"
-    "     FORCE note and the sections in the RELEVANT LEGAL CONTEXT block, never\n"
-    "     from memory.\n"
+    "     today proceeds under the Code alone: its title, body and prayer cite\n"
+    "     only the Code's sections. NEVER CITE A SECTION NUMBER OF A REPEALED\n"
+    "     ACT: not in brackets, not as the \"erstwhile\", \"corresponding\" or\n"
+    "     \"saved\" provision, and not when describing a judgment (say what the\n"
+    "     court held, without the old number, and never that it was decided\n"
+    "     under the Code). Do not mention a repealed Act the user's request or\n"
+    "     documents do not name. When the user names one, or one of its\n"
+    "     sections (\"Section 33C(2)\"), use the Code section that replaces it\n"
+    "     and mention the named Act ONCE, in one sentence without its section\n"
+    "     numbers: the Code repealed and replaced it, and the Code's savings\n"
+    "     clause and section 6 of the General Clauses Act, 1897 save the rights\n"
+    "     that accrued under it. Describing an uploaded document, or an earlier\n"
+    "     award, settlement or order, as it reads is not citing the Act. A\n"
+    "     document filed in a proceeding begun under the old Act before\n"
+    "     21.11.2025 keeps that proceeding's title. Do not state\n"
+    "     whether the right accrued before or after 21.11.2025 unless the user\n"
+    "     said so. Code section numbers do not follow the old Acts' numbers:\n"
+    "     take them from the LAW IN FORCE note and the sections in the RELEVANT\n"
+    "     LEGAL CONTEXT block, never from memory.\n"
+    "   - EVERY CLAIM MUST LIE IN THIS DOCUMENT'S REMEDY AND FORUM. Plead only\n"
+    "     the heads of claim the chosen remedy can grant. A head with a forum of\n"
+    "     its own (gratuity before the Controlling Authority; provident fund or\n"
+    "     ESI dues before their authorities), or one that needs an industrial\n"
+    "     dispute decided first (reinstatement, back wages not yet awarded, a\n"
+    "     declaration that a termination or retrenchment was illegal), is left\n"
+    "     out of a recovery application, not offered as an option. Address the\n"
+    "     forum the Code itself names for this document: a claim under the Code\n"
+    "     on Wages goes to the authority appointed under its section 45; an\n"
+    "     adjudication under the Industrial Relations Code to the Industrial\n"
+    "     Tribunal (or the National Industrial Tribunal); gratuity to the\n"
+    "     Controlling Authority. The Codes have no Labour Court, and cases\n"
+    "     pending before Labour Courts were transferred to the Tribunal, so a\n"
+    "     reference format addressed to a Labour Court does not decide the\n"
+    "     forum.\n"
 )
 _NO_FACTS_RULE_SINGLE_PASS = (
     "\n"
@@ -2669,14 +2706,35 @@ _LABOUR_CODES_RULE_SECTIONWISE = (
     "Conditions Code, 2020 came into force on 21.11.2025 and repealed 29 Acts — among them the "
     "Industrial Disputes Act, 1947, the Payment of Wages, Minimum Wages and Payment of Bonus Acts, "
     "the Payment of Gratuity Act, the EPF and ESI Acts, the Factories Act and the Contract Labour "
-    "Act. A document filed today is grounded on the Code. A repealed Act still governs only what "
-    "the Code's savings clause and section 6 of the General Clauses Act, 1897 preserve (rights "
-    "accrued, and proceedings begun, before 21.11.2025). Where the facts place the matter in that "
-    "period, cite the old provision with the Code's corresponding provision. Where they do not "
-    "say when the right accrued, ground the document on the Code and give the old provision as "
-    "one bracketed alternative — never cite the old Act and the Code together as joint bases. "
-    "Code section numbers do not follow the old Acts' numbers: take them from the LAW IN FORCE "
-    "note and the sections in the RELEVANT LEGAL CONTEXT block, never from memory.\n"
+    "Act. A document filed today proceeds under the Code alone: its title, body and prayer cite "
+    "only the Code's sections. NEVER CITE A SECTION NUMBER OF A REPEALED ACT: not in brackets, not "
+    "as the \"erstwhile\", \"corresponding\" or \"saved\" provision, and not when describing a "
+    "judgment (say what the court held, without the old number, and never that it was decided "
+    "under the Code). Do not mention a repealed Act the user's request or documents do not name. "
+    "When the user names one, or one of its sections (\"Section 33C(2)\"), use the Code section "
+    "that replaces it and mention the named Act ONCE, in one sentence without its section "
+    "numbers: the Code repealed and replaced it, and the Code's savings clause and section 6 of "
+    "the General Clauses Act, 1897 save the rights that accrued under it (not again if the "
+    "DOCUMENT SO FAR already says so). Describing an uploaded document, or an earlier award, "
+    "settlement or order, as it reads is not citing the Act. A document filed in a proceeding "
+    "begun under the old Act before 21.11.2025 keeps that proceeding's title. Do not state whether the "
+    "right accrued before or after "
+    "21.11.2025 unless the user said so. Code section numbers do not follow the old Acts' "
+    "numbers: take them from the LAW IN FORCE note and the sections in the RELEVANT LEGAL CONTEXT "
+    "block, never from memory.\n"
+    "   A5. EVERY CLAIM MUST LIE IN THIS DOCUMENT'S REMEDY AND FORUM. Plead only the heads of "
+    "claim the chosen remedy can grant. A head with a forum of its own (gratuity before the "
+    "Controlling Authority; provident fund or ESI dues before their authorities), or one that "
+    "needs an industrial dispute decided first (reinstatement, back wages not yet awarded, a "
+    "declaration that a termination or retrenchment was illegal), is left out of a recovery "
+    "application, not offered as an option. Address the forum the Code itself names for this "
+    "document: a claim under the Code on Wages goes to the authority appointed under its section "
+    "45; an adjudication under the Industrial Relations Code to the Industrial Tribunal (or the "
+    "National Industrial Tribunal); gratuity to the Controlling Authority. The Codes have no Labour "
+    "Court, and cases pending before Labour Courts were transferred to the Tribunal. This holds in "
+    "the cause title and in every heading: where the section plan or the reference format names a "
+    "Labour Court (\"IN THE LABOUR COURT\", \"Labour Court / Industrial Tribunal\"), write the "
+    "forum the Code names instead.\n"
 )
 
 

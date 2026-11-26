@@ -57,17 +57,66 @@ class TestRepealedActs:
         assert ss.labour_code_named(name) is not None
 
 
+class TestNamedInRequest:
+    @pytest.mark.parametrize("act, text", [
+        ("Industrial Disputes Act, 1947", "Draft a Recovery application with respect to Industrial "
+                                          "Relations Code as well as industrial dispute act under Indian laws"),
+        ("Industrial Disputes Act, 1947", "an application under Section 33C(2) of the ID Act"),
+        ("Payment of Bonus Act, 1965", "Draft an application for payment of bonus under the Payment of Bonus Act, 1965"),
+        ("Contract Labour (Regulation and Abolition) Act, 1970", "a complaint under the Contract Labour Act"),
+        ("Code on Wages, 2019", "a claim under the Code on Wages"),
+        ("Industrial Relations Code, 2020", "a notice of strike under the IR Code"),
+    ])
+    def test_named(self, act, text):
+        assert ss.named_in_request(act, text)
+
+    @pytest.mark.parametrize("act, text", [
+        # 2026-11-25: the intent extractor listed these for this request.
+        ("Payment of Wages Act, 1936", "Draft a recovery application for unpaid wages of a factory worker"),
+        ("Minimum Wages Act, 1948", "Draft a recovery application for unpaid wages of a factory worker"),
+        ("Factories Act, 1948", "Draft a recovery application for unpaid wages of a factory worker"),
+        ("Payment of Gratuity Act, 1972", "Draft a claim for unpaid gratuity of a retired employee"),
+        ("Industrial Disputes Act, 1947", "a statement of claim before the Industrial Tribunal"),
+    ])
+    def test_not_named(self, act, text):
+        assert not ss.named_in_request(act, text)
+
+
 class TestLawInForceNote:
     def test_empty_when_no_labour_statute(self):
         assert ss.law_in_force_note([]) == ""
         assert ss.law_in_force_note(["Negotiable Instruments Act, 1881", "Hindu Marriage Act, 1955"]) == ""
 
     def test_names_the_repealed_act_and_its_code(self):
-        note = ss.law_in_force_note(["Industrial Relations Code, 2020", "industrial dispute act"])
+        note = ss.law_in_force_note(["Industrial Relations Code, 2020", "industrial dispute act"],
+                                    user_named=["industrial dispute act"])
         assert "21 November 2025" in note
-        assert "Industrial Disputes Act, 1947 named in this matter is REPEALED" in note
+        assert "The request names the Industrial Disputes Act, 1947, which is REPEALED" in note
         assert "Industrial Relations Code, 2020 (section 104)" in note
         assert "section 6 of the General Clauses Act, 1897" in note
+        assert "Mention it once, without its section numbers." in note
+        assert "mention the named Act ONCE, in one sentence and without its section numbers" in note
+
+    def test_named_old_act_gets_no_section_numbers(self):
+        # 2026-11-26, user's lawyer team: new sections only. The 2026-11-25
+        # wording titled a recovery application "Section 59(2) ... read with
+        # Section 33C(2) ... (since repealed)" and repeated 33C(2) 12 times.
+        note = ss.law_in_force_note(["Industrial Disputes Act, 1947"], user_named=["Industrial Disputes Act"])
+        assert "Never cite a section number of a repealed Act" in note
+        assert "\"saved\" provision" in note
+        assert "since repealed" not in note and "read with Section 33C(2)" not in note
+        assert "describe the holding without the old section number" in note
+        assert "never say it was decided under the Code" in note
+
+    def test_old_act_not_named_by_the_user_is_not_to_be_cited(self):
+        # 2026-11-25, user's decision: no old section unless the user asks for it.
+        note = ss.law_in_force_note(["Payment of Wages Act, 1936", "Code on Wages, 2019"])
+        assert "The Payment of Wages Act, 1936 is REPEALED" in note
+        assert "The request does not name it: do not mention it." in note
+        assert "Do not mention a repealed Act the user's request or uploaded documents do not name" in note
+        assert "not in brackets" in note
+        # The earlier wording asked for exactly this bracket.
+        assert "read with ...]" not in note and "bracketed alternative" not in note
 
     def test_lists_every_code_so_unnamed_acts_are_covered(self):
         # A recovery draft cited the Bonus, Gratuity and Factories Acts although

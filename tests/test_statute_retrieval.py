@@ -153,6 +153,27 @@ class TestGather:
         assert [(h["act"], h["section"].lower()) for h in ctx.hits] == [
             ("Industrial Disputes Act, 1947", "33c"), ("Industrial Relations Code, 2020", "59")]
         assert "REPEALED" in ctx.note and "REPEALED" in seen["note"]
+        assert "The request names the Industrial Disputes Act, 1947" in ctx.note
+
+    def test_act_not_in_the_users_words_is_not_the_users(self, monkeypatch):
+        # The intent extractor (or the old search, on drafting's implicit
+        # path) supplied the ID Act; the request never names it. The note must
+        # not tell the writer the user asked for it.
+        monkeypatch.setenv("DRAFTING_STATUTE_RETRIEVAL", "labour")
+        self._stub(monkeypatch, lambda acts: [(1, "59")])
+        ctx = asyncio.run(sr.gather_statutes("Draft a recovery application for unpaid dues",
+                                             ["Industrial Disputes Act, 1947"]))
+        assert "The Industrial Disputes Act, 1947 is REPEALED" in ctx.note
+        assert "The request does not name it: do not mention it." in ctx.note
+        assert "The request names" not in ctx.note
+
+    def test_act_in_the_users_words_is_the_users(self, monkeypatch):
+        monkeypatch.setenv("DRAFTING_STATUTE_RETRIEVAL", "labour")
+        self._stub(monkeypatch, lambda acts: [(1, "59")])
+        ctx = asyncio.run(sr.gather_statutes(
+            "Draft a Recovery application with respect to Industrial Relations Code as well as "
+            "industrial dispute act under Indian laws", ["Industrial Disputes Act, 1947"]))
+        assert "The request names the Industrial Disputes Act, 1947" in ctx.note
 
     def test_picker_failure_keeps_explicit_sections(self, monkeypatch):
         monkeypatch.setenv("DRAFTING_STATUTE_RETRIEVAL", "labour")
@@ -187,7 +208,9 @@ class TestGather:
         ctx = asyncio.run(sr.gather_statutes("Draft a claim for unpaid gratuity of a retired employee", []))
         assert seen["acts"] == ["Payment of Gratuity Act 1972.csv", "Code on Social Security 2020.csv"]
         assert [h["act"] for h in ctx.hits] == ["Code on Social Security 2020"]
-        assert "Payment of Gratuity Act, 1972 named in this matter is REPEALED" in ctx.note
+        # Inferred, not named by the user.
+        assert "The Payment of Gratuity Act, 1972 is REPEALED" in ctx.note
+        assert "The request does not name it: do not mention it." in ctx.note
 
     def test_no_act_named_and_not_labour_touches_nothing(self, monkeypatch):
         monkeypatch.setenv("DRAFTING_STATUTE_RETRIEVAL", "labour")
@@ -249,15 +272,95 @@ class TestWriterPrompts:
                               (p.DRAFTING_SECTION_PAIR_PROMPT, p.DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES)):
             assert "LABOUR CODES ARE IN FORCE" not in base and "NO FACTS GIVEN" not in base
             assert "LABOUR CODES ARE IN FORCE" in variant and "NO FACTS GIVEN" in variant
-        assert len(p.DRAFTING_SYSTEM_PROMPT_LABOUR_CODES) == len(p.DRAFTING_SYSTEM_PROMPT) + 1254 + 773
-        assert len(p.DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES) == len(p.DRAFTING_SECTION_PAIR_PROMPT) + 746 + 1172
+        assert len(p.DRAFTING_SYSTEM_PROMPT_LABOUR_CODES) == len(p.DRAFTING_SYSTEM_PROMPT) + len(
+            p._LABOUR_CODES_RULE_SINGLE_PASS) + len(p._NO_FACTS_RULE_SINGLE_PASS)
+        assert len(p.DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES) == len(p.DRAFTING_SECTION_PAIR_PROMPT) + len(
+            p._NO_FACTS_RULE_SECTIONWISE) + len(p._LABOUR_CODES_RULE_SECTIONWISE)
 
-    def test_both_writers_choose_by_the_switch(self):
+    def test_old_act_only_when_named_and_claims_must_fit_the_remedy(self):
+        # 2026-11-25: an unpaid-wages application that never named the Payment
+        # of Wages Act cited it in the title and beside every definition, as
+        # the "bracketed alternative" the earlier wording asked for.
+        import config.prompts as p
+        for variant in (p.DRAFTING_SYSTEM_PROMPT_LABOUR_CODES, p.DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES):
+            flat = " ".join(variant.split())
+            assert "bracketed alternative" not in flat
+            assert "Do not mention a repealed Act the user's request or documents do not name" in flat
+            # 2026-11-26, user's lawyer team: new sections only, even when the
+            # user names the old Act.
+            assert "NEVER CITE A SECTION NUMBER OF A REPEALED ACT" in flat
+            assert "mention the named Act ONCE, in one sentence without its section numbers" in flat
+            assert "since repealed" not in flat
+            assert "EVERY CLAIM MUST LIE IN THIS DOCUMENT'S REMEDY AND FORUM" in flat
+            assert "The Codes have no Labour Court" in flat
+            # 2026-11-25: a Code on Wages claim was addressed to the Industrial
+            # Tribunal when the rule named only the IR Code's forum.
+            assert "a claim under the Code on Wages goes to the authority appointed under its section 45" in flat
+
+    def test_both_writers_choose_by_the_switch_and_the_matter(self):
         import inspect
         import agents.drafting as d
         src = inspect.getsource(d)
-        assert "DRAFTING_SYSTEM_PROMPT_LABOUR_CODES if _statute_mode() != \"off\"" in src
-        assert "DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES if _statute_mode() != \"off\"" in src
+        assert "DRAFTING_SYSTEM_PROMPT_LABOUR_CODES if _labour_rules_apply(gathered_context)" in src
+        assert "DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES if _labour_rules_apply(gathered_context)" in src
+
+    @pytest.mark.parametrize("switch, labour, expected", [
+        (None, True, True), ("labour", True, True), ("all", True, True),
+        (None, False, False),       # a draft not on labour law keeps the previous prompts
+        ("off", True, False),       # the switch off keeps them for every draft
+    ])
+    def test_labour_prompts_only_for_labour_drafts(self, monkeypatch, switch, labour, expected):
+        # 2026-11-26: with the switch on, the labour and no-facts rules had
+        # reached every draft, criminal and civil included.
+        import agents.drafting as d
+        if switch is None:
+            monkeypatch.delenv("DRAFTING_STATUTE_RETRIEVAL", raising=False)
+        else:
+            monkeypatch.setenv("DRAFTING_STATUTE_RETRIEVAL", switch)
+        ctx = d._ContextBlocks({"legislation": "x"})
+        ctx.labour_law = labour
+        assert d._labour_rules_apply(ctx) is expected
+
+    def test_no_gathered_context_keeps_the_previous_prompts(self, monkeypatch):
+        import agents.drafting as d
+        monkeypatch.delenv("DRAFTING_STATUTE_RETRIEVAL", raising=False)
+        assert d._labour_rules_apply(None) is False
+        assert d._labour_rules_apply({"legislation": "x"}) is False
+
+    @pytest.mark.parametrize("labour", [False, True])
+    def test_prompt_each_writer_actually_sends(self, monkeypatch, labour):
+        # The prompt object handed to the model, captured where the writer
+        # localises it: a non-labour draft gets the previous prompt itself.
+        import asyncio
+        import agents.drafting as d
+        import config.prompts as p
+
+        class _Stop(Exception):
+            pass
+
+        seen = []
+
+        def fake_localize(prompt, *args, **kwargs):
+            seen.append(prompt)
+            raise _Stop
+
+        monkeypatch.delenv("DRAFTING_STATUTE_RETRIEVAL", raising=False)
+        monkeypatch.setattr(d, "localize_prompt", fake_localize)
+        ctx = d._ContextBlocks({"legislation": "x"})
+        ctx.labour_law = labour
+        with pytest.raises(_Stop):
+            asyncio.run(d._generate_single_pass(
+                query="q", user_facts="", reference_draft="", user_intent=None,
+                user_language="en", progress_emit=lambda *a, **k: None, gathered_context=ctx))
+        with pytest.raises(_Stop):
+            asyncio.run(d._generate_section_pair(
+                sections_to_write=[], section_position_start=1, total_sections=1, query="q",
+                user_facts="", reference_draft="", prior_text="", gathered_context=ctx,
+                user_intent=None, user_language="en"))
+        if labour:
+            assert seen == [p.DRAFTING_SYSTEM_PROMPT_LABOUR_CODES, p.DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES]
+        else:
+            assert seen[0] is p.DRAFTING_SYSTEM_PROMPT and seen[1] is p.DRAFTING_SECTION_PAIR_PROMPT
 
 
 if __name__ == "__main__":

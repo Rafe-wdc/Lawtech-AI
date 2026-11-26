@@ -72,7 +72,7 @@ from core.language import (
 )
 from core.logger import get_logger, log_time, short_err
 from core.progress import progress
-from core.self_refine import self_refine
+from core.self_refine import self_refine, LABOUR_CRITIQUE_RULES
 
 log = get_logger("Drafting")
 
@@ -1927,8 +1927,19 @@ class _ContextBlocks(dict):
     A dict subclass rather than a tuple return so every existing caller and
     test that treats this as a plain `dict[str, str]` keeps working; consumers
     that want the registry read `getattr(ctx, "registry", None)`.
+
+    `labour_law` is True when the statute retrieval found the matter is on
+    labour law (it built the law-in-force note); drafting_node then gives
+    the critic LABOUR_CRITIQUE_RULES.
     """
     registry = None
+    labour_law = False
+
+
+def _labour_rules_apply(gathered_context) -> bool:
+    """The writers' *_LABOUR_CODES prompts: switch on AND a labour-law draft."""
+    from core.statute_retrieval import mode as _statute_mode
+    return _statute_mode() != "off" and bool(getattr(gathered_context, "labour_law", False))
 
 
 def _registry_from_hits(newacts_t, legis_t, judg_t):
@@ -2197,6 +2208,7 @@ async def _gather_relevant_context(query: str,
     s = _format_sci(sci_t)
     if s: blocks["sci"] = s
     blocks.registry = _registry_from_hits(newacts_t, legis_t, judg_t)
+    blocks.labour_law = bool(statute_ctx is not None and statute_ctx.note)
     log.info("Drafting source registry built",
              records=len(blocks.registry) if blocks.registry else 0)
 
@@ -2265,12 +2277,13 @@ async def _generate_single_pass(
     prompt handles the matter on its own.
     """
     from config.prompts import DRAFTING_SYSTEM_PROMPT, DRAFTING_SYSTEM_PROMPT_LABOUR_CODES
-    from core.statute_retrieval import mode as _statute_mode
     from langchain_core.messages import SystemMessage, HumanMessage
 
-    # The Labour Codes / no-facts rules ride the same switch as the statute
-    # retrieval, so "off" is the previous prompt byte for byte.
-    _base_prompt = (DRAFTING_SYSTEM_PROMPT_LABOUR_CODES if _statute_mode() != "off"
+    # The Labour Codes / no-facts rules reach only a draft the statute
+    # retrieval found to be on labour law, and only with the switch on; every
+    # other draft gets the previous prompt byte for byte (2026-11-26: the
+    # rules had reached every draft while the switch was on).
+    _base_prompt = (DRAFTING_SYSTEM_PROMPT_LABOUR_CODES if _labour_rules_apply(gathered_context)
                     else DRAFTING_SYSTEM_PROMPT)
     system_prompt = localize_prompt(_base_prompt, user_language, user_intent)
     if niche_overlay:
@@ -3024,7 +3037,6 @@ async def _generate_section_pair(
     and section headings survive the localiser.
     """
     from config.prompts import DRAFTING_SECTION_PAIR_PROMPT, DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES
-    from core.statute_retrieval import mode as _statute_mode
     from langchain_core.messages import SystemMessage, HumanMessage
 
     # In review-and-redraft mode, `reference_draft` is the entire uploaded
@@ -3068,7 +3080,7 @@ async def _generate_section_pair(
             )
 
     system_prompt = localize_prompt(
-        DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES if _statute_mode() != "off"
+        DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES if _labour_rules_apply(gathered_context)
         else DRAFTING_SECTION_PAIR_PROMPT,
         user_language, user_intent,
     )
@@ -3800,6 +3812,40 @@ def _fit_plan_to_budget(
 
 
 _UNRESOLVED_REVIEW_BANNER_MARKER = "**Please check before filing**"
+_CLAIMS_LEFT_OUT_MARKER = "**Claims left out**"
+
+
+def _claims_left_out_note(history) -> str:
+    """Closing note naming the claims the review took out of a labour draft.
+
+    The labour-law critic rules (core.self_refine.LABOUR_CRITIQUE_RULES)
+    flag `claim_outside_remedy`: a head the application cannot grant, such
+    as gratuity in a recovery application, which the refiner then removes.
+    The lawyer needs to know it went and where it lies. Listed only when the
+    first critique raised it and the closing critique, which did run, no
+    longer does, so the note never reports a removal that did not happen.
+    `history` is the Critique list self_refine returns. Pure function.
+    """
+    from core.self_refine import _critique_is_verifier_unavailable
+    if not history or len(history) < 2:
+        return ""
+    final = history[-1]
+    if _critique_is_verifier_unavailable(final):
+        return ""
+    def _flagged(c):
+        return [v for v in (getattr(c, "violations", None) or [])
+                if (getattr(v, "field", "") or "") == "claim_outside_remedy"]
+    if _flagged(final):
+        return ""
+    issues = [(getattr(v, "issue", "") or "").strip().rstrip(".") for v in _flagged(history[0])]
+    issues = [i for i in issues if i][:4]
+    if not issues:
+        return ""
+    return (
+        "\n\n---\n\n> ⚠ **Claims left out** — the review took these out of the "
+        "draft because this application cannot grant them:\n"
+        + "\n".join(f"> - {i}." for i in issues) + "\n"
+    )
 
 
 def _unresolved_review_banner(history) -> str:
@@ -6012,6 +6058,7 @@ async def drafting_node(state: LegalAgentState) -> dict:
         # Long-term the critic prompt should gain a review-and-redraft mode
         # branch that trusts the uploaded document's shape; for now the
         # cleanest fix is to short-circuit the loop.
+        _claims_note = ""
         if draft and intent_obj is not None and not use_upload_as_ref:
             try:
                 progress(
@@ -6068,6 +6115,12 @@ async def drafting_node(state: LegalAgentState) -> dict:
                     # paragraph costs 1-2% of a 20K draft, not 13%.
                     shrink_floor=0.90,
                     cumulative_shrink_floor=0.85,
+                    # Labour-law checks (repealed Act cited, a claim the
+                    # remedy cannot grant, wrong forum, ...), only for drafts
+                    # the statute retrieval found to be on labour law.
+                    extra_critique_rules=(
+                        LABOUR_CRITIQUE_RULES
+                        if getattr(gathered_ctx, "labour_law", False) else ""),
                 )
                 # Did the critic's `statute_era_mismatch` category actually
                 # repair it? Same check, after the refiner, so the pair of
@@ -6114,6 +6167,7 @@ async def drafting_node(state: LegalAgentState) -> dict:
                         )
                     else:
                         draft = refined_draft
+                        _claims_note = _claims_left_out_note(refine_history)
                         # Audit 2026-09-15: the refiner re-emits the whole
                         # draft, so rerun the mechanical repairs (idempotent)
                         # or anything it reintroduces ships unrepaired.
@@ -6178,6 +6232,10 @@ async def drafting_node(state: LegalAgentState) -> dict:
         # by LLM passes against the client's own account, taken out word by
         # word in code. Why the critic cannot carry it: core/added_facts.py.
         draft = await _take_out_added_facts(draft, user_facts, original_query, state)
+        # After the added-facts check, so that check never reads the note as
+        # part of the document.
+        if _claims_note and _CLAIMS_LEFT_OUT_MARKER not in draft:
+            draft = draft.rstrip() + _claims_note
 
         # --- 9. Build AgentResult with source attribution ---
         if reference_kind == "es":

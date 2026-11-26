@@ -123,6 +123,50 @@ def act_tokens(name: str) -> tuple[frozenset[str], str | None]:
     return frozenset(out), year
 
 
+_STOP = _FILLER - {"act"}
+
+
+def _seq(s: str) -> list[str]:
+    """Words of `s` in order, lower-case, plural trimmed as in act_tokens,
+    filler words other than "act" dropped."""
+    out = []
+    for w in re.findall(r"[a-z]+", (s or "").lower()):
+        if w in _STOP:
+            continue
+        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]
+        out.append(w)
+    return out
+
+
+def _contains(words: list[str], part: list[str]) -> bool:
+    n = len(part)
+    return n > 0 and any(words[i:i + n] == part for i in range(len(words) - n + 1))
+
+
+def named_in_request(act: str, text: str) -> bool:
+    """True when the user's own words in `text` name `act`: its title in
+    order ("industrial dispute act", "Payment of Bonus Act", "Contract Labour
+    Act" without the bracketed part) or a short form ("ID Act", "IR Code").
+
+    The intent extractor's `named_acts` cannot answer this: for "draft a
+    recovery application for unpaid wages of a factory worker" it listed the
+    Payment of Wages and Minimum Wages Acts (2026-11-25), and the user's rule
+    is that an old Act is cited only when the user asks for it. "factory
+    worker" does not name the Factories Act: the title must end in its "Act"
+    or "Code" word."""
+    words = _seq(text)
+    for alias, full in _ALIASES.items():
+        if same_statute(full, act) and _contains(words, _seq(alias)):
+            return True
+    title = re.sub(r"\.csv$", "", act or "", flags=re.I)
+    title = re.sub(r"[,\s]*\b(?:1[89]\d{2}|20\d{2})\b.*$", "", title)
+    for variant in (title, re.sub(r"\([^)]*\)", " ", title)):
+        if _contains(words, _seq(variant)):
+            return True
+    return False
+
+
 def canonical(name: str) -> str:
     """Expand a known short form; otherwise return the name unchanged."""
     key = re.sub(r"[^a-z ]", "", (name or "").lower()).strip()
@@ -164,18 +208,30 @@ def involves_labour_law(names: Iterable[str]) -> bool:
     return any(replacement_for(n) or labour_code_named(n) for n in names if n)
 
 
-def law_in_force_note(names: Iterable[str]) -> str:
+def law_in_force_note(names: Iterable[str], user_named: Iterable[str] = ()) -> str:
     """A block for the drafter when the matter touches labour law, else "".
 
-    `names` are the statutes the user named or the retrieval returned. The
-    note names the repealed Acts among them first, then lists every Code with
+    `names` are the statutes the user named or the retrieval returned;
+    `user_named` are the ones the user's request itself named. The note
+    names the repealed Acts among `names` first, then lists every Code with
     the Acts it replaced, because a draft on one labour Act routinely cites
     others nobody named (bonus, gratuity, overtime under the Factories Act).
+
+    A repealed Act's section numbers are never cited, and the Act itself is
+    mentioned once, only when the user named it (user's lawyer team,
+    2026-11-26: new sections only). Before 2026-11-25, every draft carried
+    the old Act as a bracketed alternative ("[where the dues accrued before
+    21 November 2025: read with Section 15 of the Payment of Wages Act,
+    1936]"), in the title and beside every definition, on a request that
+    never mentioned that Act. The 2026-11-25 wording still put "read with
+    Section 33C(2) ... (since repealed)" into the title when the user named
+    the Industrial Disputes Act, and the draft repeated it 12 times.
     """
     names = [n for n in names if n]
     if not involves_labour_law(names):
         return ""
     when = LABOUR_CODES_IN_FORCE_FROM.strftime("%d %B %Y").lstrip("0")
+    asked = {r.old_act for r in (replacement_for(n) for n in user_named if n) if r}
     named = []
     for n in names:
         r = replacement_for(n)
@@ -187,22 +243,37 @@ def law_in_force_note(names: Iterable[str]) -> str:
         "listed below, each under the Code's own repeal-and-savings section.",
     ]
     for r in named:
-        lines.append(
-            f"- The {r.old_act} named in this matter is REPEALED; it was replaced by "
-            f"the {r.code.name} (section {r.code.repeal_section}).")
+        repealed = (f"is REPEALED; it was replaced by the {r.code.name} "
+                    f"(section {r.code.repeal_section}).")
+        if r.old_act in asked:
+            lines.append(f"- The request names the {r.old_act}, which {repealed} "
+                         "Mention it once, without its section numbers.")
+        else:
+            lines.append(f"- The {r.old_act} {repealed} The request does not name it: "
+                         "do not mention it.")
     lines += [
         "For a document drafted today:",
-        "- Ground the document on the Code in force, citing the Code's own section "
-        "numbers. Do not present a repealed Act as current law, and do not cite a "
-        "Code section unless its text, as retrieved, supports the point.",
-        "- The repealed Acts still govern only what the Code's savings clause and "
-        "section 6 of the General Clauses Act, 1897 preserve: rights and liabilities "
-        f"that accrued, and proceedings that began, before {when}. Where the user's "
-        "facts place the matter in that period, say so and name the old provision "
-        "alongside the Code's corresponding provision. Where they do not say when "
-        "the right accrued, do not state either way as a fact: ground the document "
-        "on the Code and give the saved old provision as one bracketed alternative "
-        f"(for example \"[where the dues accrued before {when}: read with ...]\").",
+        "- Proceed under the Code alone: the title, the body and the prayer cite only "
+        "the Code's own section numbers. Do not cite a Code section unless its text, "
+        "as retrieved, supports the point.",
+        "- Never cite a section number of a repealed Act: not in the title, body, "
+        "prayer or verification, not in brackets, and not as the \"erstwhile\", "
+        "\"corresponding\" or \"saved\" provision. Do not mention a repealed Act the "
+        "user's request or uploaded documents do not name.",
+        "- Where the request names a repealed Act, or one of its sections (\"Section "
+        "33C(2)\"), use the Code section that replaces it and mention the named Act "
+        "ONCE, in one sentence and without its section numbers: the Code repealed and "
+        "replaced it (name the Code's repeal section), and the rights that accrued "
+        "under it are saved by that section and by section 6 of the General Clauses "
+        "Act, 1897.",
+        "- A judgment decided under a repealed Act may be cited for what it held: "
+        "describe the holding without the old section number, and never say it was "
+        "decided under the Code.",
+        "- Describing an uploaded document, or an earlier award, settlement or order, "
+        "as it reads is not citing the Act. A document filed in a proceeding begun "
+        f"under the old Act before {when} keeps that proceeding's title.",
+        f"- Do not state whether the right accrued before or after {when} unless "
+        "the user said so.",
         "Acts replaced:",
     ]
     for code in LABOUR_CODES:

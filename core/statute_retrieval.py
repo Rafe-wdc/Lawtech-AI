@@ -373,7 +373,12 @@ async def _gather(query: str, named_acts: list[str]) -> StatuteContext | None:
     if not acts:
         return None
 
-    note = ss.law_in_force_note([*asked, *(act_display_name(a.source) for a in acts)])
+    # Which of these Acts the user's own words name, read from the request
+    # itself: `named_acts` may hold Acts the intent extractor or the
+    # retrieval supplied, and an old Act is cited only when the user asks.
+    users = [explicit_act or ""] + [n for n in asked if ss.named_in_request(n, query)]
+    note = ss.law_in_force_note([*asked, *(act_display_name(a.source) for a in acts)],
+                                user_named=users)
 
     chosen: list[tuple[int, str]] = []
     if explicit_nums:

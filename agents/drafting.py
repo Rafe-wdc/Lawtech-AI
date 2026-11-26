@@ -3812,40 +3812,6 @@ def _fit_plan_to_budget(
 
 
 _UNRESOLVED_REVIEW_BANNER_MARKER = "**Please check before filing**"
-_CLAIMS_LEFT_OUT_MARKER = "**Claims left out**"
-
-
-def _claims_left_out_note(history) -> str:
-    """Closing note naming the claims the review took out of a labour draft.
-
-    The labour-law critic rules (core.self_refine.LABOUR_CRITIQUE_RULES)
-    flag `claim_outside_remedy`: a head the application cannot grant, such
-    as gratuity in a recovery application, which the refiner then removes.
-    The lawyer needs to know it went and where it lies. Listed only when the
-    first critique raised it and the closing critique, which did run, no
-    longer does, so the note never reports a removal that did not happen.
-    `history` is the Critique list self_refine returns. Pure function.
-    """
-    from core.self_refine import _critique_is_verifier_unavailable
-    if not history or len(history) < 2:
-        return ""
-    final = history[-1]
-    if _critique_is_verifier_unavailable(final):
-        return ""
-    def _flagged(c):
-        return [v for v in (getattr(c, "violations", None) or [])
-                if (getattr(v, "field", "") or "") == "claim_outside_remedy"]
-    if _flagged(final):
-        return ""
-    issues = [(getattr(v, "issue", "") or "").strip().rstrip(".") for v in _flagged(history[0])]
-    issues = [i for i in issues if i][:4]
-    if not issues:
-        return ""
-    return (
-        "\n\n---\n\n> ⚠ **Claims left out** — the review took these out of the "
-        "draft because this application cannot grant them:\n"
-        + "\n".join(f"> - {i}." for i in issues) + "\n"
-    )
 
 
 def _unresolved_review_banner(history) -> str:
@@ -6058,7 +6024,6 @@ async def drafting_node(state: LegalAgentState) -> dict:
         # Long-term the critic prompt should gain a review-and-redraft mode
         # branch that trusts the uploaded document's shape; for now the
         # cleanest fix is to short-circuit the loop.
-        _claims_note = ""
         if draft and intent_obj is not None and not use_upload_as_ref:
             try:
                 progress(
@@ -6167,7 +6132,6 @@ async def drafting_node(state: LegalAgentState) -> dict:
                         )
                     else:
                         draft = refined_draft
-                        _claims_note = _claims_left_out_note(refine_history)
                         # Audit 2026-09-15: the refiner re-emits the whole
                         # draft, so rerun the mechanical repairs (idempotent)
                         # or anything it reintroduces ships unrepaired.
@@ -6232,10 +6196,6 @@ async def drafting_node(state: LegalAgentState) -> dict:
         # by LLM passes against the client's own account, taken out word by
         # word in code. Why the critic cannot carry it: core/added_facts.py.
         draft = await _take_out_added_facts(draft, user_facts, original_query, state)
-        # After the added-facts check, so that check never reads the note as
-        # part of the document.
-        if _claims_note and _CLAIMS_LEFT_OUT_MARKER not in draft:
-            draft = draft.rstrip() + _claims_note
 
         # --- 9. Build AgentResult with source attribution ---
         if reference_kind == "es":

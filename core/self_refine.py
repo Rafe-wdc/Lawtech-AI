@@ -1480,7 +1480,7 @@ these MAJOR violations:
     query never mentions, pleaded as the client's actual claim, for example
     "non-compliance with the conditions precedent to retrenchment" on a
     request that gives no facts of a retrenchment. In `issue`, name the head
-    and where it lies in one plain sentence; it is shown to the lawyer.
+    and where it lies in one plain sentence.
     Suggested_fix: remove the head from the body and the prayer (do not
     leave it as an option) and renumber.
 

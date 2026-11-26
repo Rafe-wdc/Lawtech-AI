@@ -1,4 +1,4 @@
-"""Labour-law drafts: the critic's labour checks and the "Claims left out" note.
+"""Labour-law drafts: the critic's labour checks.
 
 Measured on dev, 2026-11-25, with the Labour Codes fix live:
   - a recovery application pleaded gratuity (the Controlling Authority's
@@ -11,8 +11,7 @@ Measured on dev, 2026-11-25, with the Labour Codes fix live:
 core.self_refine.LABOUR_CRITIQUE_RULES is added to the critic's prompt only
 for drafts the statute retrieval found to be on labour law. Every other
 critique gets CRITIQUE_PROMPT unchanged. When the review takes a claim out,
-agents/drafting adds a screen-only note naming it, which the Word/PDF export
-removes (core/lawyer_notes.py).
+no note is added (2026-11-26, user's decision: the answer is the draft alone).
 
 Usage:
     pytest tests/test_labour_claims_check.py -v
@@ -32,13 +31,8 @@ from config.intent import UserIntent  # noqa: E402
 from core import lawyer_notes as ln  # noqa: E402
 from core import self_refine as srf  # noqa: E402
 from core.self_refine import (  # noqa: E402
-    CRITIQUE_PROMPT, LABOUR_CRITIQUE_RULES, Critique, Violation,
-    _critique_template, _verifier_unavailable_critique,
+    CRITIQUE_PROMPT, LABOUR_CRITIQUE_RULES, Critique, _critique_template,
 )
-
-
-def _v(field, issue="x", severity="major"):
-    return Violation(field=field, issue=issue, severity=severity, suggested_fix="fix it")
 
 
 class TestCritiqueTemplate:
@@ -94,58 +88,23 @@ class TestSelfRefineForwardsTheRules:
         assert self._run() == [""]
 
 
-class TestClaimsLeftOutNote:
-    from agents.drafting import _claims_left_out_note as note
-
-    def _hist(self, first, final):
-        return [Critique(passes=not first, confidence=0.9, violations=first),
-                Critique(passes=not final, confidence=0.9, violations=final)]
-
-    def test_lists_the_claims_the_review_took_out(self):
-        h = self._hist([_v("claim_outside_remedy", "Gratuity lies before the Controlling Authority."),
-                        _v("wrong_labour_forum")], [])
-        out = TestClaimsLeftOutNote.note(h)
-        assert "> ⚠ **Claims left out**" in out
-        assert "> - Gratuity lies before the Controlling Authority." in out
-        assert "wrong_labour_forum" not in out and "claim_outside_remedy" not in out
-
-    def test_nothing_when_the_claim_is_still_flagged(self):
-        h = self._hist([_v("claim_outside_remedy")], [_v("claim_outside_remedy")])
-        assert TestClaimsLeftOutNote.note(h) == ""
-
-    def test_nothing_when_the_closing_review_did_not_run(self):
-        h = [Critique(passes=False, confidence=0.9, violations=[_v("claim_outside_remedy")]),
-             _verifier_unavailable_critique("timeout", "critic timed out")]
-        assert TestClaimsLeftOutNote.note(h) == ""
-
-    def test_nothing_without_a_rewrite_or_a_flag(self):
-        assert TestClaimsLeftOutNote.note([]) == ""
-        assert TestClaimsLeftOutNote.note([Critique(passes=True, confidence=0.9, violations=[])]) == ""
-        assert TestClaimsLeftOutNote.note(self._hist([_v("repeated_ground")], [])) == ""
-
-    def test_at_most_four(self):
-        h = self._hist([_v("claim_outside_remedy", f"Claim {i}") for i in range(6)], [])
-        assert TestClaimsLeftOutNote.note(h).count("> - Claim") == 4
-
-    def test_kept_out_of_the_filed_copy(self):
-        body = "**IN THE INDUSTRIAL TRIBUNAL AT [PLACE]**\n\n1. The Applicant is a worker.\n"
-        h = self._hist([_v("claim_outside_remedy", "Gratuity lies before the Controlling Authority")], [])
-        md = body + TestClaimsLeftOutNote.note(h)
-        assert ln.has_draft_note(md)
-        out = ln.strip_from_markdown(md, is_draft=True)
-        assert "Claims left out" not in out and "Controlling Authority" not in out
-        assert out.strip() == body.strip()
-
-
 class TestDraftingWiring:
-    def test_rules_only_for_labour_drafts_and_note_after_the_facts_check(self):
+    def test_rules_only_for_labour_drafts(self):
         import agents.drafting as d
         assert d._ContextBlocks.labour_law is False
         src = inspect.getsource(d.drafting_node)
         assert 'LABOUR_CRITIQUE_RULES\n                        if getattr(gathered_ctx, "labour_law", False) else ""' in src
-        assert src.index("_take_out_added_facts(draft") < src.index("draft.rstrip() + _claims_note")
         gather = inspect.getsource(d._gather_relevant_context)
         assert "blocks.labour_law = bool(statute_ctx is not None and statute_ctx.note)" in gather
+
+    def test_no_claims_left_out_note(self):
+        # 2026-11-26, user's decision: the answer is the draft alone. The
+        # review still takes a claim the remedy cannot grant out of the
+        # draft; nothing is appended to say so.
+        import agents.drafting as d
+        src = inspect.getsource(d)
+        assert "Claims left out" not in src and "_claims_left_out_note" not in src
+        assert "Claims left out" not in " ".join(ln.DRAFT_NOTE_MARKERS)
 
 
 if __name__ == "__main__":

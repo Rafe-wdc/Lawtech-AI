@@ -1481,7 +1481,12 @@ these MAJOR violations:
     that Act, cited alone, with one sentence on the saving by section 104
     of the Code and section 6(e) of the General Clauses Act. In that case
     the violation is the reverse: claiming that money under Section 59 of
-    the Industrial Relations Code. Suggested_fix: delete the old Act's section number (the
+    the Industrial Relations Code. Naming Section 33C(2) does not make it
+    that case: a query that names it but gives no period ending before
+    21.11.2025 is drafted under Section 59(2) of the Industrial Relations
+    Code, and a title or prayer under Section 33C(2) (even "read with
+    Section 104 of the Industrial Relations Code") is the violation.
+    Suggested_fix: delete the old Act's section number (the
     whole bracket, clause or "read with" phrase); where it was the operative
     provision, use the Code section the draft already cites for the same
     point, or "Section [__] of the <Code>" when it cites none. For a

@@ -459,19 +459,29 @@ async def gather_statutes(query: str, named_acts: list[str] | None) -> StatuteCo
 
 
 def format_block(ctx: StatuteContext) -> str:
-    """The "legislation" prompt block: law-in-force note, then each section in full."""
+    """The "legislation" prompt block: law-in-force note, then each section in full.
+
+    A section of a repealed Act is marked REPEALED. A request naming "Section
+    33C(2) of the Industrial Disputes Act" puts that section here, and under a
+    header that said "cite them", prod titled the application under Section
+    33C(2) with no period before 21.11.2025 given (2026-11-26, 2 of 2); the
+    firm's lawyers' rule is the Code section (Section 59(2)).
+    """
     parts = []
     if ctx.note:
         parts.append(ctx.note)
     if ctx.hits:
         parts.append("## RELEVANT LEGISLATION SECTIONS (full text, for you to read and apply; "
-                     "cite them as 'Section N of the <Act>' and do not reproduce their text in "
-                     "the document)")
+                     "cite an in-force section as 'Section N of the <Act>' and do not reproduce "
+                     "its text in the document. A section marked REPEALED is shown only so you "
+                     "can see what the Code's section replaced: cite it only where the LAW IN "
+                     "FORCE note says the old Act governs)")
         for h in ctx.hits:
             body = h["content"]
             cap = DEFINITIONS_CHARS if "definition" in (h.get("heading") or "").lower() else SECTION_CHARS
             if len(body) > cap:
                 body = body[:cap].rstrip() + " … [section continues]"
-            parts.append(f"- **Source**: `{h['act']}` — Section {h['section']}"
+            repealed = " (REPEALED, see LAW IN FORCE)" if ss.replacement_for(h["act"]) else ""
+            parts.append(f"- **Source**: `{h['act']}`{repealed} — Section {h['section']}"
                          f"{(': ' + h['heading']) if h.get('heading') else ''}\n  {body}")
     return ("\n\n".join(parts) + "\n") if parts else ""

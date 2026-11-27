@@ -2650,6 +2650,8 @@ DRAFTING_SECTION_PAIR_PROMPT += (
 #     "read with Section 33C(2) ... (since repealed)" in the title of a
 #     recovery application that named the Industrial Disputes Act, and the
 #     draft repeated the old section 12 times.
+#   * 2026-11-27: naming Section 33C(2) without a period is not THE ONE
+#     CASE; prod titled such a request under Section 33C(2) (2 of 2).
 #   * With no facts given, drafts pleaded every head of claim as the
 #     client's and padded with rhetoric.
 # Kept apart so that a server with the switch off (production, via its .env)
@@ -2688,7 +2690,12 @@ _LABOUR_CODES_RULE_SINGLE_PASS = (
     "     so once. A Section 33C(2) application is addressed to the Industrial\n"
     "     Tribunal, never to a Labour Court. Where the period is not given, or\n"
     "     any part of the dues fell due on or after 21.11.2025, proceed under\n"
-    "     the Code. Do not state\n"
+    "     the Code. Naming Section 33C(2), or the Industrial Disputes Act, does\n"
+    "     not show that the dues are old: a request for an application \"under\n"
+    "     Section 33C(2)\" that gives no period ending before 21.11.2025 is\n"
+    "     titled and pleaded under Section 59(2) of the Industrial Relations\n"
+    "     Code, 2020, and cites no Section 33C anywhere, although the user\n"
+    "     typed that section. Do not state\n"
     "     whether the right accrued before or after 21.11.2025 unless the user\n"
     "     said so. Code section numbers do not follow the old Acts' numbers:\n"
     "     take them from the LAW IN FORCE note and the sections in the RELEVANT\n"
@@ -2762,7 +2769,14 @@ _LABOUR_CODES_RULE_SECTIONWISE = (
     "the General Clauses Act, 1897 let that remedy be started as if the Act were not repealed; say "
     "so once. A Section 33C(2) application is addressed to the Industrial Tribunal, never to a "
     "Labour Court, in the cause title and every heading. Where the period is not given, or any "
-    "part of the dues fell due on or after 21.11.2025, proceed under the Code. Do not state whether the "
+    "part of the dues fell due on or after 21.11.2025, proceed under the Code. Naming Section "
+    "33C(2), or the Industrial Disputes Act, does not show that the dues are old: a request for an "
+    "application \"under Section 33C(2)\" that gives no period ending before 21.11.2025 is titled "
+    "and pleaded under Section 59(2) of the Industrial Relations Code, 2020, and cites no Section "
+    "33C anywhere. This overrides rules 2 and 4: where the section plan, the reference format or "
+    "the user query gives a heading or provision under a repealed Act (\"UNDER SECTION 33C(2) OF "
+    "THE INDUSTRIAL DISPUTES ACT, 1947\") and THE ONE CASE does not apply, write the Code's "
+    "provision and keep the rest of the heading as given. Do not state whether the "
     "right accrued before or after "
     "21.11.2025 unless the user said so. Code section numbers do not follow the old Acts' "
     "numbers: take them from the LAW IN FORCE note and the sections in the RELEVANT LEGAL CONTEXT "

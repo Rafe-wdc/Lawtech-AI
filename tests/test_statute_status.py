@@ -119,6 +119,10 @@ class TestLawInForceNote:
         assert "Address a Section 33C(2) application to the Industrial Tribunal" in flat
         assert "never to a Labour Court" in flat
         assert "Where the period is not given, or any part of the dues fell due on or after 21 November 2025, proceed under the Code" in flat
+        # 2026-11-27: prod titled "an application under Section 33C(2)" with no
+        # period under 33C(2) (2 of 2); naming the section does not date the dues.
+        assert "Naming Section 33C(2), or the Industrial Disputes Act, does not show that the dues are old" in flat
+        assert "is titled and pleaded under Section 59(2) of the Industrial Relations Code, 2020, and cites no Section 33C anywhere" in flat
         assert "except in the one case below where the old Act governs" in flat
 
     def test_old_act_not_named_by_the_user_is_not_to_be_cited(self):

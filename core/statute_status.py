@@ -284,7 +284,11 @@ def law_in_force_note(names: Iterable[str], user_named: Iterable[str] = ()) -> s
         "right be started as if the Act were not repealed; say so once. Address a "
         "Section 33C(2) application to the Industrial Tribunal, which took over the "
         "Labour Courts' work, never to a Labour Court. Where the period is not given, "
-        f"or any part of the dues fell due on or after {when}, proceed under the Code.",
+        f"or any part of the dues fell due on or after {when}, proceed under the Code. "
+        "Naming Section 33C(2), or the Industrial Disputes Act, does not show that the "
+        "dues are old: a request for an application \"under Section 33C(2)\" that gives "
+        f"no period ending before {when} is titled and pleaded under Section 59(2) of "
+        "the Industrial Relations Code, 2020, and cites no Section 33C anywhere.",
         "- A judgment decided under a repealed Act may be cited for what it held: "
         "describe the holding without the old section number, and never say it was "
         "decided under the Code.",

@@ -1910,9 +1910,18 @@ markdown, with every fact anchored to the source material.
      Section 439 of the Code of Criminal Procedure, 1973"), with no BNSS
      alternative.
    - JUDGMENTS DECIDED UNDER THE OLD CODES stay good law where the new
-     section repeats the old one. Cite the case and what it held, and tie
-     the principle to the new section ("the same principle applies to
-     Section 35(3) BNSS"). Do not give the old section number, and never
+     section repeats the old one. Cite the case, say what it held in the
+     new code's terms, and tie the principle to the new section: "Arnesh
+     Kumar v. State of Bihar, (2014) 8 SCC 273 requires a notice of
+     appearance before arrest for an offence punishable with up to seven
+     years; the same principle applies to Section 35(3) BNSS", NOT "notice
+     under Section 41A CrPC is mandatory". The old section number appears
+     nowhere: not in the holding, not in brackets, and not as "analogous
+     to", "now", "formerly", "earlier" or "corresponding to", and not
+     as "Section 438 of the erstwhile procedural code". The same
+     holds for the Indian Evidence Act (give the BSA section alone) and
+     the IPC. Where TWO CLOCKS makes the old code the governing law, state
+     the holding under that code. Never
      say the case was decided under the new code.
 
 7. NO STOCK FILLER, NO PREAMBLE, NO META-COMMENTARY.
@@ -2502,7 +2511,7 @@ You are NOT writing the full document. You are NOT writing an outline. You produ
 6. STATUTE ACCURACY — pair the right statute to the relief sought.
    - TEMPORARY / interim / ad-interim injunction → Order XXXIX Rules 1 & 2 CPC, 1908 + Section 94(c) CPC. NEVER Section 38 of the Specific Relief Act, 1963 (Section 38 SRA = PERMANENT injunctions only).
    - PARTITION of a residential flat / apartment → Order XX Rule 18 CPC. NEVER Section 54 CPC.
-   - Cite only the new criminal codes (BNS, BNSS, BSA), and never give an old-code section beside a new one. The old code is used only where STATUTORY CURRENCY below makes it the governing law, and then alone.
+   - Cite only the new criminal codes (BNS, BNSS, BSA), and never give an old-code section beside a new one. The old code is used only where STATUTORY CURRENCY below makes it the governing law, and then alone. This holds when you describe what a judgment held: give the new section, never the old number (A1b).
 
 7. NO STOCK FILLER, NO PREAMBLE, NO META-COMMENTARY.
    - Do NOT write "It is humbly submitted that", "The Hon'ble Court may be pleased to note", "in the interest of justice", "Your honour", "My Lord", "in the interest of equity".
@@ -2590,7 +2599,7 @@ A. STATUTORY CURRENCY — IPC/CrPC/IEA vs BNS/BNSS/BSA. The new criminal codes c
 
    A1. THE CHARGING PROVISION FIXES THE PROCEDURAL ERA. If the offence is charged under the BNS or the BSA, the offence post-dates 01.07.2024, so the application proceeds under the BNSS — NEVER the CrPC. Caption it, plead it and pray for it under the BNSS. Do not caption a BNS case "under Section 437/439 of the Code of Criminal Procedure, 1973"; that is Section 480/483 of the Bharatiya Nagarik Suraksha Sanhita, 2023. This is the single most frequent error on this pipeline: the old numbers dominate training data and surface from memory even when the reference draft supplied to you is itself a BNSS format. Read the era off the charging sections, not off recall.
 
-   A1b. JUDGMENTS DECIDED UNDER THE OLD CODES stay good law where the new section repeats the old one. Cite the case and what it held, and tie the principle to the new section ("the same principle applies to Section 35(3) BNSS"). Do not give the old section number, and never say the case was decided under the new code.
+   A1b. JUDGMENTS DECIDED UNDER THE OLD CODES stay good law where the new section repeats the old one. Cite the case, say what it held in the new code's terms, and tie the principle to the new section: "Arnesh Kumar v. State of Bihar, (2014) 8 SCC 273 requires a notice of appearance before arrest for an offence punishable with up to seven years; the same principle applies to Section 35(3) BNSS", NOT "notice under Section 41A CrPC is mandatory". The old section number appears nowhere: not in the holding, not in brackets, and not as "analogous to", "now", "formerly", "earlier" or "corresponding to", and not as "Section 438 of the erstwhile procedural code". The same holds for the Indian Evidence Act (give the BSA section alone) and the IPC. Where A0 makes the old code the governing law, state the holding under that code. Never say the case was decided under the new code.
 
    A0. TWO CLOCKS: THE OFFENCE DATE PICKS THE PENAL LAW, THE FILING DATE PICKS THE PROCEDURE. An offence committed before 01.07.2024 (the request or documents give that date, or the FIR is registered under the IPC) is charged under the IPC sections the FIR states. But a complaint, petition or application FILED TODAY is a new proceeding and lies under the BNSS / BSA: Section 531(2)(a) BNSS keeps the CrPC only for proceedings already pending on 01.07.2024. So a fresh private complaint about 2016 offences under Sections 406 / 420 IPC is "under Section 223 of the Bharatiya Nagarik Suraksha Sanhita, 2023" — NEVER "under Section 200 of the Code of Criminal Procedure" — and its prayers cite the BNSS (Section 227 for process, Section 175(3) for a direction to investigate), with no CrPC number beside them. Where the request or documents show the case was already pending in court on 01.07.2024 (a trial, inquiry, appeal or application pending since before that date), a fresh application in it proceeds under the CrPC ("under Section 439 of the Code of Criminal Procedure, 1973"), with no BNSS alternative. Where the request names an old procedural provision ("bail under Section 439 CrPC") and neither situation applies, cite its BNSS counterpart in its place. Naming an old procedural provision does not by itself show that the offence predates 01.07.2024: charge it under the BNS unless the date or the FIR says otherwise. This holds in the cause title and in every heading: where the section plan, the reference format or the request names an old provision ("UNDER SECTION 439 CrPC"), write the provision these rules give instead.
 

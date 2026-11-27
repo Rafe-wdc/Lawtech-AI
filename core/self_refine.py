@@ -749,7 +749,11 @@ violations specific to Indian drafting practice:
     483 BNSS read with Section 439 CrPC", "Section 318(4) BNS [Section 420
     IPC, for offences before 01.07.2024]"), including where the request
     gives no date or names the old provision; and a judgment described
-    with its old section number ("held under Section 41A CrPC"); and a
+    with its old section number ("held under Section 41A CrPC", "notice
+    under Section 41A of the Code of Criminal Procedure is mandatory",
+    "Section 35(3) BNSS (analogous to Section 41A CrPC)", "Section 23 BSA
+    (formerly Section 27 of the Indian Evidence Act)", "Section 438 of the
+    erstwhile procedural code (now Section 482 BNSS)"); and a
     fresh application in a case the request or documents say was pending
     in court on 01.07.2024 captioned under the BNSS — Section 531(2)(a)
     BNSS keeps the CrPC there; and the reverse, a document filed today

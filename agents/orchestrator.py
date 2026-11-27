@@ -1546,11 +1546,22 @@ _CITATION_AGENTS_TO_STRIP_ON_REVIEW = ("SCI_Judgment", "Judgment", "GST_Judgment
 # stripped from a classifier-picked plan. Content agents (Legal_Concepts,
 # Scenario, Maxim, Constitution, Non_legal, Document) must be preserved
 # because they represent distinct user asks bundled with a drafting request.
+# The case list goes under the draft after the draft's review, so the firm's
+# lawyers' rule on old judgments (2026-11-26: the new section, never the old
+# number) has to reach the agents here: on prod, 2 of 4 Arnesh Kumar drafts
+# listed it as "Section 41 and Section 41A of the Code of Criminal Procedure".
 _CITATIONS_ONLY_PREFIX = (
     "CITATIONS ONLY. The user is having a document drafted by another agent. "
     "Do NOT draft, redraft or restate any document. Return only the relevant "
     "authorities for the legal issues below: for each, the case name, citation, "
     "court and year, one sentence on the ratio, and the PDF link where available. "
+    "A case decided under the IPC, CrPC or Indian Evidence Act, or under a labour Act "
+    "the Labour Codes repealed, is stated against the provision that now governs: give "
+    "the new section (\"the same principle applies to Section 35(3) BNSS\") and never "
+    "the old section number, not in brackets and not as \"analogous to\" or \"formerly\". "
+    "Keep the old provision only where the matter below says the old law still governs "
+    "it (a case pending in court since before 1 July 2024, or labour dues that fell due "
+    "before 21 November 2025). "
     "Issues / matter: "
 )
 

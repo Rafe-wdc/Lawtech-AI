@@ -381,6 +381,22 @@ runner died), `outbox_dead` (Node rejected or was unreachable for 24 h),
 queue wait, duration). Prometheus: `lawtech_background_runs_*`,
 `lawtech_background_run_event_delay_seconds`.
 
+Saving to Node's history, one line per attempt (`logs/runner.log` on dev):
+
+```
+Run-complete delivered to Node | run_id=… | user=101 | thread=… | target=test.lawttorney.com | attempt=1 | http=200 | server_ip=65.20.71.50 | ms=375.0 | node_history_id=1536 | connected=False
+Run-complete not sent to Node | run_id=… | reason=an app was showing it and saves it itself
+outbox_dead: Node rejected the run-complete message; not retried | error=HTTP 404: User not found | user=… | http=404 | …
+Run-complete delivery failed; will retry | retry_in_s=5 | error=ConnectError: … | target=…
+```
+
+`node_history_id` is the record Node created (its reply's `data.id`): give it to
+the Node side to find the record. `server_ip` is the address actually reached;
+if it is not Node's (`getent hosts test.lawttorney.com`), the box resolves the
+host elsewhere. A 2xx that is an HTML page (a wrong path served by the web
+site) is not counted as delivered: `outbox_dead: the callback URL answered
+with a web page`.
+
 ### Endpoints
 
 | Method and path | Purpose |

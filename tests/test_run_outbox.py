@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import socket
 import threading
 import time
@@ -310,6 +311,8 @@ class StoreHistoryNode:
         self.records: list[dict] = []
         self.tokens_charged = 0
         self.pushes: list[int] = []
+        self.fail_body: dict = {"status": False, "message": "error"}
+        self.html = False              # answer like a web site, not Node
         stub = self
 
         class H(BaseHTTPRequestHandler):
@@ -320,7 +323,15 @@ class StoreHistoryNode:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 stub.requests.append({"headers": dict(self.headers), "body": body})
                 status = stub.script.pop(0) if stub.script else 200
-                out = {}
+                if stub.html:
+                    page = b"<!doctype html><html><body>app</body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(page)))
+                    self.end_headers()
+                    self.wfile.write(page)
+                    return
+                out = stub.fail_body
                 if status == 200:
                     stub.records.append({**body, "id": 5000 + len(stub.records)})
                     stub.tokens_charged += int(body.get("Token") or 0)
@@ -490,3 +501,64 @@ class TestStoreHistoryFormat:
         monkeypatch.setattr(S, "RUN_CALLBACK_FORMAT", "store_history")
         dispatch(dispatcher(store, hist.url))                     # Node could not store it
         assert hist.requests == [] and store.get_outbox(run_id)["status"] == "dead"
+
+
+def _outbox_lines(caplog, text):
+    return [getattr(r, "_extra_kv", {}) for r in caplog.records
+            if r.name.endswith("RunOutbox") and text in r.getMessage()]
+
+
+class TestDeliveryLogLines:
+    """The outbox log alone must say who a delivery was for, where it went,
+    what Node answered and which record Node created."""
+
+    @pytest.fixture(autouse=True)
+    def _store_history(self, monkeypatch, caplog):
+        from core import settings as S
+        monkeypatch.setattr(S, "RUN_CALLBACK_FORMAT", "store_history")
+        caplog.set_level(logging.INFO)
+
+    @pytest.fixture
+    def hist(self):
+        n = StoreHistoryNode()
+        yield n
+        n.close()
+
+    run = TestStoreHistoryFormat.run
+
+    def test_delivered_line_names_user_thread_http_and_node_record(self, store, hist, caplog):
+        run_id = self.run(store)
+        dispatch(dispatcher(store, hist.url))
+        [kv] = _outbox_lines(caplog, "Run-complete delivered to Node")
+        assert kv["run_id"] == run_id[:12] and kv["user"] == "101" and kv["thread"] == "t-9"
+        assert kv["http"] == 200 and kv["node_history_id"] == 5000
+        assert kv["target"] == hist.url.split("/")[2] and kv["server_ip"] == "127.0.0.1"
+        assert kv["ms"] > 0 and kv["attempt"] == 1 and kv["connected"] is False
+
+    def test_rejection_line_and_stored_error_carry_nodes_message(self, store, hist, caplog):
+        run_id = self.run(store)
+        hist.script, hist.fail_body = [404], {"status": False, "message": "User not found"}
+        dispatch(dispatcher(store, hist.url))
+        assert store.get_outbox(run_id)["last_error"] == "HTTP 404: User not found"
+        [kv] = _outbox_lines(caplog, "outbox_dead: Node rejected")
+        assert kv["http"] == 404 and kv["user"] == "101" and kv["thread"] == "t-9"
+        assert kv["error"] == "HTTP 404: User not found"
+
+    def test_a_web_page_answering_200_is_not_counted_as_delivered(self, store, hist, caplog):
+        run_id = self.run(store)
+        hist.html = True
+        dispatch(dispatcher(store, hist.url))
+        row = store.get_outbox(run_id)
+        assert row["status"] == "dead" and "HTML page" in row["last_error"]
+        assert _outbox_lines(caplog, "answered with a web page")
+        assert not _outbox_lines(caplog, "Run-complete delivered")
+
+    def test_unreachable_node_line_says_where_it_tried(self, store, caplog):
+        run_id = self.run(store)
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            port = sk.getsockname()[1]
+        dispatch(dispatcher(store, f"http://127.0.0.1:{port}/v2/api/chats/cases/ai/store-history"))
+        [kv] = _outbox_lines(caplog, "will retry")
+        assert kv["target"] == f"127.0.0.1:{port}" and kv["user"] == "101" and "http" not in kv
+        assert store.get_outbox(run_id)["status"] == "pending"

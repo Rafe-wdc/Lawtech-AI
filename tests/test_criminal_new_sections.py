@@ -98,8 +98,28 @@ def test_the_two_situations_where_the_old_code_governs(name):
 def test_old_judgments_without_the_old_number(name):
     t = _flat(WRITERS[name])
     assert "JUDGMENTS DECIDED UNDER THE OLD CODES" in t
-    assert '"the same principle applies to Section 35(3) BNSS"' in t
-    assert "Do not give the old section number" in t
+    assert "the same principle applies to Section 35(3) BNSS" in t
+    # prod 2026-11-27, 4 of 4 Arnesh Kumar drafts: the holding written in the
+    # old numbers, and "(analogous to Section 41A CrPC)" beside the new one
+    assert 'NOT "notice under Section 41A CrPC is mandatory"' in t
+    assert "The old section number appears nowhere" in t
+    assert '"analogous to"' in t
+    assert "Indian Evidence Act (give the BSA section alone)" in t
+
+
+def test_case_list_under_a_draft_gets_the_new_section():
+    """The case list is attached after the draft's review, so its agents get the rule."""
+    from agents.orchestrator import _CITATIONS_ONLY_PREFIX as p
+    assert "the same principle applies to Section 35(3) BNSS" in p
+    assert "never the old section number" in p
+    assert "a case pending in court since before 1 July 2024" in p
+    assert "labour dues that fell due before 21 November 2025" in p
+
+
+def test_reviewer_names_the_holding_in_old_numbers():
+    t = _flat(CRITIQUE_PROMPT)
+    assert "notice under Section 41A of the Code of Criminal Procedure is mandatory" in t
+    assert "Section 35(3) BNSS (analogous to Section 41A CrPC)" in t
 
 
 def test_reviewer_flags_the_bracket_and_the_pending_case():

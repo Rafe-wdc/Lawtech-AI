@@ -259,6 +259,20 @@ class TestFormatBlock:
         assert "[section continues]" in s59           # 9,000 > 6,000
         assert "[section continues]" not in s2        # definitions keep 22,000
 
+    def test_repealed_act_section_is_marked_and_not_to_be_cited(self):
+        # prod 2026-11-26, 2 of 2: "application under Section 33C(2) of the
+        # Industrial Disputes Act" with no period was titled under 33C(2); the
+        # header told the writer to cite every section listed.
+        ctx = sr.StatuteContext(
+            hits=[_hit("Industrial Disputes Act, 1947", "33C", "Recovery of money due from an employer", 900),
+                  _hit("Industrial Relations Code, 2020", "59", "Recovery of money due from employer", 900)],
+            note="", acts=[])
+        block = sr.format_block(ctx)
+        assert "`Industrial Disputes Act, 1947` (REPEALED, see LAW IN FORCE) — Section 33C" in block
+        assert "`Industrial Relations Code, 2020` — Section 59" in block
+        assert "cite them as" not in block
+        assert "cite it only where the LAW IN FORCE note says the old Act governs" in block
+
     def test_empty(self):
         assert sr.format_block(sr.StatuteContext(hits=[], note="", acts=[])) == ""
 
@@ -298,6 +312,10 @@ class TestWriterPrompts:
             assert "\"Section 33C(2) of the Industrial Disputes Act, 1947\" to have it computed" in flat
             assert "A Section 33C(2) application is addressed to the Industrial Tribunal, never to a Labour Court" in flat
             assert "any part of the dues fell due on or after 21.11.2025, proceed under the Code" in flat
+            # 2026-11-27: naming Section 33C(2) without a period is not that case.
+            assert ("a request for an application \"under Section 33C(2)\" that gives no period ending "
+                    "before 21.11.2025 is titled and pleaded under Section 59(2) of the Industrial "
+                    "Relations Code, 2020, and cites no Section 33C anywhere") in flat
             assert "The Codes have no Labour Court" in flat
             # 2026-11-25: a Code on Wages claim was addressed to the Industrial
             # Tribunal when the rule named only the IR Code's forum.

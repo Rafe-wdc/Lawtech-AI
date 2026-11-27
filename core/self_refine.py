@@ -749,7 +749,11 @@ violations specific to Indian drafting practice:
     483 BNSS read with Section 439 CrPC", "Section 318(4) BNS [Section 420
     IPC, for offences before 01.07.2024]"), including where the request
     gives no date or names the old provision; and a judgment described
-    with its old section number ("held under Section 41A CrPC"); and a
+    with its old section number ("held under Section 41A CrPC", "notice
+    under Section 41A of the Code of Criminal Procedure is mandatory",
+    "Section 35(3) BNSS (analogous to Section 41A CrPC)", "Section 23 BSA
+    (formerly Section 27 of the Indian Evidence Act)", "Section 438 of the
+    erstwhile procedural code (now Section 482 BNSS)"); and a
     fresh application in a case the request or documents say was pending
     in court on 01.07.2024 captioned under the BNSS — Section 531(2)(a)
     BNSS keeps the CrPC there; and the reverse, a document filed today
@@ -1481,7 +1485,12 @@ these MAJOR violations:
     that Act, cited alone, with one sentence on the saving by section 104
     of the Code and section 6(e) of the General Clauses Act. In that case
     the violation is the reverse: claiming that money under Section 59 of
-    the Industrial Relations Code. Suggested_fix: delete the old Act's section number (the
+    the Industrial Relations Code. Naming Section 33C(2) does not make it
+    that case: a query that names it but gives no period ending before
+    21.11.2025 is drafted under Section 59(2) of the Industrial Relations
+    Code, and a title or prayer under Section 33C(2) (even "read with
+    Section 104 of the Industrial Relations Code") is the violation.
+    Suggested_fix: delete the old Act's section number (the
     whole bracket, clause or "read with" phrase); where it was the operative
     provision, use the Code section the draft already cites for the same
     point, or "Section [__] of the <Code>" when it cites none. For a

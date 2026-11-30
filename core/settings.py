@@ -366,10 +366,12 @@ USER_JWT_PUBLIC_KEY = os.getenv("USER_JWT_PUBLIC_KEY", "")
 USER_JWT_ALGORITHMS = [a.strip() for a in os.getenv("USER_JWT_ALGORITHMS", "HS256").split(",") if a.strip()]
 USER_JWT_ISSUER = os.getenv("USER_JWT_ISSUER", "").strip()
 USER_JWT_AUDIENCE = os.getenv("USER_JWT_AUDIENCE", "").strip()
-# First claim present wins. Pin this once a real Node token has been seen.
-# Dotted names reach nested claims ("user._id").
+# First claim present wins. `userId` first: the app reads the user from that
+# claim (then `sub`, `id`), so a `sub` meaning something else must not win.
+# Pin this once a real Node token has been seen. Dotted names reach nested
+# claims ("user._id").
 USER_JWT_USER_CLAIM = [c.strip() for c in os.getenv(
-    "USER_JWT_USER_CLAIM", "sub,userId,id,_id,user._id,user.id").split(",") if c.strip()]
+    "USER_JWT_USER_CLAIM", "userId,sub,id,_id,user._id,user.id").split(",") if c.strip()]
 USER_JWT_LEEWAY_S = int(os.getenv("USER_JWT_LEEWAY_S", "30"))
 # Reject tokens without an expiry. Turn off only if Node issues tokens without exp.
 USER_JWT_REQUIRE_EXP = os.getenv("USER_JWT_REQUIRE_EXP", "on").strip().lower() in ("1", "true", "yes", "on")

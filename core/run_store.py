@@ -219,12 +219,18 @@ def partial_text(events: Iterable[RunEvent]) -> str:
 def artifact_ref(events: Iterable[RunEvent]) -> dict | None:
     """The draft panel's reference, as the app stores it in StoreHistory's
     `source.artifact`: {id, version, sectionCount} from `artifact_start`,
-    replaced by {id, version, title, sectionCount} from `artifact_done`.
-    None when the answer has no draft panel."""
+    replaced by {id, version, title, sectionCount} from `artifact_done`, or
+    {id, version, summary} from `artifact_patch` (an answer that edited an
+    existing draft; the patch carries no title, the app takes it from the
+    draft it already holds). The last one wins. None when the answer has no
+    draft panel."""
     ref = None
     for e in events:
         p = e.payload
-        if e.type == "artifact_start" and p.get("artifact_id"):
+        if e.type == "artifact_patch" and p.get("artifact_id"):
+            ref = {"id": p["artifact_id"], "version": p.get("version"),
+                   "summary": p.get("summary") or "Draft updated"}
+        elif e.type == "artifact_start" and p.get("artifact_id"):
             ref = {"id": p["artifact_id"], "version": p.get("version"),
                    "sectionCount": len(p.get("sections") or [])}
         elif e.type == "artifact_done" and isinstance(p.get("artifact"), dict):
@@ -930,7 +936,8 @@ class RunStore:
         (`with_history_flag`) so the app does not save it a second time."""
         stored = [self._event(e) for e in cx.all(
             "SELECT * FROM run_events WHERE run_id = ? AND type IN "
-            "('sources','done','artifact_start','artifact_done') ORDER BY seq", (run.run_id,))]
+            "('sources','done','artifact_start','artifact_done','artifact_patch') ORDER BY seq",
+            (run.run_id,))]
         stored += [RunEvent(run.run_id, 0, str(ev.get("type") or ""), ev, None)
                    for ev in pending or []]
         if sources is None:

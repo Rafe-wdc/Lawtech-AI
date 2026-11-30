@@ -22,7 +22,7 @@ def _settings(monkeypatch):
     monkeypatch.setattr(S, "USER_JWT_ALGORITHMS", ["HS256"])
     monkeypatch.setattr(S, "USER_JWT_ISSUER", "")
     monkeypatch.setattr(S, "USER_JWT_AUDIENCE", "")
-    monkeypatch.setattr(S, "USER_JWT_USER_CLAIM", ["sub", "userId", "id", "_id", "user._id", "user.id"])
+    monkeypatch.setattr(S, "USER_JWT_USER_CLAIM", ["userId", "sub", "id", "_id", "user._id", "user.id"])
     monkeypatch.setattr(S, "USER_JWT_LEEWAY_S", 0)
     monkeypatch.setattr(S, "USER_JWT_REQUIRE_EXP", True)
     monkeypatch.setattr(S, "USER_AUTH_MODE", "optional")
@@ -83,9 +83,14 @@ class TestToken:
         ({"sub": "a"}, "a"), ({"userId": 7}, "7"), ({"_id": "m"}, "m"),
         ({"user": {"_id": "nested"}}, "nested"), ({"email": "x@y"}, ""),
         ({"sub": "", "id": "fallback"}, "fallback"),
+        ({"sub": "session-9f2", "userId": 40}, "40"),      # the app reads userId first too
     ])
     def test_user_claim_order(self, claims, expected):
         assert user_id_from_claims(claims) == expected
+
+    def test_default_order_reads_userId_before_sub(self):
+        import inspect
+        assert '"USER_JWT_USER_CLAIM", "userId,sub,id,' in inspect.getsource(S)
 
 
 class TestResolve:

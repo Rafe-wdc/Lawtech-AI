@@ -37,8 +37,12 @@ again and is resent with the same Idempotency-Key, which Node must dedupe.
 
 from __future__ import annotations
 
+import json
+import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
+from urllib.parse import urlsplit
 
 from core.logger import get_logger
 from core.run_store import OutboxItem, RunStore
@@ -50,7 +54,19 @@ HOURLY_S = 3600
 GIVE_UP_AFTER = timedelta(hours=24)
 USER_AGENT = "lawttorney-pyapi-runs/1"
 
-PostFn = Callable[[str, dict, dict, float], Awaitable[int]]
+
+@dataclass
+class PostResult:
+    """Node's reply as far as the logs need it."""
+    status: int
+    text: str = ""
+    server_ip: str = ""          # the address actually connected to
+    elapsed_ms: float = 0.0
+
+
+# A post function returns a PostResult (or, from older test doubles, a bare
+# status code).
+PostFn = Callable[[str, dict, dict, float], Awaitable["PostResult | int"]]
 
 
 def backoff_s(attempts_done: int) -> int:
@@ -60,11 +76,61 @@ def backoff_s(attempts_done: int) -> int:
     return BACKOFF_S[attempts_done - 1] if attempts_done <= len(BACKOFF_S) else HOURLY_S
 
 
-async def _httpx_post(url: str, payload: dict, headers: dict, timeout_s: float) -> int:
+def _server_ip(resp) -> str:
+    try:
+        stream = resp.extensions.get("network_stream")
+        addr = stream.get_extra_info("server_addr") if stream is not None else None
+        return str(addr[0]) if addr else ""
+    except Exception:
+        return ""
+
+
+async def _httpx_post(url: str, payload: dict, headers: dict, timeout_s: float) -> PostResult:
     import httpx
+    t0 = time.monotonic()
     async with httpx.AsyncClient(timeout=timeout_s) as client:
-        resp = await client.post(url, json=payload, headers=headers)
-        return resp.status_code
+        async with client.stream("POST", url, json=payload, headers=headers) as resp:
+            ip = _server_ip(resp)           # read while the connection is still open
+            await resp.aread()
+            return PostResult(resp.status_code, resp.text[:4000], ip,
+                              round((time.monotonic() - t0) * 1000, 1))
+
+
+def _reply_json(text: str) -> dict | None:
+    try:
+        v = json.loads(text or "")
+    except (TypeError, ValueError):
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def _looks_like_html(text: str) -> bool:
+    head = (text or "").lstrip()[:200].lower()
+    return head.startswith("<!doctype") or head.startswith("<html")
+
+
+def _reply_message(text: str) -> str:
+    """Node's own explanation of a failure, short: its JSON `message`,
+    `error` or `code`, else the start of the reply."""
+    j = _reply_json(text)
+    if j is not None:
+        for k in ("message", "error", "detail", "code"):
+            if j.get(k):
+                return str(j[k])[:200]
+        return ""
+    if _looks_like_html(text):
+        return "an HTML page, not Node's JSON"
+    return " ".join((text or "").split())[:120]
+
+
+def _kv(fields: dict) -> dict:
+    """Log fields without the empty ones."""
+    return {k: v for k, v in fields.items() if v is not None}
+
+
+def _node_history_id(text: str):
+    data = (_reply_json(text) or {}).get("data")
+    return data.get("id") if isinstance(data, dict) else None
 
 
 def _retryable(status: int) -> bool:
@@ -186,30 +252,53 @@ class OutboxDispatcher:
             await self.store.aio.mark_outbox_dead(item.outbox_id, "not deliverable in this format")
             log.warning("Run-complete not deliverable; not sent", run_id=item.run_id[:12])
             return
+        # Who the message is for and where it went, on every outcome line, so
+        # a delivery can be matched to Node's record from this log alone.
+        ctx = {"run_id": item.run_id[:12], "user": item.payload.get("user_id") or None,
+               "thread": item.payload.get("thread_id") or None,
+               "target": urlsplit(url).netloc, "attempt": item.attempts + 1}
         try:
-            status = await self._post(url, body, headers, timeout_s)
-            error = f"HTTP {status}"
+            res = await self._post(url, body, headers, timeout_s)
+            if isinstance(res, int):
+                res = PostResult(res)
+            status = res.status
+            reason = _reply_message(res.text)
+            error = f"HTTP {status}" + (f": {reason}" if reason else "")
+            ctx.update(http=status, server_ip=res.server_ip or None, ms=res.elapsed_ms or None)
         except Exception as e:
-            status, error = 0, f"{type(e).__name__}: {str(e)[:200]}"
+            res, status, error = None, 0, f"{type(e).__name__}: {str(e)[:200]}"
 
+        if 200 <= status < 300 and _looks_like_html(res.text):
+            # A web server answered, not Node's API (a wrong path falling
+            # through to the site): "delivered" would be a lie.
+            error = f"HTTP {status} but an HTML page, not Node's JSON: check RUN_CALLBACK_URL"
+            await self.store.aio.mark_outbox_dead(item.outbox_id, error)
+            log.error("outbox_dead: the callback URL answered with a web page, not Node; "
+                      "not retried", error=error, **_kv(ctx))
+            return
         if 200 <= status < 300:
             await self.store.aio.mark_outbox_sent(item.outbox_id)
-            log.info("Run-complete delivered to Node", run_id=item.run_id[:12],
-                     attempt=item.attempts + 1, connected=item.payload.get("connected"))
+            reply = _reply_json(res.text) or {}
+            fields = dict(ctx, node_history_id=_node_history_id(res.text),
+                          connected=item.payload.get("connected"))
+            if reply.get("status") is False:
+                log.warning("Run-complete delivered, but Node's reply says status=false",
+                            node_message=_reply_message(res.text), **_kv(fields))
+            else:
+                log.info("Run-complete delivered to Node", **_kv(fields))
             return
         if status and not _retryable(status):
             await self.store.aio.mark_outbox_dead(item.outbox_id, error)
             log.error("outbox_dead: Node rejected the run-complete message; not retried",
-                      run_id=item.run_id[:12], error=error)
+                      error=error, **_kv(ctx))
             return
         now = self.store.now()
         created = item.created_at or now
         if now - created >= GIVE_UP_AFTER:
             await self.store.aio.mark_outbox_dead(item.outbox_id, f"gave up after 24 h: {error}")
-            log.error("outbox_dead: Node unreachable for 24 h; gave up", run_id=item.run_id[:12],
-                      attempts=item.attempts + 1, error=error)
+            log.error("outbox_dead: Node unreachable for 24 h; gave up", error=error, **_kv(ctx))
             return
         delay = backoff_s(item.attempts + 1)
         await self.store.aio.mark_outbox_retry(item.outbox_id, error, now + timedelta(seconds=delay))
-        log.warning("Run-complete delivery failed; will retry", run_id=item.run_id[:12],
-                    attempt=item.attempts + 1, retry_in_s=delay, error=error)
+        log.warning("Run-complete delivery failed; will retry", retry_in_s=delay, error=error,
+                    **_kv(ctx))

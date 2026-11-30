@@ -554,3 +554,22 @@ class TestNodeHistoryFields:
                 assert r.status_code == 200
                 evs = events_of(r)
             assert wait_status(store, evs[1]["data"]).request["parent_id"] == want
+
+    def test_mobile_app_name_parent_history_id(self):
+        assert gw.SearchRequest(Promptquery="q", parent_history_id=709).parent_id == "709"
+        assert gw.SearchRequest.model_validate(
+            {"Promptquery": "q", "parent_history_id": "709"}).parent_id == "709"
+        both = gw.SearchRequest.model_validate(
+            {"Promptquery": "q", "parent_id": 1, "parent_history_id": 2})
+        assert both.parent_id == "1"
+
+    def test_mobile_app_name_reaches_the_stored_run(self, store, server, runner):
+        evs = stream(server, {"Promptquery": "regenerate", "user_id": "40",
+                              "parent_history_id": 709})
+        assert wait_status(store, evs[1]["data"]).request["parent_id"] == "709"
+        with httpx.stream("POST", server.url + "/pyapi/chat",
+                          data={"query": "q", "parent_history_id": "709", "user_id": "40"},
+                          timeout=30) as r:
+            assert r.status_code == 200
+            evs = events_of(r)
+        assert wait_status(store, evs[1]["data"]).request["parent_id"] == "709"

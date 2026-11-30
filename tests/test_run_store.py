@@ -13,7 +13,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from core.run_store import (
-    ActiveRunExists, LeaseLost, RunStore, SAFE_PRE_OUTPUT_TYPES, partial_text,
+    ActiveRunExists, LeaseLost, RunEvent, RunStore, SAFE_PRE_OUTPUT_TYPES, artifact_ref,
+    partial_text,
 )
 
 
@@ -463,3 +464,47 @@ class TestWorkersAndWatchers:
         store.finalize(c.run.run_id, c.lease_token, status="done", response_text="a")
         assert store.active_run("t1") is None
         assert store.latest_run("t1").run_id == c.run.run_id
+
+
+def _ev(kind, **payload):
+    return RunEvent("r", 1, kind, {"type": kind, **payload}, None)
+
+
+class TestDraftReference:
+    """`source.artifact` as the app saves it: new draft or edited draft."""
+
+    def test_new_draft(self):
+        art = {"artifact_id": "art-1", "version": 1, "title": "Legal notice",
+               "sections": [{"id": "s1"}, {"id": "s2"}]}
+        assert artifact_ref([_ev("artifact_done", artifact_id="art-1", version=1,
+                                 artifact=art)]) == {
+            "id": "art-1", "version": 1, "title": "Legal notice", "sectionCount": 2}
+
+    def test_edited_draft_like_the_app(self):
+        ref = artifact_ref([_ev("artifact_patch", artifact_id="art-1", version=4,
+                                summary="Updated Prayer")])
+        assert ref == {"id": "art-1", "version": 4, "summary": "Updated Prayer"}
+
+    def test_edited_draft_without_summary(self):
+        ref = artifact_ref([_ev("artifact_patch", artifact_id="art-1", version=4)])
+        assert ref == {"id": "art-1", "version": 4, "summary": "Draft updated"}
+
+    def test_the_last_draft_event_wins(self):
+        art = {"artifact_id": "art-1", "version": 1, "title": "Notice", "sections": [{}]}
+        events = [_ev("artifact_done", artifact_id="art-1", version=1, artifact=art),
+                  _ev("artifact_patch", artifact_id="art-1", version=2, summary="Updated Facts")]
+        assert artifact_ref(events)["version"] == 2
+
+    def test_no_draft(self):
+        assert artifact_ref([_ev("token", content="x")]) is None
+
+    def test_an_edited_draft_reaches_the_node_message(self, store):
+        r = _new(store, user_id="101")
+        c = store.claim("w1")
+        store.append_events(r.run_id, c.lease_token,
+                            [{"type": "artifact_patch", "artifact_id": "art-9", "version": 3,
+                              "summary": "Updated Relief"}])
+        store.finalize(r.run_id, c.lease_token, status="done", response_text="ok",
+                       turn_number=1, final_events=[{"type": "done"}])
+        assert store.get_outbox(r.run_id)["payload"]["artifact"] == {
+            "id": "art-9", "version": 3, "summary": "Updated Relief"}

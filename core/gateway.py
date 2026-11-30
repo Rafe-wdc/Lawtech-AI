@@ -39,7 +39,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, File, Form, Upload
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import AliasChoices, BaseModel, Field, ConfigDict, field_validator
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from werkzeug.utils import secure_filename
@@ -562,10 +562,12 @@ class SearchRequest(BaseModel):
     # Optional while the app rolls the field out. Not used for
     # authorisation: the X-API-Key still gates access.
     user_id: Optional[str] = Field(None, max_length=128)
-    # Background runs (2026-11-27): for a regenerated answer, the Node history
-    # id of the answer it replaces (StoreHistory's ParentId). Python only
-    # passes it on when it saves the answer to Node itself; unused otherwise.
-    parent_id: Optional[Union[int, str]] = None
+    # Background runs (2026-11-27): for an edited or regenerated answer, the
+    # Node history id of the answer it replaces (StoreHistory's ParentId).
+    # Python only passes it on when it saves the answer to Node itself;
+    # unused otherwise. The mobile app sends it as `parent_history_id`.
+    parent_id: Optional[Union[int, str]] = Field(
+        None, validation_alias=AliasChoices("parent_id", "parent_history_id"))
 
     @field_validator("parent_id", mode="before")
     @classmethod
@@ -1700,8 +1702,9 @@ async def chat_with_files(
     # every uploaded PDF must fit that plan's page limit (PLAN_UPLOAD_LIMITS).
     plan: Optional[str] = Form(None),
     # Background runs: Node history id of the answer a regenerate replaces
-    # (see SearchRequest.parent_id).
+    # (see SearchRequest.parent_id). The mobile app sends `parent_history_id`.
     parent_id: Optional[str] = Form(None),
+    parent_history_id: Optional[str] = Form(None),
     files: List[UploadFile] = File(default=[]),
 ):
     """Chat endpoint with inline file attachments (SSE streaming).
@@ -2033,7 +2036,8 @@ async def chat_with_files(
                 "regenerate_of": regenerate_of,
                 "force_ocr": bool(force_ocr),
                 "rejected_files": rejected_files,
-                "parent_id": (parent_id or "").strip()[:32] or None,
+                "parent_id": ((parent_id or "").strip() or (parent_history_id or "").strip())[:32]
+                             or None,
             },
             integration_token=integration_token,
             uploads=(file_tuples, page_counts, temp_paths),

@@ -41,6 +41,7 @@ from tools.shared.elasticsearch_tools import (
     _create_search_variations,
     _search_legislation_by_topic,
     _search_legislation_multi_section,
+    named_act_files,
 )
 from core.progress import progress
 
@@ -138,17 +139,32 @@ def _search_legislation(
                       variation=query_text[:60], error=str(e))
             continue
 
-    if not sources_counter:
+    # The act the question names, when its name identifies a file in the
+    # index (tools.shared.elasticsearch_tools.named_act_files). Used even
+    # when the content search found nothing in that file. Among equally
+    # good files (copies, or the same name in another jurisdiction when no
+    # year was given) the content search's favourite wins.
+    named_files = named_act_files(named_acts)
+    if not sources_counter and not named_files:
         return [], None
 
-    # When the query names a specific act (extracted by the intent
-    # extractor into UserIntent.named_acts), prefer ES sources whose
-    # filename matches one of those acts. Prevents queries like
-    # "Consumer Protection Act 2019" matching unrelated acts that
-    # share keywords. Falls back to most-common when no named act
-    # matches any source.
-    most_common_source = sources_counter.most_common(1)[0][0]
-    if named_acts:
+    if named_files:
+        most_common_source = max(
+            named_files,
+            key=lambda s: (sources_counter.get(s, 0.0), -named_files.index(s)),
+        )
+        log.info("Named act resolved to its file", source=most_common_source[-90:],
+                 candidates=len(named_files))
+    else:
+        most_common_source = sources_counter.most_common(1)[0][0]
+
+    # When the query names an act the resolver could not place (an
+    # abbreviation such as "M.P.", a name the index does not hold), prefer
+    # ES sources whose filename shares a word with it. Prevents queries like
+    # "Consumer Protection Act 2019" matching unrelated acts that share
+    # keywords. Falls back to most-common when no named act matches any
+    # source.
+    if named_acts and not named_files:
         # Try each named act in order — first match wins. Compare by
         # significant tokens (drop "Act", "of", year digits) to be
         # robust to formatting differences between user query and
@@ -349,6 +365,7 @@ async def legislation_node(state: LegalAgentState) -> dict:
                     clean_query,
                     multi_parsed["section_numbers"],
                     multi_parsed["act_name"],
+                    named_acts,
                 )
 
             # Convert tool result format to raw ES hits format for downstream

@@ -250,14 +250,54 @@ class TestEnvelope:
                     return fc, time.monotonic() - t0, [n for n, _ in stored]
 
             fc, elapsed, stored_at_return = asyncio.run(_inner())
-        # 2 s of OCR, then the hung embed cut to 16 - 2 - _STEP_MARGIN_S;
-        # 12 s+ without the caps.
+        # 2 s of OCR and a hung embed cut to what is left minus
+        # _STEP_MARGIN_S; 12 s+ without the caps.
         assert elapsed < 10.0, elapsed
-        assert stored_at_return == ["scan.pdf"]
-        assert len(fc.chromadb_collections) == 1        # the hung embed is not registered
+        assert "typed.pdf" not in stored_at_return      # the hung embed is not registered
+        assert len(fc.chromadb_collections) <= 1
         texts = {e["name"]: e["text"] for e in fc.to_dict()["extracted_texts"]}
         assert OCR_TEXT.strip()[:30] in texts["scan.pdf"]
         assert "petitioner" in texts["typed.pdf"]       # still extracted, just not embedded
+
+    def test_small_files_go_first_and_upload_order_comes_back(self):
+        """A big scan uploaded first no longer starves the small file
+        behind it; the context still lists files in upload order."""
+        order: list[str] = []
+        events: list[dict] = []
+
+        def fake_pages(path, pages, emit, name, budget_s=None, failed=None, **kw):
+            order.append(name)
+            return {i: OCR_TEXT for i in pages}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            big = os.path.join(tmp, "big.pdf")
+            small = os.path.join(tmp, "small.pdf")
+            _make_scanner_pdf(big, None, pages=6)
+            _make_scanner_pdf(small, None, pages=1)
+            assert os.path.getsize(big) > os.path.getsize(small)
+
+            async def _inner(budget):
+                with (
+                    patch.object(file_processor, "_store_in_chromadb", lambda *a: None),
+                    patch.object(file_processor, "_vision_ocr_pdf_pages", fake_pages),
+                ):
+                    _stub_chat_store()
+                    return await file_processor.process_files(
+                        [(big, "big.pdf", os.path.getsize(big)),
+                         (small, "small.pdf", os.path.getsize(small))],
+                        thread_id="order-test", writer=events.append,
+                        **({"time_budget_s": budget} if budget else {}),
+                    )
+
+            fc = asyncio.run(_inner(240.0))
+            assert order == ["small.pdf", "big.pdf"]
+            assert [p.original_name for p in fc.files] == ["big.pdf", "small.pdf"]
+            assert [e["name"] for e in fc.to_dict()["extracted_texts"]] == ["big.pdf", "small.pdf"]
+            assert [c.split("_")[-1] for c in fc.chromadb_collections] == \
+                [p.file_id[:8] for p in fc.files]
+            order.clear()
+            asyncio.run(_inner(None))                  # no budget: upload order, as before
+            assert order == ["big.pdf", "small.pdf"]
 
 
 # ---------------------------------------------------------------------------

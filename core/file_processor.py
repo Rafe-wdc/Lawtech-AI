@@ -2990,6 +2990,15 @@ async def process_files(
     # the single text pipeline → ChromaDB. ---
 
     # --- Phase 3: Process each file (text extraction, OCR, ChromaDB) ---
+    # Smallest files first when there is a time budget (2026-12-01). A big
+    # scan is read page by page up to the budget and degrades to "pages not
+    # read"; a typed PDF or a short scan behind it used to be left with no
+    # time at all and dropped. Upload order is restored after the loop.
+    _upload_pos = {id(t[0]): i for i, t in enumerate(prepared)}
+    _reordered = _fp_deadline is not None and len(prepared) > 1
+    if _reordered:
+        prepared.sort(key=lambda t: t[0].size_bytes or 0)
+
     for pf, local_path, ext, mime, gemini_ok in prepared:
         # --- PDF-specific handling ---
         if ext == ".pdf":
@@ -4023,6 +4032,20 @@ async def process_files(
                  text_len=len(pf.extracted_text))
 
     # Build summary
+    if _reordered:
+        # Back to upload order for everything downstream (document order in
+        # the prompt, file lists). Files turned away before processing keep
+        # their place in front, as before.
+        _turned_away = [p for p in ctx.files if id(p) not in _upload_pos]
+        _processed = sorted((p for p in ctx.files if id(p) in _upload_pos),
+                            key=lambda p: _upload_pos[id(p)])
+        ctx.files = _turned_away + _processed
+        _coll_pos = {p.chromadb_collection: _upload_pos[id(p)]
+                     for p in _processed if p.chromadb_collection}
+        ctx.chromadb_collections = sorted(
+            ctx.chromadb_collections,
+            key=lambda c: _coll_pos.get(c, len(_upload_pos)))
+
     type_counts: dict[str, int] = {}
     for pf in ctx.files:
         if not pf.error:

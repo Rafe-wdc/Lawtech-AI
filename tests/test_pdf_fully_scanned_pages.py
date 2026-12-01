@@ -168,14 +168,15 @@ class TestFullyScanned:
             assert "partial_read_warning" not in _stages(events)
 
     def test_nothing_read_in_time_is_not_called_a_bad_scan(self):
-        """Every page out of time: no text reaches the agents, the user is
-        asked to send it again, and is NOT told the scan is unclear or
-        offered "use it anyway"."""
+        """Every page out of time: the file still reaches the agents as
+        marked pages (so the answer names it instead of leaving it out), the
+        user is asked to send it again, and is NOT told the scan is unclear
+        or offered "use it anyway"."""
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "bundle.pdf")
             _make_scanner_pdf(p, None, pages=2)
             events, stored, _, fc = _run(p, {}, failed={0, 1}, time_budget_s=240.0)
-            assert stored == []
+            assert len(stored) == 1 and stored[0].count(UNREAD_PAGE_NOTE) == 2
             failed_evt = [e for e in events if e.get("stage") == "ocr_failed"]
             assert failed_evt and "in time" in failed_evt[0]["message"]
             assert "unreadable_warning" not in _stages(events)
@@ -445,6 +446,41 @@ class TestUnreadPagesNote:
         note = unread_pages_note([self._doc(f"--- Page 2 ---\n{UNREAD_PAGE_NOTE}")])
         body = "## Forum & Parties\n\nThe petitioner ..."
         assert strip_from_markdown(note + body).strip() == body
+
+    def test_file_missing_from_chroma_is_read_from_the_kept_text(self):
+        """One file stored in Chroma, the next one's embedding cut short by
+        the upload budget: both reach the model."""
+        from agents import document as doc
+        import tools.shared.vectordb_tools as vt
+        seen_docs: list = []
+
+        class _Tool:
+            @staticmethod
+            def invoke(args):
+                return {"full_text": "A FROM CHROMA", "source_file": "a.pdf",
+                        "chunk_count": 1}
+
+        def fake_generate(query, docs, *a, **k):
+            seen_docs.extend(docs)
+            return "SUMMARY", 1
+
+        state = {
+            "query": "Provide me this in short",
+            "original_query": "Provide me this in short",
+            "chat_history": [],
+            "file_context": {
+                "chromadb_collections": ["inline_t_aaaa"],
+                "extracted_texts": [{"name": "a.pdf", "text": "A KEPT"},
+                                    {"name": "b.pdf", "text": "B KEPT"}],
+            },
+        }
+        with (
+            patch.object(vt, "get_full_attachment", _Tool()),
+            patch.object(doc, "_generate_from_docs", fake_generate),
+        ):
+            asyncio.run(doc.document_node(state))
+        got = {d.metadata["source"]: d.page_content for d in seen_docs}
+        assert got == {"a.pdf": "A FROM CHROMA", "b.pdf": "B KEPT"}
 
     def test_document_node_opens_the_answer_with_the_note(self):
         from agents import document as doc

@@ -3470,10 +3470,13 @@ async def process_files(
                     # document is unclear and offer "use it anyway".
                     _scan_timed_out = not _scan_read and bool(_scan_unread)
                     if not _scan_read:
-                        # Nothing came back. Leave the text empty so the
-                        # readability gate below handles a blank or
-                        # unreadable scan as before.
-                        text = ""
+                        # Nothing came back. Out of time: keep the marked
+                        # pages, so the file still reaches the agents and the
+                        # answer says it was not read rather than leaving it
+                        # out. Otherwise (OCR ran and found nothing) leave the
+                        # text empty for the readability gate below, as before.
+                        if not _scan_timed_out:
+                            text = ""
                         if _scan_unread:
                             emit({
                                 "type": "file_processing",

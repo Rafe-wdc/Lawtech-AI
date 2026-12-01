@@ -792,8 +792,15 @@ async def document_node(state: LegalAgentState) -> dict:
         # query — surfacing a generic "please provide a specific query"
         # reply instead of an answer grounded in the file the user just
         # uploaded.
-        if not retrieved_docs and fc and fc.has_extracted_text:
-            seen: set[str] = set()
+        #
+        # Per file, not all-or-nothing (2026-12-01): a file whose embedding
+        # was cut short by the upload's time budget, next to one that was
+        # stored, used to be left out of the answer without a word because
+        # this ran only when Chroma returned nothing at all.
+        if fc and fc.has_extracted_text:
+            seen: set[str] = {(d.metadata or {}).get("source") or ""
+                              for d in retrieved_docs}
+            _from_chroma = len(retrieved_docs)
             for entry in fc.extracted_texts:
                 text = (entry.get("text") or "").strip()
                 name = entry.get("name") or "attached"
@@ -804,9 +811,13 @@ async def document_node(state: LegalAgentState) -> dict:
                     page_content=text,
                     metadata={"source": name},
                 ))
-            log.info("Using extracted_texts fallback (Chroma path empty)",
-                     files=len(retrieved_docs),
-                     chroma_collections=len(coll_list))
+            if len(retrieved_docs) > _from_chroma:
+                log.info("Using extracted_texts fallback"
+                         + (" (Chroma path empty)" if not _from_chroma else
+                            " for files Chroma did not return"),
+                         files=len(retrieved_docs) - _from_chroma,
+                         from_chroma=_from_chroma,
+                         chroma_collections=len(coll_list))
 
         # Read off the whole files, before any chunk retrieval below can
         # drop the marked pages from view.

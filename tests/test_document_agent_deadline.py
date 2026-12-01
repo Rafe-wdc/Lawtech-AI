@@ -69,8 +69,8 @@ _FILE_STATE = {
     "chat_history": [],
     "file_context": {
         "chromadb_collections": [],
-        "file_names": ["WP_KAMTAPRASAD_R_DUBEY.pdf"],
-        "extracted_texts": [{"name": "WP_KAMTAPRASAD_R_DUBEY.pdf",
+        "file_names": ["WP_sample_petition.pdf"],
+        "extracted_texts": [{"name": "WP_sample_petition.pdf",
                              "text": "IN THE HIGH COURT OF JUDICATURE AT BOMBAY " * 50}],
     },
 }
@@ -164,7 +164,7 @@ def test_timed_out_document_with_files_gets_an_honest_message(monkeypatch):
     out = asyncio.run(orch.orchestrator_synthesize_node(_synth_state(results)))
     msg = out["final_response"]
     assert "could not finish reading your uploaded document" in msg
-    assert "WP_KAMTAPRASAD_R_DUBEY.pdf" in msg
+    assert "WP_sample_petition.pdf" in msg
     assert "have not answered yet" in msg
     assert "No document" not in msg
     assert out["tokens_consumed"] == 0
@@ -295,7 +295,7 @@ def test_no_compact_retry_when_the_deadline_is_nearly_spent(monkeypatch):
 def test_export_strips_the_short_version_note_but_keeps_a_list_opening_summary():
     from agents.document import _BRIEF_NOTE
     from core.lawyer_notes import strip_from_markdown
-    body = "- **Forum:** Bombay High Court\n- **Petitioners:** K. R. Dubey and others\n\n## Material Facts\n1. 15.03.2020 SGM.\n"
+    body = "- **Forum:** Bombay High Court\n- **Petitioners:** A. B. Sharma and others\n\n## Material Facts\n1. 15.03.2020 SGM.\n"
     answer = _BRIEF_NOTE + "\n\n---\n\n" + body
     out = strip_from_markdown(answer, is_draft=False)
     assert "Short version" not in out

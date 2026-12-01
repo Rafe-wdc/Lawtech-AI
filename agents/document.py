@@ -831,7 +831,16 @@ async def document_node(state: LegalAgentState) -> dict:
         # triggers MMR, and even then the marker in the log lets
         # operators see the switch happen.
         LARGE_ATTACHMENT_FILE_COUNT = 3
-        LARGE_ATTACHMENT_CHAR_BUDGET = 500_000
+        # Raised from 500_000 (2026-12-01). Above this the answer is written
+        # from 8 chunks of 15k picked by similarity to the question: for
+        # "Provide me this in short" on one big bundle that is about a fifth
+        # of the file, chosen by resemblance to those words. Reading every
+        # scanned page took a 390-page petition from 406k to 594k chars and a
+        # 532-page scan to ~600k, both over the old line. Measured on Hindi +
+        # English OCR text: 2.86 chars/token, so 1M chars is ~350k tokens of
+        # gemini-3.8-flash's 1M; a 204k-token summary took 87 s, and a call
+        # that runs long falls to the compact retry (generation_timeout_s).
+        LARGE_ATTACHMENT_CHAR_BUDGET = 1_000_000
         _agg_chars = sum(len(d.page_content) for d in retrieved_docs)
         _use_mmr = (
             len(coll_list) > LARGE_ATTACHMENT_FILE_COUNT

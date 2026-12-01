@@ -30,6 +30,7 @@ from core.clients import (
 )
 from core.logger import get_logger
 from core.settings import ES_INDICES
+from core import judgment_index as _jx
 from tools.inline.section_parser import parse_section_info
 
 log = get_logger("ElasticsearchTools")
@@ -550,6 +551,18 @@ def _search_legislation_multi_section(
         filter_clauses = []
         if best_source:
             filter_clauses.append({"term": {"source.keyword": best_source}})
+            # Within the act, the stored section number decides. The phrase
+            # variations above only hit when the act name matches the text
+            # word for word; the lawyer's SARFAESI question ("... Securities
+            # Interest Act 2002 ...", indexed as "Security Interest") asked
+            # for Sections 13 and 14 and got 36, 26D, 37, 1 and 42, and 28
+            # (2026-11-27). Only inside a known act: without the source
+            # filter this would pull Section 13 of every act in the index.
+            should_clauses.append({"match": {"section_number": {
+                "query": sec_num, "boost": 20.0}}})
+            should_clauses.append({"terms": {
+                "section_number.keyword": sorted({sec_num, sec_num.upper()}),
+                "boost": 20.0}})
 
         es_query = {
             "size": 5,
@@ -692,13 +705,13 @@ def search_judgments(
     # TIER 4: Lexical Query
     if lexical_query:
         should_clauses.append(
-            {"match": {"page_content": {"query": lexical_query, "boost": 8, "minimum_should_match": "95%"}}}
+            {"match": {_jx.TEXT_FIELD: {"query": lexical_query, "boost": 8, "minimum_should_match": "95%"}}}
         )
 
     # TIER 5: Full-text fallback
     if query and not lexical_query:
         should_clauses.append(
-            {"match": {"page_content": {"query": query, "boost": 3}}}
+            {"match": {_jx.TEXT_FIELD: {"query": query, "boost": 3}}}
         )
 
     # Filters
@@ -731,11 +744,11 @@ def search_judgments(
     return {
         "hits": [
             {
-                "content": h["_source"]["page_content"],
+                "content": _jx.text(h["_source"]),
                 "source": h["_source"].get("source", "unknown"),
-                "court_name": h["_source"].get("court_name", ""),
-                "petitioner_names": h["_source"].get("petitioner_names", []),
-                "respondent_names": h["_source"].get("respondent_names", []),
+                "court_name": str(h["_source"].get("court_name") or "").lower(),
+                "petitioner_names": _jx.names(h["_source"].get("petitioner_names")),
+                "respondent_names": _jx.names(h["_source"].get("respondent_names")),
                 "score": h["_score"],
             }
             for h in hits
@@ -1220,7 +1233,7 @@ def search_high_court(
     es = get_es_client()
 
     should_clauses = [
-        {"match": {"page_content": {"query": query, "boost": 5}}},
+        {"match": {_jx.TEXT_FIELD: {"query": query, "boost": 5}}},
         {"match": {"keywords": {"query": query, "boost": 10}}},
     ]
 
@@ -1250,11 +1263,11 @@ def search_high_court(
     return {
         "hits": [
             {
-                "content": h["_source"]["page_content"],
+                "content": _jx.text(h["_source"]),
                 "source": h["_source"].get("source", "unknown"),
-                "court_name": h["_source"].get("court_name", ""),
-                "petitioner_names": h["_source"].get("petitioner_names", []),
-                "respondent_names": h["_source"].get("respondent_names", []),
+                "court_name": str(h["_source"].get("court_name") or "").lower(),
+                "petitioner_names": _jx.names(h["_source"].get("petitioner_names")),
+                "respondent_names": _jx.names(h["_source"].get("respondent_names")),
                 "score": h["_score"],
             }
             for h in hits

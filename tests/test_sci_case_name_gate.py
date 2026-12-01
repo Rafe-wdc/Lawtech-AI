@@ -260,7 +260,7 @@ def test_sc_judgment_found_in_judgements_index(monkeypatch):
                  "s3_bucket": "lawttorney",
                  "s3_key": "supreme court/K. BHASKARAN vs. SANKARAN VAIDHYAN BALAN AND ANR..pdf"}])
     monkeypatch.setattr("core.clients.get_es_client", lambda: es)
-    monkeypatch.setattr("tools.shared.storage_tools._s3_key_exists", lambda bucket, key: True)
+    monkeypatch.setattr("core.judgment_index._reader_can_open", lambda url: True)
     found = sj._sc_judgment_in_judgements_index("K. Bhaskaran", "Sankaran Vaidhyan Balan")
     assert found["title"] == "K. BHASKARAN vs. SANKARAN VAIDHYAN BALAN AND ANR."
     assert found["pdf"] == pdf and "Appeal partly allowed" in found["text"]
@@ -282,6 +282,7 @@ def test_sc_judgment_found_in_the_old_judgements_index(monkeypatch):
     link = _Link()
     monkeypatch.setattr("core.clients.get_es_client", lambda: es)
     monkeypatch.setattr("tools.shared.storage_tools.generate_s3_link", link)
+    monkeypatch.setattr("core.judgment_index._reader_can_open", lambda url: True)
     found = sj._sc_judgment_in_judgements_index("K. Bhaskaran", "Sankaran Vaidhyan Balan")
     assert found["title"] == "K. BHASKARAN vs. SANKARAN VAIDHYAN BALAN AND ANR."
     assert found["pdf"].endswith(".pdf") and "Appeal partly allowed" in found["text"]

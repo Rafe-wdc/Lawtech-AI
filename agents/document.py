@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from datetime import date
 
 from langchain_core.prompts import ChatPromptTemplate
@@ -154,6 +155,54 @@ def _source_size_note(src_chars: int) -> str:
         )
         note += f" Minimum by section: {split}."
     return note
+
+# Must match core.file_processor.UNREAD_PAGE_NOTE (checked by a test; not
+# imported, to keep the PDF stack out of this module's import graph).
+_UNREAD_PAGE_RE = re.compile(
+    r"--- Page (\d+) ---\s*\n\s*\[This scanned page could not be read\.\]")
+
+
+def _page_ranges(pages: list[int]) -> str:
+    """[3, 4, 5, 9] -> '3-5, 9'."""
+    nums = sorted(set(pages))
+    out: list[str] = []
+    i = 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(f"{nums[i]}-{nums[j]}" if j > i else str(nums[i]))
+        i = j + 1
+    return ", ".join(out)
+
+
+def unread_pages_note(docs: list[Document]) -> str:
+    """Opening note for an answer whose source has pages the file processor
+    could not read (marked with UNREAD_PAGE_NOTE). Empty when every page was
+    read. The screen gets a file_processing warning too, but the answer is
+    what a lawyer reads and forwards, so it must say it does not cover
+    those pages. Same shape as the other notes (`> ⚠` + registered bold
+    lead + `---`), so Word / PDF export removes it.
+    """
+    parts: list[str] = []
+    total = 0
+    for d in docs:
+        pages = [int(m) for m in _UNREAD_PAGE_RE.findall(d.page_content or "")]
+        if not pages:
+            continue
+        total += len(set(pages))
+        name = (d.metadata or {}).get("source") or "the attached file"
+        parts.append(f"{len(set(pages))} page(s) of \"{name}\" "
+                     f"(pages {_page_ranges(pages)})")
+    if not parts:
+        return ""
+    return (
+        f"> ⚠ **Pages not read.** {'; '.join(parts)} could not be read, so this "
+        f"answer does not cover {'it' if total == 1 else 'them'}. Send the file "
+        f"again to include {'it' if total == 1 else 'them'}; the pages already "
+        f"read are kept.\n\n---\n\n"
+    )
+
 
 def _generate_from_docs(
     query: str,
@@ -682,6 +731,13 @@ async def document_node(state: LegalAgentState) -> dict:
                      files=len(retrieved_docs),
                      chroma_collections=len(coll_list))
 
+        # Read off the whole files, before any chunk retrieval below can
+        # drop the marked pages from view.
+        _unread_note = unread_pages_note(retrieved_docs)
+        if _unread_note:
+            log.info("Answer will open with an unread-pages note",
+                     note=_unread_note[:200])
+
         # --- Gap #5: large-attachment MMR router ---
         #
         # When the user uploaded a big evidence bundle (>3 files or the
@@ -793,6 +849,8 @@ async def document_node(state: LegalAgentState) -> dict:
                 ),
                 timeout=TIMEOUT_CHROMADB_SEC,
             )
+        if _unread_note and (answer or "").strip():
+            answer = _unread_note + answer
         # Note: chat history is saved by the gateway after the full graph run,
         # not by the document agent. No duplicate save needed here.
 

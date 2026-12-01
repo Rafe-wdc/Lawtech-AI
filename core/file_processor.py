@@ -1542,6 +1542,80 @@ def _ocr_result_is_usable(text: str) -> tuple[bool, str]:
     return True, verdict
 
 
+def _page_text_cacheable(text: str) -> bool:
+    """Whether one page's OCR text may go into the per-page cache.
+
+    Looser than `_ocr_result_is_usable`, which also rejects `too_short`
+    to trigger the high-DPI retry: a short page (a cover sheet, a stamp,
+    one paragraph, a blank back read as `[illegible]`) is still the right
+    answer for that page, and not caching it made every resend of a
+    bundle read those pages again. Empty and garbled text are never cached.
+    """
+    if not text or not text.strip():
+        return False
+    _usable, reason = _ocr_result_is_usable(text)
+    return not reason.startswith("garbled")
+
+
+def _page_ocr_budget(fp_deadline: Optional[float], pages: int) -> tuple[Optional[float], float]:
+    """(budget_s for `_vision_ocr_pdf_pages`, asyncio wait timeout) for a
+    page-by-page OCR run inside `process_files`.
+
+    With a deadline (the chat endpoint's file envelope) the OCR gets what is
+    left of it minus `_POST_OCR_RESERVE_S`, never less than
+    `_PAGE_OCR_MIN_BUDGET_S`; the wait is a little longer so the reader's
+    own clock, not the wait, ends the run. Without one (direct callers,
+    tests) there is no budget and the historical wait applies.
+    """
+    if fp_deadline is not None:
+        budget = max(_PAGE_OCR_MIN_BUDGET_S,
+                     fp_deadline - time.monotonic() - _POST_OCR_RESERVE_S)
+        return budget, budget + 15
+    return None, float(min(900, 90 + 60 * max(1, pages)))
+
+
+def _assemble_ocr_pages(
+    page_count: int,
+    results: dict[int, str],
+    failed: set,
+) -> tuple[str, list[int]]:
+    """Join page-by-page OCR results into the `--- Page N ---` text.
+
+    A page with text uses it. A page that errored or ran out of time gets
+    `UNREAD_PAGE_NOTE` and is returned in the unread list. A page OCR read
+    as empty is a blank sheet and is left out. Returns (text,
+    unread_pages), pages 0-based.
+    """
+    parts: list[str] = []
+    unread: list[int] = []
+    for i in range(page_count):
+        t = (results.get(i) or "").strip()
+        if t:
+            parts.append(f"--- Page {i + 1} ---\n{t}")
+        elif i in failed:
+            unread.append(i)
+            parts.append(f"--- Page {i + 1} ---\n{UNREAD_PAGE_NOTE}")
+    return "\n\n".join(parts), unread
+
+
+def _page_ranges(pages: list[int]) -> str:
+    """1-based page numbers as compact ranges: [3,4,5,9] -> '3-5, 9'."""
+    nums = sorted(set(pages))
+    out: list[str] = []
+    start = prev = None
+    for n in nums:
+        if start is None:
+            start = prev = n
+        elif n == prev + 1:
+            prev = n
+        else:
+            out.append(f"{start}-{prev}" if prev != start else str(start))
+            start = prev = n
+    if start is not None:
+        out.append(f"{start}-{prev}" if prev != start else str(start))
+    return ", ".join(out)
+
+
 _OCR_PAGE_HEADER_RE = re.compile(r"^--- Pages \d+-\d+ ---\n?")
 
 
@@ -1643,6 +1717,20 @@ def _vision_ocr_pdf_pages(
             raw = _ocr_batch(llm, [rendered[0][1]], i)
             return _OCR_PAGE_HEADER_RE.sub("", raw or "", count=1).strip()
 
+        def _read_and_cache(i: int) -> str:
+            # Another request for the same file may have read this page
+            # since `todo` was built (the user sent the file again while
+            # the first request was still reading it).
+            cached_now = _load_ocr_cache(f"{pdf_hash}_p{i}")
+            if cached_now:
+                return cached_now
+            txt = _page_with_escalation(i)
+            # Saved here, in the worker, so a page still in flight when the
+            # budget ends is kept for the next request instead of lost.
+            if _page_text_cacheable(txt):
+                _save_ocr_cache(f"{pdf_hash}_p{i}", txt)
+            return txt
+
         def _page_with_escalation(i: int) -> str:
             low = _one_page(i, VISION_DPI_LOW)
             low_usable, _ = _ocr_result_is_usable(low)
@@ -1664,7 +1752,7 @@ def _vision_ocr_pdf_pages(
             try:
                 futures = {
                     executor.submit(
-                        _ctxvars.copy_context().run, _page_with_escalation, i,
+                        _ctxvars.copy_context().run, _read_and_cache, i,
                     ): i
                     for i in todo
                 }
@@ -1693,9 +1781,6 @@ def _vision_ocr_pdf_pages(
                             if failed is not None:
                                 failed.add(i)
                         results[i] = txt
-                        usable, _ = _ocr_result_is_usable(txt)
-                        if txt.strip() and usable:
-                            _save_ocr_cache(f"{pdf_hash}_p{i}", txt)
                         done += 1
                         if emit:
                             emit({
@@ -1708,6 +1793,7 @@ def _vision_ocr_pdf_pages(
                                 "file": label,
                                 "done": done,
                                 "total": len(todo),
+                                "pages_done": done + (len(wanted) - len(todo)),
                                 "pages": len(wanted),
                             })
                 if pending:
@@ -3239,25 +3325,46 @@ async def process_files(
                             full_score=garble["full_score"],
                         )
                         try:
-                            # Cap latency on giant PDFs. 113-page Indian
-                            # court PDFs at 200 DPI take ~570s in measurement;
-                            # 900s gives ~50% headroom. The OCR cache
-                            # (`_save_ocr_cache`) makes repeat uploads of the
-                            # same file hash instant. If the timeout is hit,
-                            # the in-flight thread continues running to
-                            # populate the cache for the next request.
-                            ocr_text = await asyncio.wait_for(
+                            # Page by page inside the file budget, garbled
+                            # pages first (this used to be a whole-file OCR
+                            # with a 900 s wait inside the 240 s envelope, so
+                            # a large garbled file lost everything). A page
+                            # not read in time keeps its own text layer:
+                            # degraded, as before, but never missing. Pages
+                            # already read by the selective OCR above are
+                            # not read twice.
+                            _g_first = [i for i in garble["garbled_pages"]
+                                        if i not in _ocr_read]
+                            _g_rest = [i for i in range(page_count)
+                                       if i not in _ocr_read and i not in set(_g_first)]
+                            _g_budget, _g_wait = _page_ocr_budget(
+                                _fp_deadline, len(_g_first) + len(_g_rest))
+                            _g_failed: set = set()
+                            _g_pages = await asyncio.wait_for(
                                 asyncio.to_thread(
-                                    _vision_ocr_pdf, local_path, page_count,
-                                    emit, pf.original_name,
+                                    _vision_ocr_pdf_pages, local_path,
+                                    _g_first + _g_rest, emit, pf.original_name,
+                                    budget_s=_g_budget, failed=_g_failed,
                                 ),
-                                timeout=900,
+                                timeout=_g_wait,
                             )
-                            if ocr_text.strip():
-                                text = ocr_text
+                            for _i in _ocr_read:
+                                _g_pages.setdefault(_i, per_page_texts[_i])
+                            _g_read = sum(1 for _i, _t in _g_pages.items()
+                                          if _i not in _ocr_read and (_t or "").strip())
+                            if _g_read:
+                                # Only a page that was NOT read falls back to
+                                # its layer; a page OCR read as blank stays out.
+                                for _i in _g_failed:
+                                    if not (_g_pages.get(_i) or "").strip():
+                                        _g_pages[_i] = per_page_texts[_i]
+                                text, _ = _assemble_ocr_pages(
+                                    page_count, _g_pages, set())
                                 log.info(
                                     "Garble-triggered Vision OCR succeeded",
                                     file=pf.original_name, ocr_chars=len(text),
+                                    pages_read=_g_read,
+                                    kept_layer=len(_g_failed),
                                 )
                             else:
                                 log.warning(
@@ -3314,18 +3421,77 @@ async def process_files(
                     log.info("Scanned/garbled PDF: running Vision OCR for inline_text",
                              file=pf.original_name, pages=page_count,
                              has_gemini_uri=bool(pf.gemini_uri))
+                    # Page by page, 12 calls wide, each page cached as it is
+                    # read, inside the chat endpoint's time budget. The
+                    # whole-file reader (`_vision_ocr_pdf`) ran 4 wide with
+                    # no budget: a 266-page scan needed 363 s against the
+                    # 240 s file envelope, the gateway gave up at page 143,
+                    # threw the 143 pages away and told the user the file
+                    # could not be read (2026-12-01). Now the pages read in
+                    # time are kept, the rest are marked, and a resend
+                    # reads only what is missing.
+                    _scan_budget, _scan_wait = _page_ocr_budget(_fp_deadline, page_count)
+                    _scan_failed: set = set()
                     try:
-                        text = await asyncio.wait_for(
+                        _scan_pages = await asyncio.wait_for(
                             asyncio.to_thread(
-                                _vision_ocr_pdf, local_path, page_count,
-                                emit, pf.original_name,
+                                _vision_ocr_pdf_pages, local_path,
+                                list(range(page_count)), emit, pf.original_name,
+                                budget_s=_scan_budget, failed=_scan_failed,
                             ),
-                            timeout=900,
+                            timeout=_scan_wait,
                         )
                     except asyncio.TimeoutError:
                         log.error("Vision OCR timed out for scanned/garbled PDF",
                                   file=pf.original_name, page_count=page_count)
+                        _scan_pages = {}
+                        _scan_failed = set(range(page_count))
+                    text, _scan_unread = _assemble_ocr_pages(
+                        page_count, _scan_pages, _scan_failed)
+                    _scan_read = sum(1 for _t in _scan_pages.values() if (_t or "").strip())
+                    log.info("Scanned PDF read page by page",
+                             file=pf.original_name, pages=page_count,
+                             read=_scan_read, unread=len(_scan_unread),
+                             budget_s=(round(_scan_budget, 1)
+                                       if _scan_budget is not None else None),
+                             chars=len(text))
+                    # Out of time (or every call failed) is not a bad scan:
+                    # the readability gate below must not tell the user the
+                    # document is unclear and offer "use it anyway".
+                    _scan_timed_out = not _scan_read and bool(_scan_unread)
+                    if not _scan_read:
+                        # Nothing came back. Leave the text empty so the
+                        # readability gate below handles a blank or
+                        # unreadable scan as before.
                         text = ""
+                        if _scan_unread:
+                            emit({
+                                "type": "file_processing",
+                                "stage": "ocr_failed",
+                                "message": (
+                                    f"Could not read \"{pf.original_name}\" in time. "
+                                    f"Please send it again."
+                                ),
+                                "file": pf.original_name,
+                                "unread_pages": [i + 1 for i in _scan_unread],
+                                "page_count": page_count,
+                            })
+                    elif _scan_unread:
+                        emit({
+                            "type": "file_processing",
+                            "stage": "partial_read_warning",
+                            "message": (
+                                f"{len(_scan_unread)} of {page_count} pages of "
+                                f"\"{pf.original_name}\" could not be read in time "
+                                f"(pages {_page_ranges([i + 1 for i in _scan_unread])}). "
+                                f"My answer covers the other pages. Send the file "
+                                f"again to include the rest; the pages already "
+                                f"read are kept."
+                            ),
+                            "file": pf.original_name,
+                            "unread_pages": [i + 1 for i in _scan_unread],
+                            "page_count": page_count,
+                        })
 
                     # --- Readability gate (post-OCR) ------------------------
                     # The image branch has had this since the OCR-readability
@@ -3365,7 +3531,7 @@ async def process_files(
                             "page_count": page_count,
                         })
 
-                    if _pdf_unreadable and not force_ocr:
+                    if _pdf_unreadable and not force_ocr and not _scan_timed_out:
                         pf.ocr_status = OCR_STATUS_UNREADABLE
                         log.warning("PDF OCR unusable — withholding text",
                                     file=pf.original_name, reason=_pdf_reason)

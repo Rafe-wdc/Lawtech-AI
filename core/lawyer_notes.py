@@ -26,6 +26,7 @@ DRAFT_NOTE_MARKERS = (
     "**Draft incomplete**",                   # agents/drafting, a section failed
     "**This draft came back in English",      # agents/drafting, language safety net
     "**Verify the case law before filing.**",  # agents/drafting, unverifiable citation
+    "**Pages not read.**",                    # agents/document.unread_pages_note
 )
 # agents/orchestrator._missing_sources_banner
 _SEARCH_FAILED_RE = re.compile(r"The .{1,80}? judgment search could not be completed in this run")
@@ -77,7 +78,8 @@ def strip_from_markdown(md: str, is_draft: bool = False) -> str:
 
     A note is its first line plus the quoted lines and list items after it,
     across blank lines. A "---" rule left right before a removed note goes
-    too. Returns the text unchanged when there is no note.
+    too, and so does the rule right after a note that opened the text.
+    Returns the text unchanged when there is no note.
     """
     lines = (md or "").split("\n")
     if not any(_starts_note(line, is_draft) for line in lines):
@@ -95,6 +97,12 @@ def strip_from_markdown(md: str, is_draft: bool = False) -> str:
         while i < len(lines) and (not lines[i].strip() or _continues_note(lines[i])) \
                 and not _starts_note(lines[i], is_draft):
             i += 1
+        if not out:
+            # A note that opened the text ends with a "---" rule (the answer
+            # notes in agents/document); with the note gone the rule would
+            # open the download.
+            while i < len(lines) and (not lines[i].strip() or _RULE_RE.match(lines[i])):
+                i += 1
         if out and i < len(lines):
             out.append("")
     return "\n".join(out).rstrip() + "\n"

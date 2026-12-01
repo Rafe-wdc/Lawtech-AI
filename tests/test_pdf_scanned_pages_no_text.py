@@ -243,12 +243,15 @@ class TestProcessFiles:
             assert "MUST NOT APPEAR" not in stored[0]
             assert "pdf_scanned_pages" not in _stages(events)
 
-    def test_fully_scanned_pdf_still_takes_the_whole_file_path(self):
+    def test_fully_scanned_pdf_is_read_page_by_page(self):
+        """No layer anywhere: every page goes to the page reader in one call,
+        the whole-file reader never runs (2026-12-01)."""
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "scan.pdf")
             _make_scanner_pdf_pages(p, [None, None])
-            _, _, calls, _ = _run(p, {0: "MUST NOT RUN"})
-            assert calls == [("whole", 2)]
+            _, stored, calls, _ = _run(p, {0: OCR_TEXT, 1: OCR_TEXT})
+            assert calls == [("pages", [0, 1], None)]
+            assert "--- Page 1 ---" in stored[0] and "--- Page 2 ---" in stored[0]
 
     def test_time_budget_reaches_the_page_ocr(self):
         with tempfile.TemporaryDirectory() as tmp:

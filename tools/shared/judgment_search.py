@@ -174,7 +174,14 @@ judgment judgments judgement judgements order orders case cases ruling rulings d
 latest recent new show me give find list all any some delivered decided passed pronounced
 high court courts hc bench hon ble honble the of on in and for by to a an with from under
 regarding about related relating please year years
+provide share send tell get i want need kindly can could you or till date upto until
+law laws citation citations precedent precedents authority authorities
+landmark leading important relevant
 """.split())
+# The last three lines are request words too (2026-12-01): "provide me Case
+# laws or Citations of Bombay High Court of 2026" kept "provide laws or
+# citations" as its subject, and the Registrar's orders on serving a
+# testamentary *citation* by newspaper filled the answer.
 
 
 def _subject_words(text: str, year: int | None, court: str | None) -> str:

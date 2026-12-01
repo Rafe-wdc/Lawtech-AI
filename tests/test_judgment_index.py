@@ -147,3 +147,46 @@ def test_courts_loaded_from_the_scrape_are_searched_not_sent_to_the_web(court):
 def test_courts_still_missing_from_the_index_go_to_the_web(court):
     from agents.judgment import _normalize_court_filter
     assert _normalize_court_filter(court) == (None, True)
+
+
+_PRIVATE = "https://bhc-pdfs.s3.ap-south-1.amazonaws.com/bombay/year=2026/bench=newos/orders_2026_261000003782026_1.pdf"
+_PUBLIC = ("https://indian-high-court-judgments.s3.ap-south-1.amazonaws.com/data/pdf/"
+           "year=2026/court=27_1/bench=newos/orders_2026_261000003782026_1.pdf")
+
+
+def test_a_private_bombay_pdf_is_linked_from_its_open_data_copy(s3):
+    # 2026-12-01 lawyers' test: Bombay 2026 answers carried no PDF links, because
+    # the PDFs sit in `bhc-pdfs`, which readers cannot open.
+    fake = s3(200)
+    src = {"pdf_links": [{"url": _PRIVATE}], "s3_bucket": "bhc-pdfs",
+           "s3_key": "bombay/year=2026/bench=newos/orders_2026_261000003782026_1.pdf"}
+    assert jx.pdf_url(src) == _PUBLIC
+    assert fake.asked == [_PUBLIC]          # the copy itself is checked, file by file
+
+
+def test_a_bombay_pdf_missing_from_open_data_gets_no_link(s3):
+    # Our own portal scrape (812 entries) is not in the Open Data dataset.
+    s3(404)
+    src = {"pdf_links": [{"url": _PRIVATE.replace("bench=newos", "bench=hcaurdb")}], "s3_bucket": "bhc-pdfs"}
+    assert jx.pdf_url(src) is None
+
+
+def test_one_missing_open_data_file_does_not_hide_the_others(monkeypatch, s3):
+    # Never judged per bucket: a bucket-level "not public" would hide every Bombay link.
+    monkeypatch.setattr(jx, "_bucket_is_public", lambda host, url: (_ for _ in ()).throw(AssertionError(host)))
+    s3(200)
+    assert jx.pdf_url({"pdf_links": [{"url": _PRIVATE}]}) == _PUBLIC
+
+
+def test_bulk_reads_get_the_open_data_copy_unchecked(s3):
+    fake = s3(404)
+    assert jx.pdf_url({"pdf_links": [{"url": _PRIVATE}]}, check_exists=False) == _PUBLIC
+    assert fake.asked == []
+
+
+@pytest.mark.parametrize("url", [
+    "https://bhc-pdfs.s3.ap-south-1.amazonaws.com/other/x.pdf",        # not the Bombay layout
+    "https://lawttorney.s3.ap-south-1.amazonaws.com/bombay/year=2026/bench=newos/x.pdf",
+])
+def test_only_bombay_files_in_the_private_bucket_are_mapped(url):
+    assert jx._open_data_copy(url) is None

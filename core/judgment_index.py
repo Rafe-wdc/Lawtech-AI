@@ -20,8 +20,9 @@ code change.
 from __future__ import annotations
 
 import os
+import re
 import threading
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from core.logger import get_logger
 from core.settings import ES_INDICES, S3_BUCKET
@@ -110,8 +111,10 @@ def _reader_can_open(url: str) -> bool:
     2026-12-01 sample of 30 entries per court, 29 of 600 links shown that way
     answered 403 (Gauhati 17 of 30, MP 8 of 30).
 
-    Only a 403 or 404 leaves the link out. A timeout or network error keeps
-    it and is not remembered, so a passing S3 problem hides nothing for good."""
+    Asked of links into our bucket and into the Open Data copy of the
+    Bombay PDFs (`_open_data_copy`). Only a 403 or 404 leaves the link out.
+    A timeout or network error keeps it and is not remembered, so a passing
+    S3 problem hides nothing for good."""
     known = _READABLE.get(url)
     if known is not None:
         return known
@@ -129,19 +132,53 @@ def _reader_can_open(url: str) -> bool:
     return readable
 
 
+# The Bombay High Court PDFs loaded in 2025-26 (ingest "mirror_tar" and
+# "open_data", about 419,000 entries) point to `bhc-pdfs`, which neither
+# readers nor the app's AWS account can open. The same files are public in
+# the AWS Open Data dataset the loader reads (registry.opendata.aws/
+# indian-high-court-judgments, CC-BY-4.0) under
+# data/pdf/year=Y/court=27_1/bench=B/<file>. On 2026-12-01, 320 of 320
+# sampled files and all 10 cases of a lawyers' test opened there. The 812
+# "portal_scrape" entries are not in that dataset and keep no link.
+_PRIVATE_BOMBAY_BUCKET = "bhc-pdfs"
+_OPEN_DATA_BUCKET = "indian-high-court-judgments"
+_OPEN_DATA_BOMBAY = f"https://{_OPEN_DATA_BUCKET}.s3.ap-south-1.amazonaws.com/data/pdf"
+_BOMBAY_KEY = re.compile(r"^bombay/year=(\d{4})/bench=([^/]+)/([^/]+\.pdf)$", re.IGNORECASE)
+
+
+def _bucket_of(url: str) -> str:
+    return urlparse(url).netloc.split(".", 1)[0]
+
+
+def _open_data_copy(url: str) -> str | None:
+    """The public Open Data link for a Bombay PDF stored in `bhc-pdfs`, or None."""
+    if _bucket_of(url) != _PRIVATE_BOMBAY_BUCKET:
+        return None
+    m = _BOMBAY_KEY.match(unquote(urlparse(url).path.lstrip("/")))
+    if not m:
+        return None
+    year, bench, name = m.groups()
+    return f"{_OPEN_DATA_BOMBAY}/year={year}/court=27_1/bench={quote(bench)}/{quote(name)}"
+
+
 def pdf_url(src: dict, title: str = "", check_exists: bool = True) -> str | None:
     """A PDF link a reader can open, or None.
 
-    v2 entries carry the link (`pdf_links`); links into a bucket readers
-    cannot open are left out. An old-index entry has no link field, so it is
-    built from the file name as before. A link into our own bucket is kept
-    only if a reader can open it (`_reader_can_open`); `check_exists=False`
-    skips that for bulk reads such as a judge's 20,000 judgments."""
+    v2 entries carry the link (`pdf_links`); a Bombay link into the private
+    `bhc-pdfs` becomes its public Open Data copy, and other links into a
+    bucket readers cannot open are left out. An old-index entry has no link
+    field, so it is built from the file name as before. A link into our own
+    bucket or the Open Data copy is kept only if a reader can open that file
+    (`_reader_can_open`); `check_exists=False` skips that for bulk reads such
+    as a judge's 20,000 judgments."""
     links = [ln.get("url") for ln in (src.get("pdf_links") or [])
              if isinstance(ln, dict) and ln.get("url")]
     if links:
-        url = links[0]
-        if not _bucket_is_public(urlparse(url).netloc, url):
+        url = _open_data_copy(links[0]) or links[0]
+        # One file missing from the Open Data copy must not mark the whole
+        # dataset unreadable, so it is checked file by file, never per bucket.
+        if (_bucket_of(url) != _OPEN_DATA_BUCKET
+                and not _bucket_is_public(urlparse(url).netloc, url)):
             return None
     else:
         court, source = src.get("court_name"), src.get("source")
@@ -152,7 +189,7 @@ def pdf_url(src: dict, title: str = "", check_exists: bool = True) -> str | None
                                        "title": title})
         if not url:
             return None
-    in_our_bucket = urlparse(url).netloc.split(".", 1)[0] == S3_BUCKET
-    if check_exists and in_our_bucket and not _reader_can_open(url):
+    checked_per_file = _bucket_of(url) in (S3_BUCKET, _OPEN_DATA_BUCKET)
+    if check_exists and checked_per_file and not _reader_can_open(url):
         return None
     return url

@@ -59,7 +59,10 @@ def test_markers_match_the_code_that_writes_the_notes():
     import agents.document as doc
     src = inspect.getsource(d) + inspect.getsource(doc)
     for marker in ln.DRAFT_NOTE_MARKERS[2:]:
-        assert f"> ⚠ {marker}" in src, marker
+        assert f"> ⚠ {marker}" in src or (
+            # agents/document builds its note from the lead constant
+            marker == doc._BRIEF_LEAD and doc._BRIEF_NOTE.startswith(f"> ⚠ {marker}")
+        ), marker
     banner = _missing_sources_banner({"SCI_Judgment": "timeout", "Judgment": "error"})
     assert ln.strip_from_markdown(banner + BODY, is_draft=True).startswith("**IN THE COURT")
 

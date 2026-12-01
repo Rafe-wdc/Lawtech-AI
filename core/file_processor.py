@@ -82,9 +82,11 @@ _POST_OCR_RESERVE_S = 40.0
 # left of the budget let a second scanned file in the same upload run past
 # the gateway's envelope, which drops every file. Pages that do not fit are
 # now reported unread instead.
-_PAGE_OCR_MIN_BUDGET_S = 1.0
-# Kept free after each capped step inside `process_files` (see `_cap`).
-_STEP_MARGIN_S = 5.0
+_PAGE_OCR_MIN_BUDGET_S = 0.0
+# Kept free after each capped step inside `process_files` (see `_cap`), for
+# the bookkeeping that follows (file record save, events). 5 s was not
+# enough in a live three-file upload (2026-12-01).
+_STEP_MARGIN_S = 10.0
 # Written in place of a scanned page that could not be read, so the agents
 # know the page exists and say so instead of answering as if the file ended.
 UNREAD_PAGE_NOTE = "[This scanned page could not be read.]"
@@ -1575,7 +1577,7 @@ def _page_ocr_budget(fp_deadline: Optional[float], pages: int) -> tuple[Optional
     if fp_deadline is not None:
         left = fp_deadline - time.monotonic()
         budget = max(_PAGE_OCR_MIN_BUDGET_S, left - _POST_OCR_RESERVE_S)
-        wait = min(budget + 15, max(budget + 1, left - _STEP_MARGIN_S))
+        wait = max(0.5, min(budget + 15, left - _STEP_MARGIN_S))
         return budget, wait
     return None, float(min(900, 90 + 60 * max(1, pages)))
 
@@ -2885,8 +2887,11 @@ async def process_files(
         to push the whole upload past 240 s (2026-12-01)."""
         if _fp_deadline is None:
             return default_s
-        return max(1.0, min(float(default_s),
-                            _fp_deadline - time.monotonic() - _STEP_MARGIN_S))
+        # No 1 s floor: past the margin a step gives up at once. Several
+        # 1 s floors in a row (embedding, classifier, a third file) carried
+        # a three-file upload past the envelope in a live run.
+        return max(0.05, min(float(default_s),
+                             _fp_deadline - time.monotonic() - _STEP_MARGIN_S))
 
     ctx = FileContext()
 
@@ -3148,6 +3153,7 @@ async def process_files(
                 # let the scanned branch below run Vision OCR.
                 _targets: list[int] = []
                 _ocr_read: set[int] = set()   # pages now holding Vision OCR text
+                _skip_store = False           # set when no scanned page was read in time
                 if text.strip() and not is_scanned:
                     _junk = _detect_junk_ocr_layer(per_page_texts, page_coverages)
                     if _junk["junk"] and _junk["whole_doc"]:
@@ -3469,6 +3475,7 @@ async def process_files(
                     # the readability gate below must not tell the user the
                     # document is unclear and offer "use it anyway".
                     _scan_timed_out = not _scan_read and bool(_scan_unread)
+                    _skip_store = _scan_timed_out
                     if not _scan_read:
                         # Nothing came back. Out of time: keep the marked
                         # pages, so the file still reaches the agents and the
@@ -3572,7 +3579,13 @@ async def process_files(
                 # Document agent's Gemini-files path appends fc.inline_text as
                 # "Additional document text" to anchor the model in real
                 # content. Mirrors the small-PDF branch fix (BUG-02).
-                if text.strip():
+                if text.strip() and _skip_store:
+                    # Only "could not be read" markers (no page read in
+                    # time): nothing worth embedding, and the time is better
+                    # left to the other files. The agents get the markers
+                    # from extracted_text and say the file was not read.
+                    pf.extracted_text = text
+                elif text.strip():
                     # Phase B: every PDF with text goes to ChromaDB. Agents
                     # read content via get_full_attachment(collection_id)
                     # rather than fc.inline_text. Size threshold removed.

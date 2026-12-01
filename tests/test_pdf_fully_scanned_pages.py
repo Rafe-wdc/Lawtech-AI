@@ -176,7 +176,9 @@ class TestFullyScanned:
             p = os.path.join(tmp, "bundle.pdf")
             _make_scanner_pdf(p, None, pages=2)
             events, stored, _, fc = _run(p, {}, failed={0, 1}, time_budget_s=240.0)
-            assert len(stored) == 1 and stored[0].count(UNREAD_PAGE_NOTE) == 2
+            assert stored == []                         # markers are not embedded
+            kept = fc.to_dict()["extracted_texts"][0]["text"]
+            assert kept.count(UNREAD_PAGE_NOTE) == 2
             failed_evt = [e for e in events if e.get("stage") == "ocr_failed"]
             assert failed_evt and "in time" in failed_evt[0]["message"]
             assert "unreadable_warning" not in _stages(events)
@@ -241,14 +243,16 @@ class TestEnvelope:
                         [(scan, "scan.pdf", os.path.getsize(scan)),
                          (typed, "typed.pdf", os.path.getsize(typed))],
                         thread_id="envelope-test", writer=events.append,
-                        time_budget_s=6.0,
+                        time_budget_s=16.0,
                     )
                     # Measured here: asyncio.run() below also waits for the
                     # hung thread at loop shutdown, which a server never does.
                     return fc, time.monotonic() - t0, [n for n, _ in stored]
 
             fc, elapsed, stored_at_return = asyncio.run(_inner())
-        assert elapsed < 7.0, elapsed                   # 10 s+ without the caps
+        # 2 s of OCR, then the hung embed cut to 16 - 2 - _STEP_MARGIN_S;
+        # 12 s+ without the caps.
+        assert elapsed < 10.0, elapsed
         assert stored_at_return == ["scan.pdf"]
         assert len(fc.chromadb_collections) == 1        # the hung embed is not registered
         texts = {e["name"]: e["text"] for e in fc.to_dict()["extracted_texts"]}

@@ -561,6 +561,107 @@ def _process_hits(hits: list[dict]) -> tuple[list[str], list[SourceMetadata]]:
     return docs_text_parts, sources
 
 
+# --- What the generate call sees, and the PDF links it must carry ---
+#
+# The model used to receive only the judgment texts: no title, no court, no
+# PDF link (the link went to the sources panel alone). Asked for a judgment's
+# PDF it wrote "no PDF link is present in the court record context" (dev,
+# 2026-11-19, Krishnarao Namdeorao Dadhe v. Devising Kisansingh Khutpale),
+# and when that remark read "... does not contain an external or direct PDF
+# link" the apology guard took it for a retrieval miss and replaced the
+# correct indexed answer with a web search (Nilesh Rameshwarprasad Sharma v.
+# State of Gujarat). Each judgment now arrives with a header carrying its
+# title, court and PDF link; the answer's PDF Links block is completed from
+# the sources if the model leaves a discussed judgment out.
+
+_COURT_LABEL_FIXES = {"odisa": "odisha"}
+
+
+def _court_label(court: str | None) -> str:
+    words = [(_COURT_LABEL_FIXES.get(w, w)) for w in (court or "").lower().split()]
+    small = {"of", "and", "at", "for"}
+    return " ".join(w if w in small and i else w[:1].upper() + w[1:] for i, w in enumerate(words)) or "Not stated"
+
+
+def _docs_for_generation(docs_text_parts: list[str], sources: list[SourceMetadata]) -> str:
+    """The judgments as the generate call reads them: a header per judgment
+    (title, court, PDF link or "not on file") above its text."""
+    blocks = []
+    for i, (text, src) in enumerate(zip(docs_text_parts, sources), 1):
+        blocks.append(
+            f"### Judgment {i}: {src.title}\n"
+            f"Court: {_court_label(src.court_name)}\n"
+            f"PDF: {src.doc_link or 'not on file'}\n\n{text}")
+    return "\n\n---\n\n".join(blocks)
+
+
+def _response_text(response) -> str:
+    """Gemini 3.x returns content as a list of blocks outside the streaming
+    path; a one-element list passed the apology guard as "too short"."""
+    content = getattr(response, "content", "")
+    if isinstance(content, list):
+        return "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in content)
+    return content if isinstance(content, str) else str(content or "")
+
+
+# A sentence about the PDF or a link says nothing about whether the judgment
+# answers the question; it is left out of the apology check.
+_PDF_REMARK_RE = re.compile(
+    r"[^.\n]*\b(?:pdfs?|hyperlinks?|links?|urls?|download(?:able|ed)?)\b[^.\n]*(?:[.\n]|$)", re.IGNORECASE)
+
+
+def _without_pdf_remarks(text: str) -> str:
+    return _PDF_REMARK_RE.sub(" ", text or "")
+
+
+_TITLE_STOP = frozenset((
+    "state", "union", "india", "government", "govt", "the", "and", "others", "another", "anr", "ors",
+    "shri", "smt", "with", "through", "unknown", "high", "court", "limited", "ltd", "company",
+))
+
+
+def _title_tokens(title: str) -> list[str]:
+    return [w for w in re.findall(r"[a-z]{4,}", (title or "").lower()) if w not in _TITLE_STOP]
+
+
+def _discusses(src: SourceMetadata, answer_low: str) -> bool:
+    toks = _title_tokens(src.title)
+    if not toks:
+        return False
+    found = sum(1 for t in toks if t in answer_low)
+    return found >= min(2, len(toks))
+
+
+_PDF_BLOCK_RE = re.compile(r"^\s*\**\s*PDF Links?\s*:?\s*\**\s*:?\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def _ensure_pdf_links(answer: str, sources: list[SourceMetadata]) -> str:
+    """Add the PDF link of every judgment the answer discusses (the only one,
+    for a single-judgment context) that the answer does not already carry,
+    under its **PDF Links:** block (created at the end when absent)."""
+    if not answer or not sources:
+        return answer
+    low = answer.lower()
+    missing: list[tuple[str, str]] = []
+    for src in sources:
+        link = src.doc_link
+        if not link or link in answer or any(link == m[1] for m in missing):
+            continue
+        if len(sources) == 1 or _discusses(src, low):
+            missing.append((src.title, link))
+    if not missing:
+        return answer
+    lines = [f"- [{title} — Judgment PDF]({link})" for title, link in missing[:10]]
+    block = _PDF_BLOCK_RE.search(answer)
+    if not block:
+        return answer.rstrip() + "\n\n**PDF Links:**\n" + "\n".join(lines)
+    # insert after the list that follows the existing heading
+    rest = answer[block.end():]
+    m = re.match(r"(?:\s*\n(?:[ \t]*[-*][^\n]*))*", rest)
+    cut = block.end() + (m.end() if m else 0)
+    return answer[:cut].rstrip() + "\n" + "\n".join(lines) + answer[cut:]
+
+
 # --- Agent Node ---
 
 async def judgment_node(state: LegalAgentState) -> dict:
@@ -872,7 +973,7 @@ async def judgment_node(state: LegalAgentState) -> dict:
         progress("judgment", "Generating response with citations...", step="generate")
 
         # Step 4: Generate response
-        docs_text = "\n\n".join(docs_text_parts)
+        docs_text = _docs_for_generation(docs_text_parts, sources)
 
         with log_time(log, "LLM generation"):
             # max_output_tokens capped at 8192 (~32k chars) to bound responses
@@ -901,9 +1002,12 @@ async def judgment_node(state: LegalAgentState) -> dict:
 
         # Check if LLM apologized (ES hits were irrelevant) — fall back to web search.
         # Uses the shared head+tail scanner so end-of-response hedges don't slip through.
-        if head_tail_apology_detected(llm_response.content):
+        # Remarks about the PDF / a link are not a retrieval miss (see
+        # `_docs_for_generation`).
+        answer_text = _response_text(llm_response)
+        if head_tail_apology_detected(_without_pdf_remarks(answer_text)):
             log.warning("LLM response is an apology or too short, using web fallback",
-                        response_preview=llm_response.content[:100], strategy=strategy)
+                        response_preview=answer_text[:100], strategy=strategy)
             try:
                 from langgraph.config import get_stream_writer
                 writer = get_stream_writer()
@@ -918,14 +1022,16 @@ async def judgment_node(state: LegalAgentState) -> dict:
             fallback_result.tokens_consumed += tokens
             return {"agent_results": {"Judgment": fallback_result}}
 
+        completed = _ensure_pdf_links(answer_text, sources)
         log.info("Agent completed",
-                 cases=len(hits), response_len=len(llm_response.content),
+                 cases=len(hits), response_len=len(completed),
+                 pdf_links_added=completed.count("— Judgment PDF](") - answer_text.count("— Judgment PDF]("),
                  tokens=tokens, strategy=strategy,
                  first_case=first_title[:60])
 
         result = AgentResult(
             agent_name="Judgment",
-            content=llm_response.content,
+            content=completed,
             sources=sources,
             tokens_consumed=tokens,
         )

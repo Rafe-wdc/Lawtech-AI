@@ -262,7 +262,7 @@ class TestProcessFiles:
             reserve = file_processor._POST_OCR_RESERVE_S
             assert budget is not None and 240.0 - reserve - 30 < budget <= 240.0 - reserve
 
-    def test_spent_time_budget_still_leaves_the_minimum(self):
+    def test_spent_time_budget_leaves_only_the_floor(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "wp.pdf")
             _make_scanner_pdf_pages(p, [CLEAN, None])

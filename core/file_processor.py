@@ -78,9 +78,13 @@ VISION_PAGE_MAX_CONCURRENT = int(os.environ.get("OCR_PAGE_CONCURRENCY", "12"))
 # Left for embedding + bookkeeping after the page-by-page OCR when the
 # caller gave `process_files` a time budget (CHROMA_STORE_TIMEOUT_S + slack).
 _POST_OCR_RESERVE_S = 40.0
-# The page-by-page OCR always gets at least this long, however little of
-# the caller's budget is left.
-_PAGE_OCR_MIN_BUDGET_S = 20.0
+# Floor for the page-by-page OCR budget. Was 20 s: a floor above what is
+# left of the budget let a second scanned file in the same upload run past
+# the gateway's envelope, which drops every file. Pages that do not fit are
+# now reported unread instead.
+_PAGE_OCR_MIN_BUDGET_S = 1.0
+# Kept free after each capped step inside `process_files` (see `_cap`).
+_STEP_MARGIN_S = 5.0
 # Written in place of a scanned page that could not be read, so the agents
 # know the page exists and say so instead of answering as if the file ended.
 UNREAD_PAGE_NOTE = "[This scanned page could not be read.]"
@@ -1563,14 +1567,16 @@ def _page_ocr_budget(fp_deadline: Optional[float], pages: int) -> tuple[Optional
 
     With a deadline (the chat endpoint's file envelope) the OCR gets what is
     left of it minus `_POST_OCR_RESERVE_S`, never less than
-    `_PAGE_OCR_MIN_BUDGET_S`; the wait is a little longer so the reader's
-    own clock, not the wait, ends the run. Without one (direct callers,
-    tests) there is no budget and the historical wait applies.
+    `_PAGE_OCR_MIN_BUDGET_S`. The wait is a little longer so the reader's
+    own clock, not the wait, ends the run, but never reaches past the
+    deadline (minus `_STEP_MARGIN_S`). Without one (direct callers, tests)
+    there is no budget and the historical wait applies.
     """
     if fp_deadline is not None:
-        budget = max(_PAGE_OCR_MIN_BUDGET_S,
-                     fp_deadline - time.monotonic() - _POST_OCR_RESERVE_S)
-        return budget, budget + 15
+        left = fp_deadline - time.monotonic()
+        budget = max(_PAGE_OCR_MIN_BUDGET_S, left - _POST_OCR_RESERVE_S)
+        wait = min(budget + 15, max(budget + 1, left - _STEP_MARGIN_S))
+        return budget, wait
     return None, float(min(900, 90 + 60 * max(1, pages)))
 
 
@@ -2870,6 +2876,18 @@ async def process_files(
     emit = writer or _noop_writer
     _fp_deadline = (time.monotonic() + time_budget_s) if time_budget_s else None
 
+    def _cap(default_s: float) -> float:
+        """A step's wait, cut to what is left of the caller's time budget
+        minus `_STEP_MARGIN_S`, never under 1 s. The gateway drops EVERY
+        file when its envelope runs out, so a step that would overrun it is
+        better failed on its own: a big scan read up to its budget, then a
+        second file's compression or embedding at its fixed 30-120 s, used
+        to push the whole upload past 240 s (2026-12-01)."""
+        if _fp_deadline is None:
+            return default_s
+        return max(1.0, min(float(default_s),
+                            _fp_deadline - time.monotonic() - _STEP_MARGIN_S))
+
     ctx = FileContext()
 
     if len(files) > MAX_FILES_PER_REQUEST:
@@ -3030,7 +3048,7 @@ async def process_files(
             try:
                 new_path, comp_stats = await asyncio.wait_for(
                     asyncio.to_thread(_compress_pdf, local_path),
-                    timeout=PDF_COMPRESS_TIMEOUT_S,
+                    timeout=_cap(PDF_COMPRESS_TIMEOUT_S),
                 )
                 if new_path != local_path:
                     log.info("PDF compressed",
@@ -3076,7 +3094,7 @@ async def process_files(
                 # PDFs; the timeout converts that into a clean per-file fail.
                 per_page_texts, page_coverages, page_count = await asyncio.wait_for(
                     asyncio.to_thread(_extract_pdf_layer_profile, local_path),
-                    timeout=PDF_EXTRACT_TIMEOUT_S,
+                    timeout=_cap(PDF_EXTRACT_TIMEOUT_S),
                 )
                 emit({
                     "type": "file_processing",
@@ -3214,15 +3232,7 @@ async def process_files(
                                 "page_numbers": [i + 1 for i in _blank],
                                 "page_count": page_count,
                             })
-                        if _fp_deadline is not None:
-                            _ocr_budget = max(
-                                _PAGE_OCR_MIN_BUDGET_S,
-                                _fp_deadline - time.monotonic() - _POST_OCR_RESERVE_S,
-                            )
-                            _ocr_wait = _ocr_budget + 15
-                        else:
-                            _ocr_budget = None
-                            _ocr_wait = min(900, 90 + 60 * len(_targets))
+                        _ocr_budget, _ocr_wait = _page_ocr_budget(_fp_deadline, len(_targets))
                         _failed: set = set()
                         try:
                             _fixed = await asyncio.wait_for(
@@ -3573,7 +3583,7 @@ async def process_files(
                     try:
                         await asyncio.wait_for(
                             asyncio.to_thread(_store_in_chromadb, text, collection_id, pf.original_name),
-                            timeout=CHROMA_STORE_TIMEOUT_S,
+                            timeout=_cap(CHROMA_STORE_TIMEOUT_S),
                         )
                         pf.chromadb_collection = collection_id
                         ctx.chromadb_collections.append(collection_id)
@@ -3623,7 +3633,7 @@ async def process_files(
             try:
                 text = await asyncio.wait_for(
                     asyncio.to_thread(_extract_docx_text, local_path),
-                    timeout=DOCX_EXTRACT_TIMEOUT_S,
+                    timeout=_cap(DOCX_EXTRACT_TIMEOUT_S),
                 )
                 log.debug("DOCX text extracted",
                           file=pf.original_name, chars=len(text))
@@ -3634,7 +3644,7 @@ async def process_files(
                         await asyncio.wait_for(
                             asyncio.to_thread(
                                 _store_in_chromadb, text, collection_id, pf.original_name),
-                            timeout=CHROMA_STORE_TIMEOUT_S,
+                            timeout=_cap(CHROMA_STORE_TIMEOUT_S),
                         )
                         pf.chromadb_collection = collection_id
                         ctx.chromadb_collections.append(collection_id)
@@ -3664,7 +3674,7 @@ async def process_files(
             try:
                 text = await asyncio.wait_for(
                     asyncio.to_thread(_extract_xlsx_text, local_path),
-                    timeout=XLSX_EXTRACT_TIMEOUT_S,
+                    timeout=_cap(XLSX_EXTRACT_TIMEOUT_S),
                 )
                 log.debug("XLSX text extracted",
                           file=pf.original_name, chars=len(text))
@@ -3675,7 +3685,7 @@ async def process_files(
                         await asyncio.wait_for(
                             asyncio.to_thread(
                                 _store_in_chromadb, text, collection_id, pf.original_name),
-                            timeout=CHROMA_STORE_TIMEOUT_S,
+                            timeout=_cap(CHROMA_STORE_TIMEOUT_S),
                         )
                         pf.chromadb_collection = collection_id
                         ctx.chromadb_collections.append(collection_id)
@@ -3708,7 +3718,7 @@ async def process_files(
             try:
                 text = await asyncio.wait_for(
                     asyncio.to_thread(_vision_ocr_image, local_path, pf.original_name),
-                    timeout=120,
+                    timeout=_cap(120),
                 )
 
                 # --- Readability gate (post-OCR) --------------------------
@@ -3792,7 +3802,7 @@ async def process_files(
                         await asyncio.wait_for(
                             asyncio.to_thread(
                                 _store_in_chromadb, text, collection_id, pf.original_name),
-                            timeout=CHROMA_STORE_TIMEOUT_S,
+                            timeout=_cap(CHROMA_STORE_TIMEOUT_S),
                         )
                         pf.chromadb_collection = collection_id
                         ctx.chromadb_collections.append(collection_id)
@@ -3848,7 +3858,7 @@ async def process_files(
             try:
                 text = await asyncio.wait_for(
                     asyncio.to_thread(_extract_csv_text, local_path),
-                    timeout=CSV_EXTRACT_TIMEOUT_S,
+                    timeout=_cap(CSV_EXTRACT_TIMEOUT_S),
                 )
                 if text.strip():
                     collection_id = f"inline_{thread_id}_{pf.file_id[:8]}"
@@ -3856,7 +3866,7 @@ async def process_files(
                         await asyncio.wait_for(
                             asyncio.to_thread(
                                 _store_in_chromadb, text, collection_id, pf.original_name),
-                            timeout=CHROMA_STORE_TIMEOUT_S,
+                            timeout=_cap(CHROMA_STORE_TIMEOUT_S),
                         )
                         pf.chromadb_collection = collection_id
                         ctx.chromadb_collections.append(collection_id)
@@ -3888,7 +3898,7 @@ async def process_files(
                         await asyncio.wait_for(
                             asyncio.to_thread(
                                 _store_in_chromadb, text, collection_id, pf.original_name),
-                            timeout=CHROMA_STORE_TIMEOUT_S,
+                            timeout=_cap(CHROMA_STORE_TIMEOUT_S),
                         )
                         pf.chromadb_collection = collection_id
                         ctx.chromadb_collections.append(collection_id)
@@ -3943,7 +3953,7 @@ async def process_files(
                     asyncio.to_thread(
                         classify_file_kind, pf.extracted_text, pf.original_name,
                     ),
-                    timeout=15.0,
+                    timeout=_cap(15.0),
                 )
                 pf.file_kind = _kind or ""
                 pf.file_kind_confidence = float(_conf or 0.0)

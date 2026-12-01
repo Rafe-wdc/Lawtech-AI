@@ -200,6 +200,62 @@ class TestFullyScanned:
 
 
 # ---------------------------------------------------------------------------
+# process_files: the whole upload stays inside the budget
+# ---------------------------------------------------------------------------
+
+class TestEnvelope:
+
+    def test_second_file_after_a_big_scan_does_not_overrun(self):
+        """A scan that uses its OCR budget, then a typed PDF whose embedding
+        hangs. Each later step is cut to what is left, so process_files
+        returns near its budget with the scan's text, instead of the gateway
+        timing out and dropping both files."""
+        stored: list[tuple[str, str]] = []
+        events: list[dict] = []
+
+        def fake_pages(path, pages, emit, name, budget_s=None, failed=None, **kw):
+            time.sleep(min(budget_s or 0, 2.0))         # the reader uses its budget
+            return {i: OCR_TEXT for i in pages}
+
+        def slow_store(text, cid, name):
+            if name == "typed.pdf":
+                time.sleep(10)                          # a hung embedding call
+            stored.append((name, text))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scan = os.path.join(tmp, "scan.pdf")
+            typed = os.path.join(tmp, "typed.pdf")
+            _make_scanner_pdf(scan, None, pages=2)
+            _make_scanner_pdf_pages(typed, [CLEAN])
+
+            async def _inner():
+                with (
+                    patch.object(file_processor, "_store_in_chromadb", slow_store),
+                    patch.object(file_processor, "_vision_ocr_pdf_pages", fake_pages),
+                    patch.object(file_processor, "_POST_OCR_RESERVE_S", 2.0),
+                ):
+                    _stub_chat_store()
+                    t0 = time.monotonic()
+                    fc = await file_processor.process_files(
+                        [(scan, "scan.pdf", os.path.getsize(scan)),
+                         (typed, "typed.pdf", os.path.getsize(typed))],
+                        thread_id="envelope-test", writer=events.append,
+                        time_budget_s=6.0,
+                    )
+                    # Measured here: asyncio.run() below also waits for the
+                    # hung thread at loop shutdown, which a server never does.
+                    return fc, time.monotonic() - t0, [n for n, _ in stored]
+
+            fc, elapsed, stored_at_return = asyncio.run(_inner())
+        assert elapsed < 7.0, elapsed                   # 10 s+ without the caps
+        assert stored_at_return == ["scan.pdf"]
+        assert len(fc.chromadb_collections) == 1        # the hung embed is not registered
+        texts = {e["name"]: e["text"] for e in fc.to_dict()["extracted_texts"]}
+        assert OCR_TEXT.strip()[:30] in texts["scan.pdf"]
+        assert "petitioner" in texts["typed.pdf"]       # still extracted, just not embedded
+
+
+# ---------------------------------------------------------------------------
 # process_files: garbled Latin layer repair
 # ---------------------------------------------------------------------------
 
@@ -333,11 +389,20 @@ class TestHelpers:
     def test_budget_with_and_without_a_deadline(self):
         budget, wait = _page_ocr_budget(time.monotonic() + 200.0, 266)
         assert 200.0 - _POST_OCR_RESERVE_S - 1 < budget <= 200.0 - _POST_OCR_RESERVE_S
-        assert wait == pytest.approx(budget + 15)
-        spent, _ = _page_ocr_budget(time.monotonic() - 5.0, 266)
-        assert spent == _PAGE_OCR_MIN_BUDGET_S
+        assert wait == pytest.approx(budget + 15, abs=0.1)
         assert _page_ocr_budget(None, 3) == (None, 270.0)
         assert _page_ocr_budget(None, 266)[1] == 900.0
+
+    def test_spent_budget_never_reaches_past_the_envelope(self):
+        """A second scanned file after a big one: the OCR gets a token
+        budget and the wait ends before the deadline, so the gateway's
+        envelope - which drops every file - is never crossed."""
+        assert _PAGE_OCR_MIN_BUDGET_S <= 1.0
+        spent, wait = _page_ocr_budget(time.monotonic() - 5.0, 266)
+        assert spent == _PAGE_OCR_MIN_BUDGET_S and wait <= spent + 1.0
+        budget, wait = _page_ocr_budget(time.monotonic() + 12.0, 266)
+        assert budget == _PAGE_OCR_MIN_BUDGET_S
+        assert wait <= 12.0 - 4.0                  # inside the deadline
 
     def test_cacheable(self):
         assert _page_text_cacheable("stamp")                 # short is fine

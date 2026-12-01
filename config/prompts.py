@@ -3061,6 +3061,17 @@ You will receive:
   "Sessions Court Pune", "NCLT Mumbai", "MACT Chennai"); ALWAYS use that
   concrete name when you refer to a deciding court in your response —
   never say the generic "the Court" when the concrete name is available.
+- When the judgments come with a header ("### Judgment N: <title>",
+  "Court: ...", "PDF: <link>"), the header is that judgment's record: its
+  title, its deciding court and its PDF link.
+
+PDF LINKS (when the headers carry them):
+- End the answer with a **PDF Links:** section listing, for each judgment
+  you discuss, `- [<case title> Judgment PDF](<link>)` with the link copied
+  exactly from that judgment's `PDF:` line. Never alter, shorten or invent a
+  link, and never attach one judgment's link to another.
+- A judgment whose header says `PDF: not on file` is left out of the list.
+  Do not write that a PDF or link is missing, unavailable or not provided.
 
 ---
 

@@ -73,7 +73,7 @@ async def fake_pipeline(inputs, build_initial_state, followup_suggestions_fn,
 
 
 async def fake_process_files(files, thread_id, writer=None, force_ocr=False, batch_id="",
-                             page_counts=None):
+                             page_counts=None, time_budget_s=None):
     for path, name, size in files:
         with open(path, "rb") as f:
             FILES_SEEN.append({"path": path, "name": name, "size": size, "data": f.read()})

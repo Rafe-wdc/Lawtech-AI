@@ -12,6 +12,8 @@ and the same yellow `[[blanks]]` in the page.
   (section 3).
 - **One new endpoint,** to fill: `POST /pyapi/artifact/{id}/fill`. It returns
   the whole draft as saved, with its fields (section 4).
+- **PDF download next to Word.** Same request as the Word download, with
+  `"format": "pdf"`. The PDF looks like the Word file (section 6).
 
 ## 1. What the user gets
 
@@ -25,7 +27,7 @@ Pune" fills the cause title, the address and "Place:" together.
 - Each fill is saved as a new version of the draft, so "Undo" is a restore of
   the previous version.
 - Filled text is ordinary text. It is no longer highlighted, it can be typed
-  over in the page, and the Word download prints it normally.
+  over in the page, and the Word and PDF downloads print it normally.
 
 ## 2. Layout (desktop)
 
@@ -36,7 +38,7 @@ panel, the form is a fixed column of about 300 px on the left of the page.
 
 ```
 ┌──────────── chat 30% ────────────┬─────────────────── draft panel 70% ────────────────────┐
-│                                  │ Title · v3 ▾ · Word · [<]                              │
+│                                  │ Title · v3 ▾ · Word · PDF · [<]                        │
 │  messages                        ├─────────────────┬──────────────────────────────────────┤
 │                                  │ Fill blanks  ‹  │                                      │
 │  Draft ready · View draft        │ 9 fields · 12   │        A4 page                       │
@@ -55,7 +57,7 @@ then shows `[>]`, which returns to 30 / 70.
 
 ```
 ┌────────────────────────────── draft panel 100% ──────────────────────────────┐
-│ Title · v3 ▾ · Word · [>]                                                    │
+│ Title · v3 ▾ · Word · PDF · [>]                                              │
 ├─────────────────┬────────────────────────────────────────────────────────────┤
 │ Fill blanks  ‹  │                    A4 page                                 │
 └─────────────────┴────────────────────────────────────────────────────────────┘
@@ -148,8 +150,9 @@ data: {"type": "artifact_done", "artifact_id": "art_7f3c2a9e", "version": 1,
 Fields come in the order their blanks first appear in the draft, from the
 cause title to the verification.
 
-`fields` and `blanks` are not stored as part of the draft. Word export accepts
-the draft object exactly as you received it; it ignores these keys.
+`fields` and `blanks` are not stored as part of the draft. The Word and PDF
+export accepts the draft object exactly as you received it; it ignores these
+keys.
 
 ## 4. Filling
 
@@ -217,7 +220,7 @@ POST /pyapi/artifact/{artifact_id}/fill
    - `number`: a number pad.
    - `amount`: a ₹ prefix.
    - `address`: a two- or three-line box.
-5. **Download warning:** if `blanks` > 0 when the user clicks Word, ask
+5. **Download warning:** if `blanks` > 0 when the user clicks Word or PDF, ask
    "12 blanks are still empty. Download anyway?". Unfilled blanks print
    highlighted.
 6. **A blank that means two things:** if one field covers places that need
@@ -225,13 +228,53 @@ POST /pyapi/artifact/{artifact_id}/fill
    the value at that place in the page instead (the existing `PUT` save). The
    form then shows only the places still empty.
 
-## 6. Status and testing
+## 6. Downloading: Word and PDF
+
+Show two buttons in the panel header, **Word** and **PDF**. They send the same
+request; only `format` differs.
+
+```
+POST /pyapi/export
+{"artifact_id": "art_7f3c2a9e", "format": "pdf"}                  the latest version
+{"artifact_id": "art_7f3c2a9e", "version": 3, "format": "pdf"}    the version picked in the v▾ menu
+{"artifact_id": "art_7f3c2a9e", "format": "docx"}                 Word, as today
+
+→ 200  the file: Content-Type application/pdf (or the Word type);
+       Content-Disposition carries the file name, e.g. "Bail_Application_v4.pdf"
+→ 404  no stored draft with this id
+```
+
+- **The PDF looks like the Word file.** The server builds the Word file from
+  the draft and converts it to PDF, so both have:
+  - the centred court title;
+  - party names with "…..Applicant" on the right;
+  - hanging paragraph numbers;
+  - empty blanks in yellow;
+  - A4 pages with the same margins.
+- **It takes a few seconds longer than Word,** because of the conversion. Show
+  a spinner on the button and keep it disabled until the file arrives. Allow up
+  to about 60 seconds.
+- **Always send `artifact_id` for a draft in the panel.** The older export by
+  chat message (`thread_id` + `turn_number`) still works, but gives a plain
+  layout without the court formatting.
+- **Regional-language drafts** (Hindi, Marathi, Gujarati and others): the PDF
+  shows the script correctly, but in the plain layout until the server has
+  fonts for that script. The Word file keeps the full layout. Nothing to do in
+  the app.
+- **Notes for the lawyer** (shown in the chat and the panel) are never in the
+  Word or PDF file.
+- **Mobile:** the same request. Save the file and open it with the system
+  viewer or share sheet.
+
+## 7. Status and testing
 
 | Part | State |
 |---|---|
-| `fields` and `blanks` in every draft response and event | built, in PR against dev |
-| `POST /pyapi/artifact/{id}/fill` | built, in PR against dev |
-| Layout, form, page highlights | frontend |
+| `fields` and `blanks` in every draft response and event | live on dev and prod |
+| `POST /pyapi/artifact/{id}/fill` | live on dev and prod |
+| PDF download that looks like the Word file | built, in PR #166 against dev |
+| PDF page fix: every PDF was cut off on the left, including the app's | built, in PR #166. Until it is deployed, PDFs come out cut off: a server bug, nothing to fix in the app or the web |
+| Layout, form, page highlights, the Word and PDF buttons | frontend |
 
 Once deployed on dev (`https://tool.lawttorney.com/pyapi`, same `X-API-Key`):
 
@@ -240,12 +283,15 @@ curl -H "X-API-Key: $KEY" https://tool.lawttorney.com/pyapi/artifact/<artifact_i
 curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
   -d '{"base_version": 1, "values": {"district": "Pune"}}' \
   https://tool.lawttorney.com/pyapi/artifact/<artifact_id>/fill
+curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"artifact_id": "<artifact_id>", "format": "pdf"}' \
+  -o draft.pdf https://tool.lawttorney.com/pyapi/export
 ```
 
 Use a draft made on dev; its `artifact_id` arrives in `artifact_done`. Drafts
 made before 6 Nov 2026 were never stored and return 404.
 
-## 7. Later (needs per-user login)
+## 8. Later (needs per-user login)
 
 - **Saved clients:** keep the values for a client (name, father's name, age,
   address) and offer them in the next draft for that client, like the

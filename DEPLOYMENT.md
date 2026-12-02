@@ -290,6 +290,129 @@ bash /root/Lawtech-AI/run_v2.sh
 
 ---
 
+## Background runs (answers keep going after the app closes)
+
+Off by default. With `BACKGROUND_RUNS=on`, `/pyapi/chat` and
+`/pyapi/search/stream` stop generating inside the HTTP request. They queue a
+*run* in Postgres and stream its stored events; a separate **runner**
+process (`workers/run_worker.py`) generates the answer. Closing the app, a
+dropped connection, or gunicorn recycling a worker only ends the stream. The
+app can reattach and gets everything it missed. When an answer finishes while
+nobody is watching it, Python saves it to the chat history through Node's
+store-history endpoint (`RUN_CALLBACK_URL`) with `notify: true`, and Node sends
+the push. An answer an app was showing is saved by the app itself, as before:
+Node keeps every call as a new record and deducts tokens each time, so only
+one side may save an answer. The run's `done` event says which side does
+(`history_saved_by_server`). Design: `Background_Runs_Implementation_Plan.md`.
+
+### Processes
+
+| Process | Unit | Does |
+|---|---|---|
+| Web (FastAPI under gunicorn) | `lawttorney-v2` | auth, queue the run, stream stored events, reattach, Stop |
+| Runner | `lawttorney-runner@1` (template; `@2` adds one) | claims runs, runs the unchanged pipeline, saves the turn, notifies Node |
+| Postgres | `postgresql` | `runs`, `run_events`, `run_watchers`, `run_outbox`, `run_workers` (created on first use) |
+
+The runner has no HTTP port. It needs the same `.env`, `models/` and
+`POSTGRES_URL` as the web tier. If no runner has reported alive for 45 s,
+the web tier answers inline as before and logs `runner_unavailable_fallback`.
+
+### Settings (.env)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `BACKGROUND_RUNS` | `off` | `on` routes chat and stream through the runner |
+| `RUNNER_CONCURRENCY` | `8` | runs one runner works on at once (prod peak is ~8-10 in flight) |
+| `RUN_LEASE_S` | `60` | runner lease; renewed every 15 s; a dead runner's runs are recovered after it expires |
+| `RUN_CALLBACK_URL` | empty | Node store-history endpoint (dev: `https://test.lawttorney.com/v2/api/chats/cases/ai/store-history`); empty = nothing is sent and the app saves every answer |
+| `RUN_CALLBACK_FORMAT` | `store_history` | body: Node's store-history fields (`UserId`, `SearchTitle`, `SearchResult`, `ThreadId`, `ParentId`, `Token`, `source`, `summary`, `notify`), as the app sends them; `run_complete` = the generic run payload |
+| `RUN_CALLBACK_SECRET` | empty | sent as `X-Service-Secret` when set (Node does not check one yet) |
+| `USER_AUTH_MODE` | `off` | `optional` / `required`: verify the Node login JWT (`USER_JWT_SECRET`) |
+| `USER_JWT_SECRET` | empty | HS256 key that verifies the app's user token |
+
+Others (`RUN_TOKEN_FLUSH_MS`, `RUN_WATCHER_TTL_S`, `RUN_EVENT_RETENTION_DAYS`,
+`RUN_QUEUE_MAX_WAIT_S`, `RUNNER_WARMUP`, `USER_JWT_*`) are documented in
+`core/settings.py`.
+
+### Memory
+
+The runner loads its own copy of the embedding models (~1.4 GB; gunicorn's
+copy is shared by its workers and does not help) plus libraries: about
+2.5-3 GB idle. Prod had 5.5 GB available on 2026-11-25. The unit caps the
+runner at `MemoryHigh=4500M`, `MemoryMax=5500M`. Before switching prod on,
+measure on dev (`systemctl status lawttorney-runner@1` shows memory) and
+consider `GUNICORN_WORKERS=3`: the web workers no longer generate.
+
+### Switching it on (dev first)
+
+1. Deploy. The workflow installs `lawttorney-runner@.service`, enables `@1`
+   and restarts it. With the flag off it exits at once (inactive is correct).
+2. In `.env`: `BACKGROUND_RUNS=on` and `RUN_CALLBACK_URL` (later
+   `RUN_CALLBACK_SECRET`, `USER_AUTH_MODE`, `USER_JWT_SECRET`). The callback
+   is sent by the runner, so a `RUN_CALLBACK_*` change needs only a runner
+   restart.
+3. `systemctl restart lawttorney-runner@1 lawttorney-v2` (dev: rerun the
+   deploy, or start `python -m workers.run_worker` as the deploy does).
+4. `curl -s localhost:5001/pyapi/health/runs` must show `"status":"ok"`,
+   `"runners":1`, `"listener_connected":true` once a stream has been opened.
+5. `python scripts/background_runs_smoke.py --base http://127.0.0.1:5001`
+   (real questions; checks disconnect + reattach, 409 on a busy thread, Stop).
+   Then by hand with `--pause-for-restart`: restart `lawttorney-v2` while it
+   waits, then the runner, and confirm the answer still completes.
+
+Rollback: `BACKGROUND_RUNS=off`, restart `lawttorney-v2`. Runs in flight
+finish in the runner; it then exits.
+
+### Operations
+
+```bash
+curl -s localhost:5001/pyapi/health/runs           # runners, queue, outbox
+journalctl -u 'lawttorney-runner@*' -f              # runner log
+systemctl restart lawttorney-runner@1               # drains (<= 540 s), then restarts
+systemctl enable --now lawttorney-runner@2          # second runner (~3 GB more RAM)
+# a run-complete message Node never accepted:
+curl -s -X POST -H "X-API-Key: $ADMIN_API_KEY" localhost:5001/pyapi/admin/runs/outbox/<id>/retry
+```
+
+Grep for: `runner_unavailable_fallback` (no runner; answered inline),
+`Lease lost` (Stop or a runner that stalled), `Sweep:` (recovery after a
+runner died), `outbox_dead` (Node rejected or was unreachable for 24 h),
+`run_completed` (one line per run: events, token batches, persist p95,
+queue wait, duration). Prometheus: `lawtech_background_runs_*`,
+`lawtech_background_run_event_delay_seconds`.
+
+Saving to Node's history, one line per attempt (`logs/runner.log` on dev):
+
+```
+Run-complete delivered to Node | run_id=… | user=101 | thread=… | target=test.lawttorney.com | attempt=1 | http=200 | server_ip=65.20.71.50 | ms=375.0 | node_history_id=1536 | connected=False
+Run-complete not sent to Node | run_id=… | reason=an app was showing it and saves it itself
+outbox_dead: Node rejected the run-complete message; not retried | error=HTTP 404: User not found | user=… | http=404 | …
+Run-complete delivery failed; will retry | retry_in_s=5 | error=ConnectError: … | target=…
+```
+
+`node_history_id` is the record Node created (its reply's `data.id`): give it to
+the Node side to find the record. `server_ip` is the address actually reached;
+if it is not Node's (`getent hosts test.lawttorney.com`), the box resolves the
+host elsewhere. A 2xx that is an HTML page (a wrong path served by the web
+site) is not counted as delivered: `outbox_dead: the callback URL answered
+with a web page`.
+
+### Endpoints
+
+| Method and path | Purpose |
+|---|---|
+| `POST /pyapi/chat`, `POST /pyapi/search/stream` | unchanged request; SSE starts with `thread_id`, then `run_id`; every event carries `seq` |
+| `GET /pyapi/runs/{id}/stream?after=N` | reattach: replay after N, then live |
+| `GET /pyapi/runs/{id}` | status |
+| `GET /pyapi/threads/{id}/active-run` | the thread's run in progress, else its latest |
+| `POST /pyapi/runs/{id}/cancel` | Stop (thread free at once) |
+| `GET /pyapi/health/runs` | runner and queue health |
+
+A second question on a thread that is still answering gets **409** with
+`active_run_id`; the app should attach to that run.
+
+---
+
 ## Directory Layout on Server
 
 ```

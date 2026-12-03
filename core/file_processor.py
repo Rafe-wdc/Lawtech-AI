@@ -174,7 +174,7 @@ _CHROMA_WRITE_SEMAPHORE = threading.BoundedSemaphore(CHROMA_WRITE_CONCURRENCY)
 
 ALLOWED_EXTENSIONS = {
     ".pdf", ".jpg", ".jpeg", ".png", ".webp",
-    ".docx", ".txt", ".md", ".csv", ".xlsx",
+    ".docx", ".doc", ".txt", ".md", ".csv", ".xlsx",
 }
 
 
@@ -277,12 +277,64 @@ def validate_upload(filename: str, size_bytes: int) -> str | None:
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
         return f"Unsupported file type: {ext}. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
-    if ext == ".doc":
-        return "Old .doc format is not supported. Please convert to .docx"
     size_mb = size_bytes / (1024 * 1024)
     if size_mb > MAX_FILE_SIZE_MB:
         return f"File too large ({size_mb:.1f} MB). Max: {MAX_FILE_SIZE_MB} MB"
     return None
+
+
+# Seconds to allow LibreOffice to turn one .doc into .docx. A legacy Word
+# file is small; the ceiling only guards against a hung soffice process.
+DOC_CONVERT_TIMEOUT_S = 90
+
+
+def _convert_doc_to_docx_sync(src_path: str, out_dir: str) -> str | None:
+    """Convert a legacy binary ``.doc`` to ``.docx`` with LibreOffice.
+
+    Returns the output path, or ``None`` when LibreOffice is unavailable or
+    the conversion fails for any reason (so the caller treats the attachment
+    as unreadable rather than drafting from an empty source).
+
+    Each call uses a private, throwaway LibreOffice user profile so parallel
+    conversions — and the PDF-export path, which also drives ``soffice`` —
+    cannot collide on the shared default profile lock.
+    """
+    import subprocess
+    import tempfile
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        log.warning("Cannot convert .doc: LibreOffice (soffice) not on PATH")
+        return None
+    profile = tempfile.mkdtemp(prefix="lo_doc_")
+    try:
+        proc = subprocess.run(
+            [soffice, f"-env:UserInstallation=file://{profile}",
+             "--headless", "--convert-to", "docx",
+             "--outdir", out_dir, src_path],
+            capture_output=True, timeout=DOC_CONVERT_TIMEOUT_S, check=False,
+        )
+        out_path = os.path.join(out_dir, Path(src_path).stem + ".docx")
+        if (proc.returncode == 0 and os.path.exists(out_path)
+                and os.path.getsize(out_path) > 0):
+            return out_path
+        log.warning(".doc -> .docx conversion produced no output",
+                    returncode=proc.returncode,
+                    stderr=(proc.stderr or b"")[:200])
+        return None
+    except subprocess.TimeoutExpired:
+        log.warning(".doc -> .docx conversion timed out",
+                    timeout_s=DOC_CONVERT_TIMEOUT_S)
+        return None
+    except Exception as e:
+        log.warning(".doc -> .docx conversion failed", error=str(e)[:200])
+        return None
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+async def convert_doc_to_docx(src_path: str, out_dir: str) -> str | None:
+    """Async wrapper: run the blocking LibreOffice conversion off the loop."""
+    return await asyncio.to_thread(_convert_doc_to_docx_sync, src_path, out_dir)
 
 
 # --- PDF helpers ---
@@ -2758,6 +2810,34 @@ async def process_files(
             )
             ctx.files.append(pf)
             continue
+
+        # Legacy binary .doc: convert to .docx with LibreOffice, then let the
+        # .docx extraction path below handle it. On any failure (LibreOffice
+        # missing, timeout, unreadable file) mark the attachment unreadable so
+        # the caller warns the user instead of drafting from nothing — prod
+        # run 73ae700e (2026-12-02) rejected a .doc and produced a blank
+        # placeholder complaint anyway.
+        if ext == ".doc":
+            _converted = await convert_doc_to_docx(local_path, thread_upload_dir)
+            if _converted:
+                try:
+                    os.unlink(local_path)
+                except OSError:
+                    pass
+                local_path = _converted
+                ext = ".docx"
+                mime = get_mime_type(ext)
+                gemini_ok = is_gemini_supported(ext)
+            else:
+                pf = ProcessedFile(
+                    original_name=filename, file_type="doc",
+                    mime_type=mime, size_bytes=size_bytes,
+                    error=("Could not read this .doc file. Please save it as "
+                           ".docx or PDF and upload again."),
+                )
+                ctx.files.append(pf)
+                log.warning("Legacy .doc could not be converted", file=filename)
+                continue
 
         pf = ProcessedFile(
             original_name=filename,

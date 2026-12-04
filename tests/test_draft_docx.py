@@ -37,7 +37,35 @@ def _cm(v):
 def test_page_setup_follows_the_artifact():
     s = _doc().sections[0]
     assert (_cm(s.page_width), _cm(s.page_height)) == (21.0, 29.7)
-    assert (_cm(s.left_margin), _cm(s.right_margin), _cm(s.top_margin)) == (4.0, 2.5, 2.5)
+    assert (_cm(s.left_margin), _cm(s.right_margin), _cm(s.top_margin)) == (5.08, 2.29, 2.5)
+
+
+def test_drafts_saved_with_the_old_margins_open_with_the_advocates_margins():
+    # 2026-12-04: the advocates' own Word files use 5.08 cm left, 2.29 cm right.
+    # Drafts saved before carry {"left": 4.0, "right": 2.5}; they now open with those.
+    old = json.loads(json.dumps(SAMPLE))
+    old["page"]["margins_cm"] = {"top": 2.5, "bottom": 2.5, "left": 4.0, "right": 2.5}
+    s = _doc(old).sections[0]
+    assert (_cm(s.left_margin), _cm(s.right_margin)) == (5.08, 2.29)
+    chosen = json.loads(json.dumps(SAMPLE))
+    chosen["page"]["margins_cm"] = {"top": 2.0, "bottom": 2.0, "left": 3.0, "right": 2.0}
+    assert _cm(_doc(chosen).sections[0].left_margin) == 3.0   # any other setting is kept
+
+
+def test_a_blank_inside_bold_text_is_highlighted_and_stays_bold():
+    data = json.loads(json.dumps(SAMPLE))
+    data["sections"][0]["blocks"].append(
+        {"id": "s1.b99", "type": "text",
+         "text": "**[[Name of First Partner]]**, son of [[Father's Name]], __at [[Place]]__"})
+    p = _find(_doc(data), "[Name of First Partner]")
+    assert "[[" not in p.text and "]]" not in p.text
+    runs = {r.text: r for r in p.runs}
+    name = runs["[Name of First Partner]"]
+    assert name.bold and name.font.highlight_color == WD_COLOR_INDEX.YELLOW
+    assert runs["[Father's Name]"].font.highlight_color == WD_COLOR_INDEX.YELLOW
+    place = runs["[Place]"]
+    assert place.underline and place.font.highlight_color == WD_COLOR_INDEX.YELLOW
+    assert runs["at "].underline and runs["at "].font.highlight_color is None
 
 
 def test_titles_are_centred_and_bold():
@@ -51,7 +79,7 @@ def test_party_label_sits_on_a_right_tab_at_the_text_edge():
     p = next(p for p in doc.paragraphs if "...Applicant" in p.text)
     stops = list(p.paragraph_format.tab_stops)
     assert stops and stops[0].alignment == WD_TAB_ALIGNMENT.RIGHT
-    assert _cm(stops[0].position) == 21.0 - 4.0 - 2.5
+    assert _cm(stops[0].position) == round(21.0 - 5.08 - 2.29, 2)
     # bottom-aligned: the label shares the LAST line of the party details
     assert p.text.splitlines()[-1].endswith("\t...Applicant")
     assert "\t" not in p.text.splitlines()[0]

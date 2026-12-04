@@ -55,7 +55,7 @@ from the same blocks.
   "title": "Bail Application under Section 483 BNSS",
   "doc_type": "bail_application_regular",
   "language": "en",
-  "page": {"size": "A4", "margins_cm": {"top": 2.5, "bottom": 2.5, "left": 4.0, "right": 2.5},
+  "page": {"size": "A4", "margins_cm": {"top": 2.5, "bottom": 2.5, "left": 5.08, "right": 2.29},
            "font": "Times New Roman", "font_size_pt": 14, "line_spacing": 1.5},
   "sections": [
     {"id": "s1", "heading": "Cause title", "blocks": [ ... ]}
@@ -105,6 +105,10 @@ interpreted:
 | `__x__` | underline |
 | `[[x]]` | a blank the advocate must fill. Show it highlighted, e.g. yellow background, as `[x]` |
 | `\n` | line break inside the block |
+
+A blank can sit inside bold, italic or underline, e.g. a party name in bold:
+`**[[Name of First Partner]]**`. Show it highlighted as `[Name of First Partner]`
+and in bold.
 
 Everything else is literal text. Escape HTML; never render the string as HTML.
 

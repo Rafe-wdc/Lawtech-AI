@@ -1509,6 +1509,37 @@ UPLOAD_FAILED_MESSAGE = (
 )
 
 
+def _attachment_failure_message(
+    rejected_files: list[dict] | None,
+    processed_errors: list[dict] | None,
+) -> str:
+    """User-facing message for when every attachment this turn was unusable.
+
+    ``rejected_files`` are gate-level rejections (bad type, oversized);
+    ``processed_errors`` are files that reached ``process_files`` but failed
+    (e.g. an unreadable .doc LibreOffice could not convert). Each entry is a
+    ``{"name", "reason"}`` dict. De-duplicates so a file rejected twice is
+    listed once. Kept pure so it is unit-testable without the SSE plumbing.
+    """
+    lines: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for item in list(rejected_files or []) + list(processed_errors or []):
+        name = (item.get("name") or "attachment").strip()
+        reason = (item.get("reason") or "could not be read").strip()
+        key = (name, reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"• {name} — {reason}")
+    body = "\n".join(lines)
+    return (
+        "I couldn't read the file(s) you attached, so I haven't drafted or "
+        "answered anything from them:\n" + body +
+        "\n\nPlease upload the file(s) in a supported format "
+        "(PDF, DOCX, JPG, PNG, TXT, CSV, XLSX) and send your request again."
+    )
+
+
 async def _batch_has_saved_files(thread_id: str, batch_id: str) -> bool:
     """True when at least one file of this upload batch reached thread_files.
 
@@ -1552,6 +1583,12 @@ async def _chat_request_events(
     # into ChromaDB + Gemini Files API, which is /chat-specific).
     file_context_dict = None
     _upload_failed = False
+    # Did any attachment this turn yield usable content? Stays False when
+    # every file was rejected at the gate or failed to process — the signal
+    # the stop-and-warn guard below reads so a draft is never fabricated from
+    # nothing.
+    _any_usable_file = False
+    _processed_file_errors: list[dict] = []
     # Start the per-request token tracker BEFORE process_files runs so
     # the Vision OCR calls inside file_processor.py accumulate under a
     # "FileProcessor" bucket. chat_runner.run_chat_pipeline reuses this
@@ -1626,6 +1663,11 @@ async def _chat_request_events(
                 yield f"data: {json.dumps(evt)}\n\n"
             fc = await _fp_task
             file_context_dict = fc.to_dict()
+            _any_usable_file = any(pf.error is None for pf in fc.files)
+            _processed_file_errors = [
+                {"name": pf.original_name, "reason": pf.error}
+                for pf in fc.files if pf.error
+            ]
             # Final summary event (kept for frontend back-compat — the
             # 'all_files_done' stage event above carries the same data
             # but with stage='all_files_done').
@@ -1718,8 +1760,33 @@ async def _chat_request_events(
                     "extracted_texts": [],
                     "summary": f"Read {len(collections)} previously-skipped image(s)",
                 }
+                _any_usable_file = True
         except Exception as e:
             log.error("OCR retry failed", error=short_err(e))
+
+    # Attachments were sent this turn but nothing usable came through — every
+    # file was rejected at the gate or failed to process. Do NOT run the
+    # graph: a drafting request would otherwise fabricate a blank placeholder
+    # (prod run 73ae700e, 2026-12-02 — a .doc was rejected and a boilerplate
+    # complaint was drafted anyway). Mirror the upload-failed guard above:
+    # name the files that failed and stop. A processing failure that still
+    # saved some files sets _upload_failed (handled above) and leaves
+    # _any_usable_file reflecting the saved file, so partial successes and
+    # follow-up turns that reuse earlier files are unaffected.
+    if ((rejected_files or file_tuples)
+            and not _any_usable_file
+            and not force_ocr
+            and not _upload_failed):
+        _msg = _attachment_failure_message(rejected_files, _processed_file_errors)
+        log.info("All attachments unusable; not running graph",
+                 thread_id=thread_id[:12],
+                 rejected=len(rejected_files or []),
+                 processed_errors=len(_processed_file_errors))
+        from core.token_tracker import get_tracker as _get_tracker
+        _tracker = _get_tracker()
+        yield f"data: {json.dumps({'type': 'error', 'data': _msg})}\n\n"
+        yield f"data: {json.dumps({'type': 'done', 'agents_used': [], 'token_usage': _tracker.to_dict() if _tracker else {}, 'thread_id': thread_id, 'conversation_turn': 0, 'query_rewritten': False, 'effective_query': None, 'upload_failed': True})}\n\n"
+        return
 
     # Delegate the rest (integration + agent graph + persistence) to the
     # shared pipeline. Note that the pipeline emits its own thread_id event,
@@ -1938,13 +2005,6 @@ async def chat_with_files(
                     "name": original_name,
                     "reason": f"Unsupported file type: {_ext}. Allowed: "
                               f"{', '.join(sorted(_ALLOWED_EXTENSIONS))}",
-                })
-                continue
-            if _ext == ".doc":
-                rejected_files.append({
-                    "name": original_name,
-                    "reason": "Old .doc format is not supported. "
-                              "Please convert to .docx",
                 })
                 continue
 

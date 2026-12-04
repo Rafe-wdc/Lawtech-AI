@@ -172,6 +172,38 @@ def test_detect_author(text, author):
     assert detect_author(text) == author
 
 
+@pytest.mark.parametrize("text, author", [
+    # real SC texts (bail count, 16 Nov)
+    ("Page 1 of 73 \n J U D G M E N T\n \nJ.B. PARDIWALA, J. :- For the convenience of exposition",
+     None),   # the name runs into the sentence on the same line: not an author line
+    ("J U D G M E N T\n \nJ.B. PARDIWALA, J. :-\nFor the convenience of exposition", "J.B. PARDIWALA"),
+    ("J U D G M E N T\nJ.B. PARDIWALA, J.,\n1.\nLeave granted.", "J.B. PARDIWALA"),
+    ("O R D E R\n \n \nJ.B.PARDIWALA & K.V.VISWANATHAN, JJ. \n \n \n1. \nLeave granted.",
+     "J.B.PARDIWALA & K.V.VISWANATHAN"),
+])
+def test_detect_author_more_line_shapes(text, author):
+    assert detect_author(text) == author
+
+
+def test_bare_name_after_heading_needs_the_bench(reg):
+    text = "J U D G M E N T\n \nVIKRAM NATH \n \nLeave granted. \n2. \nThese appeals arise from a Common Order"
+    assert detect_author(text) is None                       # no bench given: a bare name is not trusted
+    named = detect_author(text, bench=("VIKRAM NATH", "SANDEEP MEHTA"))
+    assert named == "VIKRAM NATH" and reg.get("sc-vikram-nath").matches_name(named)
+    # a party's name alone on a line is not an author, even after a heading
+    party = "JUDGMENT\nRANI DUDEJA\nAppellant\nVERSUS\nSTATE OF HARYANA"
+    assert detect_author(party, bench=("KURIAN JOSEPH", "R. BANUMATHI")) is None
+    # a bare name further down (not in the first lines after the heading) is not taken
+    late = "ORDER\nLeave granted.\nHeard counsel.\nThe appeal is allowed.\nVIKRAM NATH\n"
+    assert detect_author(late, bench=("VIKRAM NATH",)) is None
+
+
+def test_joint_author_line_names_each_judge(reg):
+    line = detect_author("O R D E R\nJ.B.PARDIWALA & K.V.VISWANATHAN, JJ.\n1. Leave granted.")
+    assert reg.get("sc-jb-pardiwala").matches_name(line)
+    assert not reg.get("sc-vikram-nath").matches_name(line)
+
+
 @pytest.mark.parametrize("text", [
     None, "",
     "The appeal is dismissed.\n\n....................J.\n(VIKRAM NATH)\n\n....................J.\n(SANDEEP MEHTA)",

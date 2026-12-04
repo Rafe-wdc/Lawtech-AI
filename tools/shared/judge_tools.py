@@ -128,12 +128,14 @@ def _dedupe_key(j: JudgeJudgment) -> tuple:
     return parts if any(parts) else (j.index_key, j.db_id)
 
 
-def _set_authorship(j: JudgeJudgment, judge: Judge, author_field: str | None) -> None:
+def set_authorship(j: JudgeJudgment, judge: Judge, author_field: str | None = None) -> None:
+    """Fill author / author_source / is_author from the text, an HC sole
+    bench, or (recorded only) the SC author field."""
     if j.index_key == "judgments" and j.bench_size == 1:
         # High Court judge sitting alone: theirs whatever the text seems to say
         j.author, j.author_source, j.is_author = j.bench[0], "sole_bench", True
         return
-    named = detect_author(j.text)
+    named = detect_author(j.text, bench=(*j.bench, judge.name, *judge.aliases))
     if named:
         j.author, j.author_source = named, "text"
         j.is_author = judge.matches_name(named)
@@ -200,7 +202,7 @@ def fetch_judge_judgments(
             if key in seen_keys:
                 continue
             seen_keys.add(key)
-            _set_authorship(j, judge, (hit.get("_source") or {}).get("judgment_by"))
+            set_authorship(j, judge, (hit.get("_source") or {}).get("judgment_by"))
             if min_chars and len(j.text or "") < min_chars:
                 continue
             if role == "author" and not j.is_author:

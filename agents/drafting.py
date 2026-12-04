@@ -5488,6 +5488,20 @@ async def drafting_node(state: LegalAgentState) -> dict:
     user_context = state.get("user_context", "")
     user_language = state.get("user_language", "en")
     intent_obj = state.get("user_intent")
+    # The draft is written in `user_language` (the orchestrator's resolved
+    # language). The intent extractor's own `language` field is only its
+    # guess and can differ — e.g. "en" for a Hinglish prompt that is answered
+    # in Hindi. self_refine audits against `intent.language`, so a mismatch
+    # made the critic flag a correct Hindi draft as "written in Hindi instead
+    # of English" (live, 2026-12-03) and could make the refiner translate it
+    # into English. Every consumer here must see the one language the draft
+    # is actually being written in.
+    if (intent_obj is not None and user_language
+            and getattr(intent_obj, "language", user_language) != user_language):
+        try:
+            intent_obj = intent_obj.model_copy(update={"language": user_language})
+        except Exception:
+            pass
     integration_ctx = IntegrationContextData.from_state(state)
     fc = FileContextData.from_state(state)
     # Last few chat turns feed the fan-out judge so it can detect

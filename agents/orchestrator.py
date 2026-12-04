@@ -28,7 +28,9 @@ from core.clients import (
     get_gemini_flash, get_gemini_flash_full, get_drafting_llm,
     get_gemini_flash_planning,
 )
-from core.language import devanagari_language, localize_prompt, script_of
+from core.language import (
+    devanagari_language, localize_prompt, requested_language, script_of,
+)
 from core.logger import get_logger, log_time, short_err
 from core.progress import progress
 from core.source_registry import (
@@ -1104,6 +1106,15 @@ def _legacy_response_instructions(intent: UserIntent) -> str:
 
 _INTENT_CONFIDENCE_THRESHOLD = 0.7
 
+# How long the plan phase waits for the intent extractor. It runs in
+# parallel with classify+plan (30 s), so a longer wait only costs time when
+# the extractor itself is slow. It was 10 s until 2026-12-04: live that day
+# the extractor took ~10 s or more on 25 of 33 prod drafts, and every miss
+# fell back to default_intent() — named Acts lost, and the draft review
+# (self_refine) skipped because a confidence-0 intent has no directives.
+# Kept below classify's 30 s.
+_INTENT_TIMEOUT_S = float(os.getenv("INTENT_TIMEOUT_S", "25"))
+
 
 def _resolve_wants_table(state: LegalAgentState) -> bool:
     """True iff the user wants a markdown table (TABLE or COMPARISON format).
@@ -1254,14 +1265,29 @@ def _resolve_user_language(state: LegalAgentState) -> str:
       3. `state["user_language"]` — populated by the memory agent's
          `detect_language()` (langdetect + script markers + Romanized
          heuristic). The default path.
+
+    Between 1 and 2: a language the user named, read deterministically by
+    `core.language.requested_language`. It applies whenever the extractor
+    did not itself report an explicit language — in particular when the
+    extractor timed out (10 s; 21 of 33 live dev drafts on 2026-12-03) and
+    `default_intent()` (confidence 0) stands in for it. Before this, those
+    requests fell through to case 3 and "Draft a legal notice in Marathi"
+    came back in English.
     """
     detected = state.get("user_language", "en")
     intent: UserIntent | None = state.get("user_intent")
-    if intent is None or intent.confidence < _INTENT_CONFIDENCE_THRESHOLD:
-        return detected
+    confident = (intent is not None
+                 and intent.confidence >= _INTENT_CONFIDENCE_THRESHOLD)
 
-    if intent.language_explicit:
+    if confident and intent.language_explicit:
         return intent.language
+
+    requested = requested_language(state.get("original_query", "") or "")
+    if requested:
+        return requested
+
+    if not confident:
+        return detected
 
     if (
         state.get("user_language_source") != "client"
@@ -1916,7 +1942,7 @@ async def orchestrator_plan_node(state: LegalAgentState) -> dict:
                     _extract_user_intent, _original_query, summary or "",
                     _previous_intent,
                 ),
-                timeout=10,
+                timeout=_INTENT_TIMEOUT_S,
             )
             classify_coro = asyncio.wait_for(
                 asyncio.to_thread(

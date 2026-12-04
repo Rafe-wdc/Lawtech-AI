@@ -1,0 +1,39 @@
+{
+  "_readme": [
+    "When each registry judge sat in each court, for checking judgment dates (core/judgment_dates.py).",
+    "Kept apart from judge_registry.json, which the lawyer team verified: these dates are not yet verified by them.",
+    "Court names as the indexes spell them (lower case). 'to': null while the judge is sitting there.",
+    "Sources (3 Dec 2026): Supreme Court and High Court website profiles, SCC Online 'Know Thy Judge', Supreme Court Observer;",
+    "  Devan Ramachandran: Kerala district court profile and Wikipedia (sworn in as additional judge 5 Oct 2016)."
+  ],
+  "verified": false,
+  "judges": {
+    "sc-mr-shah": {
+      "gujarat high court": {"from": "2004-03-07", "to": "2018-08-11"},
+      "supreme court of india": {"from": "2018-11-02", "to": "2023-05-15"}
+    },
+    "sc-vikram-nath": {
+      "gujarat high court": {"from": "2019-09-10", "to": "2021-08-30"},
+      "supreme court of india": {"from": "2021-08-31", "to": null}
+    },
+    "sc-abhay-s-oka": {
+      "bombay high court": {"from": "2003-08-29", "to": "2019-05-09"},
+      "supreme court of india": {"from": "2021-08-31", "to": "2025-05-24"}
+    },
+    "sc-jb-pardiwala": {
+      "gujarat high court": {"from": "2011-02-17", "to": "2022-05-08"},
+      "supreme court of india": {"from": "2022-05-09", "to": null}
+    },
+    "sc-kurian-joseph": {
+      "kerala high court": {"from": "2000-07-12", "to": "2010-02-07"},
+      "supreme court of india": {"from": "2013-03-08", "to": "2018-11-29"}
+    },
+    "hc-s-muralidhar": {
+      "delhi high court": {"from": "2006-05-29", "to": "2020-03-05"},
+      "odisha high court": {"from": "2021-01-04", "to": "2023-08-07"}
+    },
+    "hc-devan-ramachandran": {
+      "kerala high court": {"from": "2016-10-05", "to": null}
+    }
+  }
+}

@@ -138,7 +138,7 @@ def _set_authorship(j: JudgeJudgment, judge: Judge, author_field: str | None) ->
         # High Court judge sitting alone: theirs whatever the text seems to say
         j.author, j.author_source, j.is_author = j.bench[0], "sole_bench", True
         return
-    named = detect_author(j.text)
+    named = detect_author(j.text, bench=(*j.bench, judge.name, *judge.aliases))
     if named:
         j.author, j.author_source = named, "text"
         j.is_author = judge.matches_name(named)

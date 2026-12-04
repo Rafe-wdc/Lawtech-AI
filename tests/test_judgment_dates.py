@@ -121,6 +121,57 @@ def test_index_date_without_a_case_number_is_kept_but_unchecked():
     assert r.source == "index" and "unchecked" in r.flags
 
 
+# ---------------------------------------------------------------------------
+# judgements_v2 stores judgment_date in two formats
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value, iso", [
+    ("2026-10-29", "2026-10-29"),
+    ("29-10-2026", "2026-10-29"),           # newest Bombay loads in judgements_v2
+    ("2025-01-27T00:00:00", "2025-01-27"),
+    ("5-3-2025", "2025-03-05"),
+    ("31-02-2026", None),                    # no such day
+    ("2026/10/29", None),
+    ("", None),
+    (None, None),
+])
+def test_read_index_date(value, iso):
+    assert d.read_index_date(value) == iso
+
+
+# real case number of a record stored with "29-10-2026"; the text carries no date
+NO_HEADER_DATE = ("48-WP-13735-2024=.doc IN THE HIGH COURT OF JUDICATURE AT BOMBAY CIRCUIT BENCH AT KOLHAPUR CIVIL "
+                  "APPELLATE JURISDICTION WRIT PETITION NO. 13735 OF 2024 ..." + BODY)
+
+
+@pytest.mark.parametrize("stored", ["29-10-2026", "2026-10-29"])
+def test_no_header_date_keeps_the_stored_date_in_either_format(stored):
+    r = d.resolve_decision_date(stored, NO_HEADER_DATE, "WP/13735/2024", today=TODAY)
+    assert (r.date, r.year, r.source, r.flags) == ("2026-10-29", 2026, "index", [])
+    assert r.index_date == "2026-10-29" and not r.changed
+
+
+@pytest.mark.parametrize("stored", ["29-10-2026", "2026-10-29"])
+def test_header_date_same_as_the_stored_date_in_either_format_is_no_change(stored):
+    text = "CORAM : SHIVKUMAR DIGE, J. DATE : 29th OCTOBER, 2026 P.C. : 1." + BODY
+    r = d.resolve_decision_date(stored, text, "WP/13735/2024", today=TODAY)
+    assert (r.date, r.source, r.flags) == ("2026-10-29", "header", []) and not r.changed
+
+
+def test_header_date_after_an_earlier_stored_listing_date_in_dd_mm_yyyy():
+    # new Bombay loads store an earlier date (from the file name); the header and signature agree on the later one
+    text = "CORAM : SHIVKUMAR DIGE, J. DATE : 21st NOVEMBER, 2025 1. Heard." + BODY
+    r = d.resolve_decision_date("06-11-2025", text, "IA/5268/2024", today=TODAY)
+    assert (r.date, r.source) == ("2025-11-21", "header")
+    assert r.flags == ["index_date_differs"] and r.index_date == "2025-11-06"
+
+
+def test_unreadable_or_impossible_stored_date_in_either_format_is_flagged():
+    for stored in ("31-02-2026", "01-01-2031", "2031-01-01"):
+        r = d.resolve_decision_date(stored, NO_HEADER_DATE, "WP/13735/2024", today=TODAY)
+        assert (r.year, r.source) == (2024, "case_number_year") and "index_date_impossible" in r.flags, stored
+
+
 def test_outside_tenure_is_flagged():
     tenure = ("2011-02-17", "2022-05-08")
     inside = d.resolve_decision_date(None, "Date : 21/12/2020" + BODY, tenure=tenure, today=TODAY)

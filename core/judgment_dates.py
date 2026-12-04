@@ -8,9 +8,10 @@ So the date is resolved in this order:
 1. the date printed in the judgment's own header ("Date : 21/12/2020",
    "DATED : 5th July, 2005", "MONDAY, THE 19TH MAY 2008",
    "Pronounced on : 13.06.2017");
-2. if the header has none: the index date, if its year fits the year in
-   the case number (a case decided in or after the year it was filed);
-   else only the case-number year, marked approximate;
+2. if the header has none: the index date (read in either stored format,
+   yyyy-MM-dd or dd-MM-yyyy), if its year fits the year in the case number
+   (a case decided in or after the year it was filed); else only the
+   case-number year, marked approximate;
 3. then a flag if the result falls outside the judge's tenure in that court.
 
 Nothing here reads the network; callers pass the text and the index fields.
@@ -129,7 +130,7 @@ class DateResolution:
     date: str | None            # ISO date when known
     year: int | None            # always set when anything is known
     source: str                 # header | index | case_number_year | none
-    index_date: str | None = None
+    index_date: str | None = None   # the index date as ISO (as stored, if it can't be read)
     flags: list[str] = field(default_factory=list)
 
     @property
@@ -138,23 +139,41 @@ class DateResolution:
         return self.date != self.index_date
 
 
-def _valid_iso(value, today: date) -> str | None:
-    s = str(value or "")[:10]
-    try:
-        d = date.fromisoformat(s)
-    except ValueError:
+_DMY_RE = re.compile(r"(\d{1,2})-(\d{1,2})-(\d{4})")
+
+
+def read_index_date(value) -> str | None:
+    """An index `judgment_date` as ISO yyyy-mm-dd, or None if it is not a date.
+
+    judgements_v2 stores it in two formats: "2025-01-27" on most records and
+    "29-10-2026" (dd-MM-yyyy) on the newest Bombay loads. A time part
+    ("2025-01-27T00:00:00") is ignored."""
+    s = str(value or "").strip()[:10]
+    if not s:
         return None
-    return s if MIN_YEAR <= d.year and d <= today else None
+    try:
+        return date.fromisoformat(s).isoformat()
+    except ValueError:
+        pass
+    m = _DMY_RE.fullmatch(s)
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1))).isoformat()
+        except ValueError:
+            return None
+    return None
 
 
 def resolve_decision_date(index_date, text: str | None, case_no: str | None = None,
                           tenure: tuple[str | None, str | None] | None = None,
                           today: date | None = None) -> DateResolution:
     """Header date, else the index date checked against the case-number year,
-    else that year alone; then a tenure flag (see module doc)."""
+    else that year alone; then a tenure flag (see module doc). The index date
+    is read first, in either stored format."""
     today = today or date.today()
-    raw = str(index_date)[:10] if index_date else None
-    idx = _valid_iso(index_date, today)
+    iso = read_index_date(index_date)
+    raw = iso or (str(index_date).strip()[:10] if index_date else None)
+    idx = iso if iso and MIN_YEAR <= int(iso[:4]) and date.fromisoformat(iso) <= today else None
     flags = []
     if raw and not idx:
         flags.append("index_date_impossible")

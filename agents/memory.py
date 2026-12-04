@@ -21,7 +21,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from core.state import LegalAgentState, FileContextData
 from core.clients import get_gemini_flash
 from core.chat_store import chat_store, ChatHistoryResult
-from core.language import detect_language
+from core.language import detect_language, requested_language
 from core.logger import get_logger, log_time, short_err
 from core.progress import progress
 from tools.inline.abbreviation import expand_abbreviations
@@ -591,6 +591,18 @@ async def memory_node(state: LegalAgentState) -> dict:
         user_language_source = "detected"
         progress("memory", f"Detected: {user_language}", substep=True, step="language")
         log.info("Language detected", lang=user_language, query=original_query[:60])
+
+    # A language the user NAMED ("in Hindi", "Hindi mein", "मराठीत") beats both
+    # the client preference and the script the prompt was typed in. Read
+    # deterministically here so it does not depend on the LLM intent
+    # extractor, which runs under a 10 s timeout and often misses it.
+    _requested = requested_language(original_query)
+    if _requested and _requested != user_language:
+        log.info("Language: user named the response language",
+                 lang=_requested, was=user_language, source=user_language_source)
+        progress("memory", f"Requested: {_requested}", substep=True, step="language")
+        user_language = _requested
+        user_language_source = "requested"
 
     # Step 2: Expand abbreviations
     query = expand_abbreviations(original_query)

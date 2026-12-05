@@ -329,6 +329,8 @@ the web tier answers inline as before and logs `runner_unavailable_fallback`.
 | `RUN_CALLBACK_SECRET` | empty | sent as `X-Service-Secret` when set (Node does not check one yet) |
 | `USER_AUTH_MODE` | `off` | `optional` / `required`: verify the Node login JWT (`USER_JWT_SECRET`) |
 | `USER_JWT_SECRET` | empty | HS256 key that verifies the app's user token |
+| `RUNNER_RECYCLE_MB` | `3072` | above this much private memory the runner finishes its runs and replaces itself with a fresh process (`0` = off) |
+| `RUN_STRANDED_QUEUED_S` | `180` | with no runner alive, a watched run queued this long is ended ("could not be started"); one whose lease expired is ended at once ("interrupted") |
 
 Others (`RUN_TOKEN_FLUSH_MS`, `RUN_WATCHER_TTL_S`, `RUN_EVENT_RETENTION_DAYS`,
 `RUN_QUEUE_MAX_WAIT_S`, `RUNNER_WARMUP`, `USER_JWT_*`) are documented in
@@ -342,6 +344,32 @@ copy is shared by its workers and does not help) plus libraries: about
 runner at `MemoryHigh=4500M`, `MemoryMax=5500M`. Before switching prod on,
 measure on dev (`systemctl status lawttorney-runner@1` shows memory) and
 consider `GUNICORN_WORKERS=3`: the web workers no longer generate.
+
+**Freeze, 4-5 Dec 2026 (prod).** The runner's memory grows with every
+answer (0.7 GB -> 5.4 GB over ~640 answers in 8 h). Above `MemoryHigh` the
+kernel throttles instead of killing: it spent 97% of its time stalled
+(`memory.pressure`), stopped logging and reporting alive at 15:05 UTC, and sat
+`active (running)` for 17 h. New questions were answered inline; the runs it
+held never finished and their pages said "Thinking..." until closed. Three
+guards since:
+
+1. **Recycle.** Above `RUNNER_RECYCLE_MB` of private memory (RssAnon) the
+   runner stops claiming, finishes its runs (the web answers inline
+   meanwhile) and `exec`s a fresh copy of itself: same PID, so systemd and
+   the dev box's nohup start both keep it. Log: `Runner memory above the
+   recycle limit`, then `Runner replacing itself with a fresh process`,
+   then `Runner started` with `generation=N`.
+2. **Watchdog.** `WatchdogSec=300`: the runner pings systemd every 30 s from
+   its event loop. A frozen runner is aborted (its thread stacks go to the
+   journal via faulthandler) and restarted. Journal: `Watchdog timeout`.
+3. **Stranded runs.** While no runner is alive, a page watching a run that
+   nobody will finish gets "Please ask again" within ~30 s instead of
+   waiting forever. Log: `Stranded run ended`.
+
+The stopgap installed on prod on 5 Dec (`/etc/cron.d/runner-memguard` +
+`/usr/local/bin/runner-memguard.sh`: graceful restart above 3.5 GB of the
+unit's memory) can be removed once this ships:
+`rm /etc/cron.d/runner-memguard /usr/local/bin/runner-memguard.sh`.
 
 ### Switching it on (dev first)
 
@@ -376,7 +404,10 @@ curl -s -X POST -H "X-API-Key: $ADMIN_API_KEY" localhost:5001/pyapi/admin/runs/o
 
 Grep for: `runner_unavailable_fallback` (no runner; answered inline),
 `Lease lost` (Stop or a runner that stalled), `Sweep:` (recovery after a
-runner died), `outbox_dead` (Node rejected or was unreachable for 24 h),
+runner died), `Runner memory above the recycle limit` / `generation=`
+(memory recycle), `Watchdog timeout` (systemd killed a frozen runner),
+`Stranded run ended` (a watched run ended while no runner was alive),
+`outbox_dead` (Node rejected or was unreachable for 24 h),
 `run_completed` (one line per run: events, token batches, persist p95,
 queue wait, duration). Prometheus: `lawtech_background_runs_*`,
 `lawtech_background_run_event_delay_seconds`.

@@ -396,6 +396,21 @@ RUNNER_WARMUP = os.getenv("RUNNER_WARMUP", "on").strip().lower() in ("1", "true"
 RUN_LEASE_S = max(10, int(os.getenv("RUN_LEASE_S", "60")))           # heartbeat every quarter
 RUN_WORKER_STALE_S = int(os.getenv("RUN_WORKER_STALE_S", "45"))      # no runner seen -> inline
 RUN_QUEUE_MAX_WAIT_S = int(os.getenv("RUN_QUEUE_MAX_WAIT_S", "900"))  # queued longer -> failed
+# With no runner alive, the web ends a watched run nobody will finish (lease
+# expired -> "interrupted", queued longer than this -> "could not be started")
+# instead of leaving the page on "Thinking..." (prod 4-5 Dec 2026).
+RUN_STRANDED_QUEUED_S = int(os.getenv("RUN_STRANDED_QUEUED_S", "180"))
+RUN_STRANDED_CHECK_S = float(os.getenv("RUN_STRANDED_CHECK_S", "30"))
+# The runner's memory grows with every answer and it never restarts on its
+# own (gunicorn recycles web workers every 300 requests). On prod, 4 Dec 2026,
+# it went from 0.7 GB to 5.4 GB in ~8 h / ~640 answers; past the unit's
+# MemoryHigh the kernel throttled it (97% of its time stalled, never killed)
+# and it froze for 17 h. Above this much private (anonymous) memory it stops
+# claiming, finishes its runs and replaces itself with a fresh process.
+# 0 turns it off. Not before RUNNER_RECYCLE_MIN_UPTIME_S, so a too-low
+# setting cannot make it restart in a loop.
+RUNNER_RECYCLE_MB = int(os.getenv("RUNNER_RECYCLE_MB", "3072"))
+RUNNER_RECYCLE_MIN_UPTIME_S = int(os.getenv("RUNNER_RECYCLE_MIN_UPTIME_S", "600"))
 RUN_MAX_ATTEMPTS = max(1, int(os.getenv("RUN_MAX_ATTEMPTS", "2")))   # retry only before output
 RUN_TOKEN_FLUSH_MS = int(os.getenv("RUN_TOKEN_FLUSH_MS", "250"))
 RUN_TOKEN_FLUSH_BYTES = int(os.getenv("RUN_TOKEN_FLUSH_BYTES", "2048"))

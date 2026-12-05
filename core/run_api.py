@@ -197,10 +197,35 @@ def _remove_watcher_later(store, run_id: str, watcher_id: str) -> None:
         pass
 
 
+def _turn_lookup():
+    """How the store finds a run's saved turn (repairs a run whose finalize
+    was lost). None if the chat store cannot be loaded."""
+    try:
+        from core.chat_store import chat_store
+        return chat_store._get_turn_by_run_id_sync
+    except Exception:
+        return None
+
+
+async def _end_if_stranded(store, run_id: str) -> bool:
+    """No runner is alive: end this run if nobody will finish it, so the
+    stream gets its error and done instead of pinging forever."""
+    try:
+        return await store.aio.fail_stranded(run_id, _turn_lookup())
+    except Exception as e:
+        log.warning("Stranded-run check failed", run_id=run_id[:12], error=str(e)[:200])
+        return False
+
+
 async def tail_run(run: RunRow, *, after: int = 0,
                    preface: list[str] | None = None) -> AsyncIterator[str]:
     """Stream a run's stored events with seq > `after`, then new ones as they
-    are stored, until its terminal `done`. Disconnecting only ends this read."""
+    are stored, until its terminal `done`. Disconnecting only ends this read.
+
+    While no runner is alive, a run nobody will finish (lease expired, or
+    queued too long) is ended here every RUN_STRANDED_CHECK_S of silence, so
+    the page shows "Please ask again" instead of "Thinking..." forever."""
+    from core import settings as S
     from core.run_bus import get_bus
     store = _store()
     bus = get_bus(store)
@@ -212,6 +237,7 @@ async def tail_run(run: RunRow, *, after: int = 0,
     sub = bus.subscribe(run_id)
     last_touch = -1e9
     last_out = time.monotonic()
+    last_stranded_check = time.monotonic()
     tail_since = store.now()
     delay_hist = METRICS["background_run_event_delay_seconds"]
     try:
@@ -239,6 +265,11 @@ async def tail_run(run: RunRow, *, after: int = 0,
                     return
                 if cur.status in TERMINAL_STATUSES and cur.last_seq <= last:
                     return
+                if (cur.is_active
+                        and time.monotonic() - last_stranded_check >= S.RUN_STRANDED_CHECK_S):
+                    last_stranded_check = time.monotonic()
+                    if not await runner_available() and await _end_if_stranded(store, run_id):
+                        continue                 # read the error and done it stored
             if time.monotonic() - last_out >= PING_EVERY_S:
                 yield ": ping\n\n"
                 last_out = time.monotonic()

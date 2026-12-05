@@ -1112,7 +1112,8 @@ class RunStore:
                      events_deleted=report.events_deleted, runs_deleted=report.runs_deleted)
         return report
 
-    def _recover_expired(self, run_id: str, saved: dict | None, report: SweepReport) -> None:
+    def _recover_expired(self, run_id: str, saved: dict | None, report: SweepReport,
+                         *, requeue: bool = True) -> None:
         now = self._now()
         with self._tx() as cx:
             r = cx.one(
@@ -1152,7 +1153,7 @@ class RunStore:
                             run_id=run_id[:12], turn=done.turn_number)
                 return
 
-            if not run.has_output and run.attempts < run.max_attempts:
+            if requeue and not run.has_output and run.attempts < run.max_attempts:
                 status_ev = {"type": "status", "agent": "runner",
                              "message": "Resuming after an interruption..."}
                 r2 = cx.one(
@@ -1173,7 +1174,64 @@ class RunStore:
                               events=events)
             report.failed.append(run_id)
             log.error("Sweep: runner lost after output; run failed with its partial text",
-                      run_id=run_id[:12], attempt=run.attempts, worker=run.worker_id)
+                      run_id=run_id[:12], attempt=run.attempts, worker=run.worker_id,
+                      has_output=run.has_output, requeue=requeue)
+
+    def fail_stranded(self, run_id: str,
+                      turn_lookup: Callable[[str], dict | None] | None = None,
+                      *, queued_grace_s: int | None = None) -> bool:
+        """End one run that no runner is left to finish. The web tier calls
+        this for a run someone is watching, and only while no runner is alive
+        (a live runner's own sweep handles its runs). Without it the watcher's
+        page waits forever: prod, 4-5 Dec 2026, a runner frozen for 17 h left
+        its runs 'running' and the page said "Thinking..." until closed.
+
+        * running, lease expired: done if its turn was saved, otherwise
+          failed with INTERRUPTED_MESSAGE, keeping any text already shown.
+          Never queued again: with no runner nothing would pick it up, and
+          the user's next question is answered inline.
+        * queued for longer than `queued_grace_s` (RUN_STRANDED_QUEUED_S):
+          failed with NO_WORKER_MESSAGE.
+
+        Same transactions and outbox rule as the sweep. Returns True when
+        the run was ended."""
+        from core import settings as S
+        grace = S.RUN_STRANDED_QUEUED_S if queued_grace_s is None else queued_grace_s
+        run = self.get_run(run_id)
+        if run is None or not run.is_active:
+            return False
+        now = self._now()
+        if run.status == "running":
+            if run.lease_until is None or run.lease_until >= now:
+                return False                       # its runner is still renewing it
+            saved = None
+            if turn_lookup is not None:
+                try:
+                    saved = turn_lookup(run_id)
+                except Exception as e:            # unknown: do not guess, try again later
+                    log.warning("Stranded run: turn lookup failed; left for the next check",
+                                run_id=run_id[:12], error=str(e)[:200])
+                    return False
+            report = SweepReport()
+            self._recover_expired(run_id, saved, report, requeue=False)
+            ended = bool(report.failed or report.repaired)
+            if ended:
+                log.error("Stranded run ended: no runner alive", run_id=run_id[:12],
+                          outcome="done" if report.repaired else "failed")
+            return ended
+        with self._tx() as cx:
+            r = cx.one(
+                "SELECT * FROM runs WHERE run_id = ? AND status = 'queued' AND created_at < ?"
+                + self._lock(),
+                (run_id, self._ts(now - timedelta(seconds=grace))),
+            )
+            if r is None:
+                return False
+            self._fail_locked(cx, self._row(r), error="no worker",
+                              message=NO_WORKER_MESSAGE, events=[])
+        log.error("Stranded run ended: queued with no runner alive", run_id=run_id[:12],
+                  grace_s=grace)
+        return True
 
     def _fail_locked(self, cx: _Cx, run: RunRow, *, error: str, message: str,
                      events: list[RunEvent]) -> RunRow:

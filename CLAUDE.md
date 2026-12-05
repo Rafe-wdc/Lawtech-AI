@@ -444,13 +444,22 @@ DEPLOYMENT.md "Background runs". Design: `Background_Runs_Implementation_Plan.md
   reattach use the same "seq > N" read, so nothing is sent twice. Do not
   emit events to a tail that are not in `run_events` (except the front
   door's `thread_id` / `run_id` preface and `: ping` comments).
+- **A runner must not freeze silently** (prod froze 17 h on 4-5 Dec 2026:
+  throttled at MemoryHigh, never killed, runs stuck, pages on "Thinking...").
+  It replaces itself above `RUNNER_RECYCLE_MB` of private memory (normal
+  drain, then `os.execv`, same PID); it pings the systemd watchdog from its
+  event loop (never from a thread: a thread keeps pinging while the loop is
+  frozen), also during the drain; and while no runner is alive `tail_run`
+  ends a watched run nobody will finish via `RunStore.fail_stranded`, which
+  never re-queues.
 - Run endpoints are owner-only when `USER_AUTH_MODE` is `optional` or
   `required` (`core/user_auth.py`; 404, not 403). `core/identity.py` is a
   different thing: it keeps the model provider out of answers.
 
 Tests: `tests/test_run_store.py`, `test_run_worker.py`,
 `test_run_endpoints.py` (real uvicorn + runner over TCP), `test_run_outbox.py`,
-`test_run_bus.py`, `test_chat_store_run_id.py`, `test_user_auth.py`. Set
+`test_run_bus.py`, `test_chat_store_run_id.py`, `test_user_auth.py`,
+`test_run_stranded_tail.py`. Set
 `TEST_POSTGRES_URL` to a scratch database to run the Postgres variants.
 
 ## Code Style

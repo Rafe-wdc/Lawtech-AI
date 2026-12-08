@@ -66,11 +66,19 @@ _REQUEST_WORDS = frozenset((
     "details", "detail", "facts", "ratio", "held", "holding", "explain", "certified", "file",
     "document", "documents", "available", "is", "was", "are", "kindly",
 ))
+# Question words end the petitioner too: on 2026-12-08 prod answered "No
+# Supreme Court judgment titled 'Which bench decided Himanshu Chordia vs State
+# of Rajasthan' was found" for a judgment the index holds (2026 INSC 778).
+_QUESTION_WORDS = frozenset((
+    "which", "who", "whom", "whose", "what", "when", "where", "why", "how", "whether", "did", "does",
+    "do", "bench", "benches", "decided", "decide", "heard", "authored", "wrote", "written", "delivered",
+    "pronounced", "hold", "holds",
+))
 _STOP_BEFORE = frozenset((
     "in", "judgment", "judgement", "case", "the", "court", "courts", "supreme", "high", "on",
     "regarding", "ruling", "decision", "by", "matter", "law", "laws", "citation", "cite", "find",
     "search", "about", "please", "me", "give", "show", "order", "for", "latest", "landmark", "a",
-)) | _REQUEST_WORDS
+)) | _REQUEST_WORDS | _QUESTION_WORDS
 _STOP_AFTER = frozenset((
     "supreme", "court", "courts", "judgment", "judgement", "on", "regarding", "about", "case", "appeal",
     "under", "section", "sections", "with", "for", "ruling", "decision", "order", "law", "laws",
@@ -226,8 +234,8 @@ def _case_name_lookup(query: str) -> tuple[str, str] | None:
     m = _CASE_NAME_RE.search(query)
     if not m:
         return None
-    pet = " ".join(_trim_before(m.group("pre").split())).strip(" .,:;")
-    resp = " ".join(_trim_after(m.group("post").split())).strip(" .,:;")
+    pet = " ".join(_trim_before(m.group("pre").split())).strip(" .,:;?!")
+    resp = " ".join(_trim_after(m.group("post").split())).strip(" .,:;?!")
     has_caps = any(ch.isupper() for ch in query)
     if not (_looks_like_a_name(pet, has_caps) and _looks_like_a_name(resp, has_caps)):
         return None
@@ -238,6 +246,41 @@ def _case_name_lookup(query: str) -> tuple[str, str] | None:
     if len(pet.split()) > 6 or len(resp.split()) > 6:
         return None
     return pet, resp
+
+
+# Small-letter words that sit inside names ("State of Rajasthan", "Abdul bin
+# Hassan", "Ram s/o Shyam"). Any other small-letter word right before a
+# capitalised one is where the user's own words end and the name begins.
+_NAME_PARTICLES = frozenset((
+    "of", "bin", "binti", "bint", "ibn", "s/o", "d/o", "w/o", "alias", "urf", "de", "da", "das", "del",
+    "della", "di", "van", "von", "der", "al", "el", "la", "le", "and", "the", "for", "&",
+    # "Ram Kumar through Shyam Lal", "Bank represented by Manager"
+    "through", "thr", "by", "rep", "represented", "behalf", "at", "to", "on", "in", "re",
+))
+
+
+def _lead_in_readings(petitioner: str) -> list[str]:
+    """Shorter readings of a petitioner that may still begin with the user's
+    own words, for wordings no stop list foresaw ("Key points Himanshu
+    Chordia"): each tail starting at a capitalised word that follows a
+    small-letter word, longest first. Only where the capitals show the
+    boundary: a reading with no small-letter word before a capital gives
+    none, so a name the index lacks ("Zorawar Ramesh Kumar") is never cut
+    down to a different party ("Ramesh Kumar")."""
+    words = (petitioner or "").split()
+    out: list[str] = []
+    for i in range(1, len(words)):
+        prev = words[i - 1].strip(".,:;()'\"")
+        cur = words[i].lstrip("(\"'")
+        if prev[:1].islower() and prev.lower() not in _NAME_PARTICLES and cur[:1].isupper():
+            out.append(" ".join(words[i:]))
+    return out
+
+
+# A neutral citation names exactly one judgment, and the judgment's own text
+# opens with it ("2026 INSC 778\nCA ... of 2026"): 198 of 199 sampled
+# judgments that carry one, 2026-12-08.
+_INSC_RE = re.compile(r"\b((?:19|20)\d{2})\s*INSC\s*(\d{1,5})\b", re.IGNORECASE)
 
 
 def _respondent_key(respondent: str) -> str | None:
@@ -559,6 +602,62 @@ def _party_in_sci_index(petitioner: str, respondent: str) -> tuple[bool | str | 
 _GATE_RANK = {True: 3, None: 2, "cited": 1, False: 0}
 
 
+def _judgment_by_neutral_citation(query: str, petitioner: str, respondent: str) -> bool:
+    """The user gave a neutral citation ("2026 INSC 778") and the judgment
+    whose text opens with it is in the index, sharing a party word with the
+    title asked for on either side (a citation of a different case does not
+    count; a petitioner spelt past recognition does not block it)."""
+    m = _INSC_RE.search(query or "")
+    if not m:
+        return False
+    pet_tokens, _resp, resp_key = _gate_parties(petitioner, respondent)
+    want = pet_tokens + ([resp_key] if resp_key else [])
+    if not want:
+        return False
+    try:
+        from core.clients import get_es_client
+        from core.settings import ES_INDICES
+        hits = get_es_client().search(index=ES_INDICES["sci_judgments"], body={
+            "size": 3, "_source": ["parties"],
+            "query": {"span_first": {"match": {"span_near": {"clauses": [
+                {"span_term": {"full_text": m.group(1)}},
+                {"span_term": {"full_text": "insc"}},
+                {"span_term": {"full_text": m.group(2)}},
+            ], "slop": 0, "in_order": True}}, "end": 60}},
+        }, request_timeout=15)["hits"]["hits"]
+    except Exception as e:  # noqa: BLE001
+        log.warning("Neutral-citation lookup skipped (ES error)", error=short_err(e))
+        return False
+    for h in hits:
+        low = (h.get("_source", {}).get("parties") or "").lower()
+        words = set(re.findall(r"[a-z]{3,}", low))
+        abbrevs = frozenset(re.findall(r"(?<![a-z])([a-z]{3,})\.", low))
+        if any(_word_in(t, words, abbrevs=abbrevs) for t in want):
+            return True
+    return False
+
+
+def _recheck_absent_title(lookup: tuple[str, str], present, related: list[str],
+                          query_text: str) -> tuple[tuple[str, str], bool | str | None, list[str]]:
+    """Before answering "not found" or "cited only": the petitioner read
+    without the user's own lead-in words, then the neutral citation the user
+    gave. Returns the reading and verdict to use."""
+    pet, resp = lookup
+    for reading in _lead_in_readings(pet):
+        if not _gate_parties(reading, resp)[0]:
+            continue
+        verdict, rel = _party_in_sci_index(reading, resp)
+        if verdict is not None and _GATE_RANK[verdict] > _GATE_RANK[present]:
+            log.info("Case-name lookup: title found without the lead-in words",
+                     first=pet[:60], reading=reading[:60], verdict=str(verdict))
+            return (reading, resp), verdict, rel
+    if _judgment_by_neutral_citation(query_text, pet, resp):
+        log.info("Case-name lookup: title found by its neutral citation",
+                 petitioner=pet[:60], citation=_INSC_RE.search(query_text).group(0))
+        return lookup, True, []
+    return lookup, present, related
+
+
 def _not_found_result(petitioner: str, respondent: str, related: list[str] | None = None) -> AgentResult:
     msg = (
         f"No Supreme Court judgment titled \"{petitioner} vs {respondent}\" was found in the "
@@ -663,6 +762,10 @@ async def sci_judgment_node(state: LegalAgentState) -> dict:
                              first=f"{_lookup[0][:40]} vs {_lookup[1][:40]}",
                              rewritten=f"{_alt[0][:40]} vs {_alt[1][:40]}", verdict=str(_alt_present))
                     _lookup, _present, _related = _alt, _alt_present, _alt_related
+            if _present is False or _present == "cited":
+                _lookup, _present, _related = await asyncio.to_thread(
+                    _recheck_absent_title, _lookup, _present, _related,
+                    " ".join(x for x in (state.get("original_query") or "", query) if x))
             if _present is False or _present == "cited":
                 _in_hc_index = await asyncio.to_thread(_sc_judgment_in_judgements_index, *_lookup)
             if _in_hc_index:

@@ -549,3 +549,113 @@ def test_no_forced_topic_search_when_the_judgment_text_was_supplied():
     import inspect
     src = inspect.getsource(sj.sci_judgment_node)
     assert "if not tools_used and not _in_hc_index and not timed_out:" in src
+
+
+# --- question words, lead-in words and neutral citations (2026-12-08) --------
+# Prod answered "No Supreme Court judgment titled 'Which bench decided Himanshu
+# Chordia vs State of Rajasthan' was found" for 2026 INSC 778, which the index
+# holds; the user had even given the citation.
+
+@pytest.mark.parametrize("q", [
+    "Which bench decided Himanshu Chordia v. State of Rajasthan (2026 INSC 778)?",
+    "Who decided Himanshu Chordia vs State of Rajasthan",
+    "When was Himanshu Chordia v. State of Rajasthan decided?",
+    "What did the court hold Himanshu Chordia v State of Rajasthan",
+    "Which judges heard Himanshu Chordia vs State of Rajasthan",
+    "Summarise Himanshu Chordia v State of Rajasthan",
+    "Ratio of Himanshu Chordia v State of Rajasthan 2026",
+    "Facts and held of Himanshu Chordia vs State of Rajasthan",
+    "Is Himanshu Chordia v. State of Rajasthan still good law?",
+])
+def test_question_words_are_not_part_of_the_party_name(q):
+    pet, resp = sj._case_name_lookup(q)
+    assert pet == "Himanshu Chordia" and resp.startswith("State of Rajasthan")
+
+
+@pytest.mark.parametrize("pet,readings", [
+    ("Key points Himanshu Chordia", ["Himanshu Chordia"]),
+    ("Hindi mein Himanshu Chordia", ["Himanshu Chordia"]),
+    ("Himanshu Chordia", []),
+    ("Zorawar Ramesh Kumar", []),             # all capitalised: no boundary, never cut to "Ramesh Kumar"
+    ("key points himanshu chordia", []),      # all small letters: no boundary
+    ("State of Rajasthan", []),               # "of" sits inside names
+    ("Abdul bin Hassan", []),
+    ("Ram s/o Shyam Lal", []),
+])
+def test_lead_in_readings_only_where_capitals_show_the_name(pet, readings):
+    assert sj._lead_in_readings(pet) == readings
+
+
+def test_title_found_without_the_lead_in_words(monkeypatch):
+    calls = []
+
+    def gate(pet, resp):
+        calls.append(pet)
+        return (True, []) if pet == "Himanshu Chordia" else (False, [])
+    monkeypatch.setattr(sj, "_party_in_sci_index", gate)
+    out = sj._recheck_absent_title(("Key points Himanshu Chordia", "State of Rajasthan"), False, [],
+                                   "Key points Himanshu Chordia v. State of Rajasthan")
+    assert out == (("Himanshu Chordia", "State of Rajasthan"), True, [])
+    assert calls == ["Himanshu Chordia"]
+
+
+def test_absent_title_stays_absent_after_the_recheck(monkeypatch):
+    monkeypatch.setattr(sj, "_party_in_sci_index", lambda pet, resp: (False, ["X VS Y"]))
+    es = _ES()
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    lookup = ("Key points Korshi Virpar Shah", "State of Maharashtra")
+    assert sj._recheck_absent_title(lookup, False, ["A VS B"], "Key points Korshi Virpar Shah v. State") == (
+        lookup, False, ["A VS B"])
+    assert es.bodies == []                     # no citation in the question: no citation search
+
+
+def test_lead_in_reading_never_turns_a_verdict_into_fail_open(monkeypatch):
+    # An ES error on the shorter reading (None) must not replace "not found".
+    monkeypatch.setattr(sj, "_party_in_sci_index", lambda pet, resp: (None, []))
+    lookup = ("Key points Korshi Shah", "State of Maharashtra")
+    assert sj._recheck_absent_title(lookup, False, [], "Key points Korshi Shah v. State")[1] is False
+
+
+def test_neutral_citation_finds_the_judgment(monkeypatch):
+    es = _ES(["HIMANSHU CHORDIA VS STATE OF RAJASTHAN"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    q = "Which bench decided Himanshu Chordai v. State of Rajasthan (2026 INSC 778)?"   # name misspelt
+    assert sj._judgment_by_neutral_citation(q, "Himanshu Chordai", "State of Rajasthan") is True
+    clauses = es.bodies[0]["query"]["span_first"]["match"]["span_near"]["clauses"]
+    assert [c["span_term"]["full_text"] for c in clauses] == ["2026", "insc", "778"]
+
+
+def test_neutral_citation_of_a_different_case_does_not_count(monkeypatch):
+    es = _ES(["JANARDAN DAS VS DURGA PRASAD AGRAWALLA"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._judgment_by_neutral_citation("Ravi Kumar v. State of Bihar 2026 INSC 778",
+                                            "Ravi Kumar", "State of Bihar") is False
+
+
+def test_neutral_citation_with_the_petitioner_spelt_past_recognition(monkeypatch):
+    es = _ES(["RAJWINDER KAUR VS SUBIT KUMAR DAS"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._judgment_by_neutral_citation("Rjwdarnie v. Subit Kumar Das (2025 INSC 1235)",
+                                            "Rjwdarnie", "Subit Kumar Das") is True
+
+
+def test_neutral_citation_lookup_errors_are_not_a_finding(monkeypatch):
+    class _Boom:
+        def search(self, **kw):
+            raise RuntimeError("down")
+    monkeypatch.setattr("core.clients.get_es_client", lambda: _Boom())
+    assert sj._judgment_by_neutral_citation("X v. State 2026 INSC 1", "Xavier Lobo", "State") is False
+
+
+def test_node_answers_from_the_citation_instead_of_not_found(monkeypatch):
+    monkeypatch.setattr(sj, "_judgment_by_neutral_citation", lambda q, p, r: "2026 INSC 778" in q)
+    state = {"original_query": "Key points Himanshu Chordai v. State of Rajasthan (2026 INSC 778)"}
+    result, calls = _run_node_until_research(monkeypatch, state, {})
+    assert calls == [("Key points Himanshu Chordai", "State of Rajasthan"), ("Himanshu Chordai", "State of Rajasthan")]
+    assert "No Supreme Court judgment titled" not in (result.content or "")
+
+
+def test_question_mark_is_not_part_of_the_name():
+    assert sj._case_name_lookup("Which bench decided Korshi Virpar Shah v. State of Maharashtra?") == (
+        "Korshi Virpar Shah", "State of Maharashtra")
+    assert sj._respondent_key(sj._case_name_lookup("Who decided Arnesh Kumar v. State of Bihar?")[1]) == "bihar"

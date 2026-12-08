@@ -82,3 +82,18 @@ def test_the_section_phrase_search_keeps_the_year(monkeypatch):
     assert YEAR in filters and COURT in filters
     js.search_by_section_phrase("154B-29", "q", None, None)
     assert len(calls[1]["query"]["bool"]["filter"]) == 1      # the phrase only
+
+
+@pytest.mark.parametrize("question, subject", [
+    # 2026-12-01: "laws or citations" was searched as the subject, and the
+    # Registrar's orders on serving a testamentary *citation* filled the answer.
+    ("provide me Case laws or Citations of Bombay High Court of 2026", ""),
+    ("give me case laws of Bombay High Court 2026", ""),
+    ("Bombay High Court judgments delivered in 2026", ""),
+    ("landmark precedents of Bombay High Court till date 2026", ""),
+    # a real subject survives
+    ("Bombay High Court 2026 case laws on anticipatory bail", "anticipatory bail"),
+    ("citations of Bombay High Court 2026 on Section 138 NI Act", "section 138 ni act"),
+])
+def test_request_words_are_not_the_subject(question, subject):
+    assert js._subject_words(question, 2026, "bombay high court") == subject

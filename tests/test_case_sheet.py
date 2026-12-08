@@ -485,3 +485,10 @@ def test_recall_agent_gets_the_resolved_reference():
                        "What did Satender Kumar Antil v. CBI say about arrest?")
     assert q.startswith("What did the first judgment") and "Satender Kumar Antil" in q
     assert _question_text("What was the cheque number?", "What was the cheque number?") == "What was the cheque number?"
+
+
+def test_recall_prompt_takes_exactly_the_values_the_agent_fills_in():
+    from langchain_core.prompts import ChatPromptTemplate
+    from agents.conversation import CONVERSATION_PROMPT
+    assert set(ChatPromptTemplate.from_template(CONVERSATION_PROMPT).input_variables) == {
+        "today", "case_sheet", "history", "question"}

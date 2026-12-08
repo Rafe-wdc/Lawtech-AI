@@ -622,6 +622,12 @@ async def document_node(state: LegalAgentState) -> dict:
     try:
         # Use chat history from state (loaded by memory node from SQLite)
         history_text = _format_chat_history(chat_history)
+        # Case sheet: the user's matter facts from earlier turns
+        # (core/case_sheet.py), next to the recent turns.
+        from core.case_sheet import conversation_context_block as _conv_block
+        _conv = _conv_block(state)
+        if _conv:
+            history_text = (history_text + "\n\n" + _conv) if history_text else _conv
 
         # Step 1: Full-document read via get_full_attachment (Phase D default
         # lossless path). One Document per uploaded collection containing

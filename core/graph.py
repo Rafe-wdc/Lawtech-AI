@@ -68,6 +68,7 @@ from agents.sci_judgment import sci_judgment_node
 from agents.gst_judgment import gst_judgment_node
 from agents.tribunal_judgment import tribunal_judgment_node
 from agents.non_legal import non_legal_node
+from agents.conversation import conversation_node
 
 
 # --- Task → Node Mapping ---
@@ -87,6 +88,8 @@ AGENT_NODE_MAP = {
     "Tribunal_Judgment": "tribunal_judgment",
     "Document": "document",
     "Non_legal": "non_legal",
+    # Questions about the conversation itself (see agents/conversation.py)
+    "Conversation": "conversation",
 }
 
 
@@ -258,6 +261,7 @@ def build_graph() -> StateGraph:
     graph.add_node("gst_judgment", _wrap("gst_judgment", gst_judgment_node))
     graph.add_node("tribunal_judgment", _wrap("tribunal_judgment", tribunal_judgment_node))
     graph.add_node("non_legal", _wrap("non_legal", non_legal_node))
+    graph.add_node("conversation", _wrap("conversation", conversation_node))
 
     # --- Add Edges ---
 
@@ -289,6 +293,7 @@ def build_graph() -> StateGraph:
         "legislation", "judgment", "newacts", "drafting",
         "scenario", "constitution", "maxim", "legal_concepts",
         "document", "sci_judgment", "gst_judgment", "tribunal_judgment", "non_legal",
+        "conversation",
     ]
     for agent_name in domain_agents:
         graph.add_edge(agent_name, "orchestrator_synthesize")

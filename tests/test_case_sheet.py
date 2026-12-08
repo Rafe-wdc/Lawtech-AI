@@ -492,3 +492,14 @@ def test_recall_prompt_takes_exactly_the_values_the_agent_fills_in():
     from agents.conversation import CONVERSATION_PROMPT
     assert set(ChatPromptTemplate.from_template(CONVERSATION_PROMPT).input_variables) == {
         "today", "case_sheet", "history", "question"}
+
+
+def test_a_legal_follow_up_classified_non_legal_goes_to_scenario(monkeypatch):
+    out = _plan(monkeypatch, "legal", plan=("Non_legal", ["Non_legal"]))
+    assert out["task"] == "Scenario" and out["tasks_planned"] == ["Scenario"]
+
+
+@pytest.mark.parametrize("kind", ["new_matter", ""])
+def test_an_unrelated_or_first_question_can_still_be_non_legal(monkeypatch, kind):
+    out = _plan(monkeypatch, kind, plan=("Non_legal", ["Non_legal"]))
+    assert out["tasks_planned"] == ["Non_legal"]

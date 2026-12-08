@@ -124,9 +124,23 @@ Rules:
 5. Only return the query as-is if it is BOTH grammatically standalone AND contains specific legal terms that need no context.
 6. Do NOT answer the query. Only rewrite it.
 7. **Length policy**: concise for SEARCH followups (a search query); full reconstruction for DIRECTIVE followups (a paragraph or more is fine).
-8. Return ONLY the rewritten query text.
+8. When the follow-up depends on facts of the user's matter (names, dates, amounts, numbers, places), copy the facts it needs from the CASE SHEET or the history into the rewritten query, exactly as written. Use the CURRENT value of a corrected fact, never a value the case sheet marks as corrected. Never add a fact that is in neither the case sheet, the history nor the latest query. For a NEW DRAFT about the user's matter (TYPE draft), copy EVERY current fact of that matter - names, ages, relationships, dates, places, amounts and numbers: a document needs all of them, not only the ones the latest message mentions.
+9. When the user refers to a judgment by its position or a pronoun ("the first judgment you listed", "that case"), name the judgment exactly as it appears in the case sheet's list of judgments cited (or in the history). Make the name the subject of the request - "Summarise the judgment Arnesh Kumar v. State of Bihar, (2014) 8 SCC 273" - with no words such as "the first judgment listed in the previous response, namely" in front of it: the judgment search reads the words before the name as part of the case name.
+10. **Output format** — return exactly these three lines and nothing else (QUERY may run over several lines):
+TYPE: <recall | legal | judgment | draft | draft_edit | document | new_matter>
+MATTER: <the case sheet matter id the query is about, e.g. M1, or NONE>
+QUERY: <the rewritten standalone query>
 
-Examples:
+Follow-up TYPE — choose one:
+- recall: the user asks to be REMINDED of something from this conversation — a fact they gave, what the assistant said earlier, or a summary of the matter so far ("what was the cheque number again?", "what did I say the amount was?", "what did you say about jurisdiction earlier?", "summarise the matter for my client"). Decide by what the user asks, not by whether an earlier answer already covers it: a legal question (limitation, which court, remedies, procedure, a calculation under the law) is legal even when an earlier answer touched on it, because the law has to be checked again. Anything that has to be worked out from the facts - an amount due as of today, a deadline, a number of days or months - is legal too: recall only gives back what was already stated. If it needs the law, judgments or a new document, it is not recall. What a judgment, a section or an uploaded document SAYS on a point is not recall either, even when it was cited earlier - that is answered from the source (judgment / legal / document).
+- legal: a legal question about the user's matter or the topic so far (remedies, limitation, jurisdiction, procedure, a calculation under the law).
+- judgment: asks for judgments, or about a judgment already cited (what it held or says on a point, a summary of it).
+- draft: a new document to draft.
+- draft_edit: change, extend, translate or reformat an earlier draft or answer.
+- document: about the content of an uploaded file.
+- new_matter: unrelated to the matter(s) and topic discussed so far — a general question on another subject, or a different client's case.
+
+Examples (only the QUERY part is shown):
 
 SEARCH followups:
 - History: "User asked about Section 35 of BNS" + Query: "find relevant cases from supreme court" → "Supreme Court cases on right of private defence under Section 35 of Bharatiya Nyaya Sanhita 2023"
@@ -182,22 +196,81 @@ DIRECTIVE followups (format / scope):
   + Query: "make the prayer more concise"
   → "Prepare the same partition suit plaint between the two brothers over the ancestral property in Pune, with a more concise prayer paragraph but all other content (cause title, parties, facts, grounds) unchanged."
 
-Conversation History:
+Case sheet (the user's matter facts and the judgments cited so far, kept for the whole conversation; may be empty):
+{case_sheet}
+
+Conversation History (most recent turns):
 {chat_history_text}
 
 Latest User Query: {query}
 
-Rewritten Standalone Query:"""
+Answer in the output format of rule 10:"""
 
 
-def _rewrite_query(
+_FOLLOWUP_KINDS = frozenset({
+    "recall", "legal", "judgment", "draft", "draft_edit", "document", "new_matter",
+})
+_REWRITE_TYPE_RE = re.compile(r"^\s*\**TYPE\**\s*:\s*\**\s*([A-Za-z_]+)", re.IGNORECASE | re.MULTILINE)
+_REWRITE_MATTER_RE = re.compile(r"^\s*\**MATTER\**\s*:\s*\**\s*([A-Za-z0-9_]+)", re.IGNORECASE | re.MULTILINE)
+_REWRITE_QUERY_RE = re.compile(r"^\s*\**QUERY\**\s*:\s*\**", re.IGNORECASE | re.MULTILINE)
+
+
+def _parse_rewrite_output(text: str) -> tuple[str, str, str]:
+    """(query, kind, matter) from the rewriter's TYPE / MATTER / QUERY lines.
+
+    Tolerant: a reply without the QUERY marker is taken as the query itself
+    (with any TYPE / MATTER lines removed), and an unknown TYPE becomes "".
+    """
+    text = (text or "").strip()
+    m = _REWRITE_QUERY_RE.search(text)
+    head, body = (text[:m.start()], text[m.end():]) if m else (text, text)
+    t = _REWRITE_TYPE_RE.search(head)
+    kind = t.group(1).lower() if t else ""
+    if kind not in _FOLLOWUP_KINDS:
+        kind = ""
+    mm = _REWRITE_MATTER_RE.search(head)
+    matter = mm.group(1).upper() if mm else ""
+    if matter in ("NONE", "NA", "N"):
+        matter = ""
+    if not m:
+        body = _REWRITE_MATTER_RE.sub("", _REWRITE_TYPE_RE.sub("", body))
+    return body.strip(), kind, matter
+
+
+class RewriteResult:
+    """What the rewriter decided for one follow-up.
+
+    status: rewritten | unchanged | deterministic | skipped | standalone |
+            no_history | empty | discarded | failed
+    `empty`, `discarded` and `failed` leave `query` as the input text; the
+    memory node then builds a context-preserving query instead of sending
+    the bare follow-up on (see `_context_fallback_query`).
+    """
+    __slots__ = ("query", "kind", "matter", "status")
+
+    def __init__(self, query: str, kind: str = "", matter: str = "", status: str = "unchanged"):
+        self.query, self.kind, self.matter, self.status = query, kind, matter, status
+
+    def __repr__(self) -> str:
+        return f"RewriteResult(status={self.status!r}, kind={self.kind!r}, matter={self.matter!r})"
+
+
+def _rewrite_followup(
     query: str,
     chat_history: list[Union[HumanMessage, AIMessage]],
     previous_task: str = "",
     previous_artifact_kind: str = "",
     previous_artifact_content: str = "",
-) -> str:
-    """Rewrite a follow-up query into a standalone query using conversation context.
+    case_sheet_text: str = "",
+) -> RewriteResult:
+    """Rewrite a follow-up query into a standalone query using conversation context,
+    and label the follow-up (see REWRITE_PROMPT rule 10).
+
+    `case_sheet_text` is the thread's case sheet (core/case_sheet.py) - the
+    matter's facts and the judgments cited, kept for the whole conversation,
+    so a follow-up about a fact or a judgment older than the 5-turn history
+    window can still be resolved. It also counts as provenance for the
+    anchor check below.
 
     `previous_task` and `previous_artifact_kind` (PR 3b of the follow-up
     simplification, docs/followup_pipeline_simplification_plan.md) let the
@@ -217,7 +290,7 @@ def _rewrite_query(
         # Skip if no history at all
         if not chat_history:
             log.debug("Skipping rewrite — no chat history")
-            return query
+            return RewriteResult(query, status="no_history")
 
         # Skip placeholder history (fresh chat with no real context)
         if (
@@ -226,7 +299,7 @@ def _rewrite_query(
             and "Fresh chat started" in chat_history[1].content
         ):
             log.debug("Skipping rewrite — fresh chat placeholder")
-            return query
+            return RewriteResult(query, status="no_history")
 
         # Move 2 (typed thread memory as knowledge): when the user's follow-up
         # is a directive on a prior drafting artifact AND the full artifact is
@@ -251,12 +324,13 @@ def _rewrite_query(
                 artifact_chars=len(previous_artifact_content),
                 previous_task=previous_task,
             )
-            return (
+            return RewriteResult(
                 f"{query.strip()}\n\n"
                 f"---\n\n"
                 f"PRIOR DRAFT (the text the user wants to modify per the "
                 f"directive above):\n\n"
-                f"{previous_artifact_content}"
+                f"{previous_artifact_content}",
+                kind="draft_edit", status="deterministic",
             )
 
         # PR 3b: preserve short directive follow-ups on prior drafts.
@@ -288,7 +362,7 @@ def _rewrite_query(
                 "Skipping rewrite — short directive on prior drafting turn (fast-path ON)",
                 query_preview=query[:80],
             )
-            return query
+            return RewriteResult(query, kind="draft_edit", status="skipped")
 
         # Skip when the query is already long enough to be standalone.
         # The REWRITE_PROMPT is tuned for SHORT follow-ups ("find related
@@ -303,7 +377,7 @@ def _rewrite_query(
         if len(query) >= 500:
             log.debug("Skipping rewrite — query already standalone-length",
                       query_chars=len(query))
-            return query
+            return RewriteResult(query, status="standalone")
 
         # Skip if only 2 messages and the summary is trivially short
         if len(chat_history) <= 2:
@@ -315,7 +389,7 @@ def _rewrite_query(
                 log.debug("Skipping rewrite — summary too short",
                           history_len=len(chat_history),
                           summary_len=len(summary_content))
-                return query
+                return RewriteResult(query, status="no_history")
             log.debug("Summary has context, proceeding with rewrite",
                       summary_len=len(summary_content))
 
@@ -335,16 +409,23 @@ def _rewrite_query(
             _is_directive_followup = False
 
         history_lines = []
-        for msg in chat_history[-10:]:
+        _recent = chat_history[-10:]
+        _last_ai = max((i for i, m in enumerate(_recent) if isinstance(m, AIMessage)), default=-1)
+        for i, msg in enumerate(_recent):
             if isinstance(msg, HumanMessage):
                 history_lines.append(f"User: {msg.content}")
             elif isinstance(msg, AIMessage):
+                # The latest answer gets more room than older ones: "the
+                # first judgment you listed" sat at char 1487 of a long
+                # answer on prod (2026-12-07). Older answers stay at 1500;
+                # the case sheet carries their facts and judgments.
+                _cap = 4000 if i == _last_ai else 1500
                 if _is_directive_followup:
                     # Full prior draft — the rewriter needs to inline it verbatim
                     # so the drafting agent has the actual content to modify.
                     content = msg.content or ""
                 else:
-                    content = (msg.content[:1500] + "...") if msg.content and len(msg.content) > 1500 else (msg.content or "")
+                    content = (msg.content[:_cap] + "...") if msg.content and len(msg.content) > _cap else (msg.content or "")
                 history_lines.append(f"Assistant: {content}")
 
         chat_history_text = "\n".join(history_lines)
@@ -354,10 +435,14 @@ def _rewrite_query(
             prompt = ChatPromptTemplate.from_template(REWRITE_PROMPT)
             chain = prompt | llm
 
-            response = chain.invoke({"query": query, "chat_history_text": chat_history_text})
+            response = chain.invoke({
+                "query": query,
+                "chat_history_text": chat_history_text,
+                "case_sheet": case_sheet_text or "(empty)",
+            })
         from core.token_tracker import record as _record_tokens
         _record_tokens("Memory", "rewrite_query", response)
-        rewritten = response.text.strip()
+        rewritten, kind, matter = _parse_rewrite_output(response.text)
 
         # Empty output is the only thing we can't recover from. The previous
         # hardcoded length cap (1000 → bumped to 5000 → removed on 2026-06-30)
@@ -367,7 +452,7 @@ def _rewrite_query(
         # is the failure mode that actually matters.
         if not rewritten:
             log.debug("Rewrite result discarded — empty output")
-            return query
+            return RewriteResult(query, kind, matter, "empty")
 
         # Provenance check — every specific legal anchor (section number,
         # article number, named act) introduced by the rewrite MUST appear
@@ -375,21 +460,75 @@ def _rewrite_query(
         # rewrite invented a fact and would silently mis-route retrieval
         # to a wrong section/act. Heuristic: extract bare-token anchors
         # from the rewritten output and confirm presence in the corpus.
-        if not _rewrite_anchors_supported(query, rewritten, chat_history_text):
+        if not _rewrite_anchors_supported(query, rewritten,
+                                          chat_history_text + "\n" + (case_sheet_text or "")):
             log.warning(
                 "Rewrite introduced unsupported legal anchors; "
                 "falling back to original query",
                 original=query[:80], rewritten=rewritten[:120],
             )
-            return query
+            return RewriteResult(query, kind, matter, "discarded")
 
         log.info("Query rewritten",
-                 original=query[:60], rewritten=rewritten[:60])
-        return rewritten
+                 original=query[:60], rewritten=rewritten[:60], kind=kind or "-", matter=matter or "-")
+        return RewriteResult(rewritten, kind, matter,
+                             "rewritten" if rewritten != query else "unchanged")
 
     except Exception as e:
         log.error("Rewrite failed, using original query", error=short_err(e))
+        return RewriteResult(query, status="failed")
+
+
+def _rewrite_query(
+    query: str,
+    chat_history: list[Union[HumanMessage, AIMessage]],
+    previous_task: str = "",
+    previous_artifact_kind: str = "",
+    previous_artifact_content: str = "",
+    case_sheet_text: str = "",
+) -> str:
+    """The rewritten query only (the original on any failure). Kept for
+    callers that do not need the follow-up label; see `_rewrite_followup`."""
+    return _rewrite_followup(query, chat_history, previous_task, previous_artifact_kind,
+                             previous_artifact_content, case_sheet_text).query
+
+
+def _context_fallback_query(query: str, chat_history: list, case_sheet: dict | None,
+                            matter: str = "") -> str:
+    """The follow-up plus its context, for when the rewrite timed out, failed
+    or was discarded.
+
+    Before 2026-12-07 those cases sent the bare follow-up on: "Is the
+    complaint still within time?" reached the agents with no matter at all
+    and got a general essay on limitation (prod long-chain run A). The
+    previous question and the matter's facts now go with it, so the search
+    and the answer stay on the matter. Built in code - no model call, so it
+    cannot itself time out.
+    """
+    from core.case_sheet import facts_line
+    prev = ""
+    for msg in reversed(chat_history or []):
+        if isinstance(msg, HumanMessage) and (msg.content or "").strip() != "Previous summary:":
+            prev = msg.content or ""
+            break
+    # A draft edit's stored question carries the whole earlier draft after a
+    # '---' line, and an earlier fallback carries this same note; keep only
+    # the question itself.
+    prev = prev.split("\n\n---\n\n")[0].split("\n\n(This is a follow-up")[0].strip()
+    if len(prev) > 600:
+        prev = prev[:600].rsplit(" ", 1)[0] + " ..."
+    facts = facts_line(case_sheet, matter)
+    note = ["(This is a follow-up in an ongoing conversation."]
+    if prev:
+        note.append(f"Previous question: {prev}")
+    if facts:
+        note.append(f"Facts of the matter given earlier: {facts}")
+    if len(note) == 1:
         return query
+    return query.strip() + "\n\n" + "\n".join(note) + ")"
+
+
+
 
 
 # Regexes for the provenance check — bounded to the specific identifier
@@ -406,6 +545,30 @@ _PROVENANCE_ACT_ACRONYMS = (
     "ipc", "crpc", "iea", "bns", "bnss", "bsa", "ni act", "hama", "hma",
     "hsa", "cpc", "sra", "ibc", "cgst", "sgst", "igst",
 )
+# The full names an acronym stands for. A rewrite that shortens an Act the
+# history names in full ("NI Act" for "Negotiable Instruments Act") adds no
+# new anchor. Without this the check threw away correct rewrites: "Is the
+# complaint still within time?" was rewritten with "Section 138 NI Act" and
+# discarded 3 times out of 3 (replay of the prod long-chain thread,
+# 2026-12-07), because the history spelled the Act out.
+_PROVENANCE_ACT_FULL_NAMES = {
+    "ipc": ("indian penal code", "penal code"),
+    "crpc": ("code of criminal procedure", "criminal procedure code"),
+    "iea": ("indian evidence act", "evidence act"),
+    "bns": ("bharatiya nyaya sanhita",),
+    "bnss": ("bharatiya nagarik suraksha sanhita",),
+    "bsa": ("bharatiya sakshya adhiniyam",),
+    "ni act": ("negotiable instruments act", "negotiable instrument act"),
+    "hama": ("hindu adoptions and maintenance act", "hindu adoption and maintenance act"),
+    "hma": ("hindu marriage act",),
+    "hsa": ("hindu succession act",),
+    "cpc": ("code of civil procedure", "civil procedure code"),
+    "sra": ("specific relief act",),
+    "ibc": ("insolvency and bankruptcy code",),
+    "cgst": ("central goods and services tax",),
+    "sgst": ("state goods and services tax",),
+    "igst": ("integrated goods and services tax",),
+}
 
 
 def _rewrite_anchors_supported(
@@ -446,7 +609,9 @@ def _rewrite_anchors_supported(
     for acronym in _PROVENANCE_ACT_ACRONYMS:
         # Word-boundary check on the rewrite (avoid 'sra' matching 'sra' in 'asra')
         if re.search(r"\b" + re.escape(acronym) + r"\b", rewritten_lower):
-            if acronym not in corpus:
+            if acronym not in corpus and not any(
+                full in corpus for full in _PROVENANCE_ACT_FULL_NAMES.get(acronym, ())
+            ):
                 return False
 
     return True
@@ -621,13 +786,27 @@ async def memory_node(state: LegalAgentState) -> dict:
     prev_task = ""
     prev_artifact_kind = ""
     prev_artifact_content = ""
+    # Case sheet (core/case_sheet.py) and the rewriter's label for this turn.
+    # Always returned below - the checkpointer keeps state per thread, so a
+    # value left over from the previous turn must be overwritten.
+    case_sheet: dict | None = None
+    followup_kind = ""
+    followup_matter = ""
 
     if thread_id:
         progress("memory", "Loading conversation history...", step="history")
         log.debug("Loading chat history", thread_id=thread_id[:12])
+        # Let the previous turn's case-sheet update finish first (bounded;
+        # no wait when none is running) so this turn sees its facts.
+        from core.case_sheet import wait_for_pending_update
+        await wait_for_pending_update(thread_id)
         history_result = await _load_chat_history(thread_id)
         chat_history = history_result.chat_history
         summary_text = history_result.summary_text
+        from core.case_sheet import parse_sheet, has_content, format_sheet
+        _sheet = parse_sheet(history_result.case_sheet_json)
+        case_sheet = _sheet if has_content(_sheet) else None
+        case_sheet_text = format_sheet(case_sheet) if case_sheet else ""
         # Deserialise the previous turn's typed state. UserIntent is a Pydantic
         # BaseModel — the import happens lazily to avoid the state.py
         # import-cycle risk noted in core/state.py's LegalAgentState comments.
@@ -715,21 +894,47 @@ async def memory_node(state: LegalAgentState) -> dict:
             # Pass previous_task + previous_artifact_kind so the rewriter
             # can SKIP itself on short directive follow-ups after Drafting
             # — see PR 3b in _rewrite_query.
+            _rw_status = ""
             try:
                 if conversational:
+                    followup_kind = "chat"
                     raise _SkipRewrite
-                query = await asyncio.wait_for(
+                _rw = await asyncio.wait_for(
                     asyncio.to_thread(
-                        _rewrite_query, query, chat_history,
+                        _rewrite_followup, query, chat_history,
                         prev_task, prev_artifact_kind, prev_artifact_content,
+                        case_sheet_text,
                     ),
                     timeout=15,
                 )
+                query, followup_kind, followup_matter, _rw_status = (
+                    _rw.query, _rw.kind, _rw.matter, _rw.status)
             except _SkipRewrite:
                 pass
             except asyncio.TimeoutError:
+                _rw_status = "timeout"
                 log.warning("Rewrite timed out; using original query",
                             timeout_s=15, query=query[:80])
+            # Never send a follow-up on alone: when the rewrite timed out,
+            # failed or was thrown away, the previous question and the
+            # matter's facts go with it (see _context_fallback_query).
+            if _rw_status in ("timeout", "failed", "discarded", "empty") and turns > 0:
+                _fallback = _context_fallback_query(query, chat_history, case_sheet, followup_matter)
+                if _fallback != query:
+                    log.info("rewrite_context_fallback", reason=_rw_status,
+                             query=query[:80], added_chars=len(_fallback) - len(query))
+                    query = _fallback
+            # A new draft about the matter needs every fact the user gave, and
+            # the Drafting agent reads only this request (not the case sheet).
+            # Put back any fact the rewriter left out (core.case_sheet.
+            # draft_facts_note). Only when the rewriter named the matter, so
+            # a draft for a different client never gets this matter's facts.
+            if followup_kind == "draft" and followup_matter and case_sheet:
+                from core.case_sheet import draft_facts_note
+                _note, _n_missing = draft_facts_note(case_sheet, query, followup_matter)
+                if _note:
+                    log.info("draft_facts_appended", matter=followup_matter, facts=_n_missing)
+                    query = query + "\n\n" + _note
             if query != expand_abbreviations(original_query):
                 progress("memory", f"Expanded: {query[:60]}", substep=True, detail=query[:80], step="rewrite")
 
@@ -756,6 +961,12 @@ async def memory_node(state: LegalAgentState) -> dict:
         "previous_task": prev_task,
         "previous_artifact_kind": prev_artifact_kind,
         "previous_artifact_content": prev_artifact_content,
+        # Case sheet + the rewriter's label (core/case_sheet.py). Read by the
+        # planner (recall -> Conversation agent) and by every answering agent
+        # through core.case_sheet.conversation_context_block.
+        "case_sheet": case_sheet,
+        "followup_kind": followup_kind,
+        "followup_matter": followup_matter,
         # Turn-boundary reset for agent_results. Without this, the checkpointer
         # carries prior-turn results into the current turn and the synth layer
         # mixes stale content with fresh (Break #2, pipeline_investigation.md).

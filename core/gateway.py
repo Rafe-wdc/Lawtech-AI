@@ -1788,6 +1788,35 @@ async def _chat_request_events(
         yield f"data: {json.dumps({'type': 'done', 'agents_used': [], 'token_usage': _tracker.to_dict() if _tracker else {}, 'thread_id': thread_id, 'conversation_turn': 0, 'query_rewritten': False, 'effective_query': None, 'upload_failed': True})}\n\n"
         return
 
+    # Translate branch: when the turn asks to translate AND a document with
+    # text came through this turn, run the map-reduce translator instead of the
+    # agent graph (core/translate_runner.py). Deterministic detection, no model
+    # call. Runs inline or as a background run (the runner calls this same
+    # generator), and persists via chat_store so export/delivery are unchanged.
+    # Falls through to the normal pipeline when no attached document has text.
+    from core.translate_runner import (
+        detect_translate_request, pick_document, translate_events,
+    )
+    _target_lang = detect_translate_request(query)
+    if _target_lang and file_context_dict:
+        _doc = pick_document(file_context_dict)
+        if _doc is not None:
+            log.info("Routing turn to document translation",
+                     thread_id=thread_id[:12], target=_target_lang,
+                     doc=_doc[0][:60])
+            async for _tev in translate_events(
+                query=query,
+                thread_id=thread_id,
+                doc_name=_doc[0],
+                source_text=_doc[1],
+                target_language=_target_lang,
+                user_id=(user_id or "").strip() or None,
+                run_id=run_id,
+                preferred_language=preferred_language,
+            ):
+                yield _tev
+            return
+
     # Delegate the rest (integration + agent graph + persistence) to the
     # shared pipeline. Note that the pipeline emits its own thread_id event,
     # which is deduplicated by the frontend (same thread_id value).

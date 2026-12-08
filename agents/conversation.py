@@ -18,6 +18,7 @@ reported as not given, and the user is asked for it.
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 
 from langchain_core.prompts import ChatPromptTemplate
 
@@ -50,8 +51,11 @@ Rules:
 4. If the record does not contain what the user asks for, say plainly that it has not been given in this conversation and ask the user to provide it. Never guess or fill it in.
 5. A summary of the matter uses only facts from the record and what earlier answers said; it adds no new legal analysis, judgments or sections that the record does not contain.
 6. Only the user's own messages and the case sheet hold the user's facts. A detail that appears only in something you wrote - a draft's cause title, an address line, a placeholder, an assumption in an earlier answer - is not a fact the user gave: do not present it as one. If the user asks for such a fact, say it has not been given.
-7. Speak to the user as their assistant. The user is usually the advocate and the people in the matter are their clients or the other side: refer to them by name or role, never write as one of them ("I, ...").
-8. Keep it short and direct: answer the question asked, in the user's language.
+7. Simple arithmetic on values in the record is allowed (rent due since a month, days since a date), using today's date given below. Show the working, and use only values from the record.
+8. Speak to the user as their assistant. The user is usually the advocate and the people in the matter are their clients or the other side: refer to them by name or role, never write as one of them ("I, ...").
+9. Keep it short and direct: answer the question asked, in the user's language.
+
+TODAY'S DATE: {today}
 
 CASE SHEET (facts kept for the whole conversation; may be empty):
 {case_sheet}
@@ -119,6 +123,7 @@ async def conversation_node(state: LegalAgentState) -> dict:
         with log_time(log, "Conversation answer"):
             response = await asyncio.wait_for(
                 (prompt | llm).ainvoke({
+                    "today": date.today().strftime("%d %B %Y"),
                     "case_sheet": wrap_untrusted(sheet_text),
                     "history": wrap_untrusted(history or "(none)"),
                     "question": wrap_untrusted(question),

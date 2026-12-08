@@ -2301,6 +2301,20 @@ async def orchestrator_plan_node(state: LegalAgentState) -> dict:
         task = "Conversation"
         tasks_planned = ["Conversation"]
 
+    # A follow-up the rewriter marked as a legal question about the matter is
+    # not "non-legal". Eval 2026-12-08: "How much rent is pending as of today?"
+    # (rewritten "Calculate the total rent pending ... up to the present date")
+    # was classified "basic arithmetic rather than a legal task"; the
+    # Non_legal agent, without the matter or today's date, replied that June
+    # 2026 was in the future. Scenario answers questions on the user's matter.
+    # An unrelated question mid-chat is labelled new_matter, not legal.
+    if (state.get("followup_kind") == "legal" and task == "Non_legal"
+            and not state.get("conversational_followup")):
+        log.info("Legal follow-up classified non-legal - routing to Scenario",
+                 classifier_agents=tasks_planned)
+        task = "Scenario"
+        tasks_planned = ["Scenario"]
+
     # The tax-appellate fan-out guardrail was removed on 2026-07-25 along
     # with the _is_tax_appellate_query keyword detector it depended on.
     # Callers explicitly opt in to citation fanout via cite_appendix=true;

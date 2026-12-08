@@ -181,7 +181,8 @@ def test_surname_shared_with_a_different_private_party_is_not_the_case(monkeypat
 
 
 def test_absent_title_cited_by_later_judgments_is_researched_as_cited(monkeypatch):
-    es = _ES([], _BHASKARAN_HITS, [], ["DASHRATH RUPSINGH RATHOD VS STATE OF MAHARASHTRA"])
+    # calls: title, petitioner words, petitioner infix (glued initials), title infix, judgment text
+    es = _ES([], _BHASKARAN_HITS, [], [], ["DASHRATH RUPSINGH RATHOD VS STATE OF MAHARASHTRA"])
     monkeypatch.setattr("core.clients.get_es_client", lambda: es)
     assert sj._party_in_sci_index("K. Bhaskaran", "Sankaran Vaidhyan Balan") == ("cited", [])
     # the text check looks for the whole title, not the bare surname
@@ -659,3 +660,123 @@ def test_question_mark_is_not_part_of_the_name():
     assert sj._case_name_lookup("Which bench decided Korshi Virpar Shah v. State of Maharashtra?") == (
         "Korshi Virpar Shah", "State of Maharashtra")
     assert sj._respondent_key(sj._case_name_lookup("Who decided Arnesh Kumar v. State of Bihar?")[1]) == "bihar"
+
+
+# --- parties the index writes as acronyms or with glued initials (2026-12-08) -
+# 23 of 2,873 random judgments the index holds still got "not found" / "cited
+# only" when asked by their own names: "U O I", "C.B.I", "D.T.C.", "D D A",
+# "D.STEPHEN JOSEPH".
+
+@pytest.mark.parametrize("side,letters", [
+    ("D.T.C.", "dtc"), ("D.T.C. .", "dtc"), ("D D A", "dda"), ("M.C.D. and Ors", "mcd"), ("DTC", "dtc"),
+    ("the U.O.I.", "uoi"), ("Union of India", None), ("Ram", None), ("Delhi Transport Corporation", None),
+])
+def test_acronym_letters(side, letters):
+    assert sj._acronym(side) == letters
+
+
+@pytest.mark.parametrize("name", ["U O I", "U.O.I.", "UOI", "C.B.I", "CBI", "C. B. I."])
+def test_government_acronyms_in_every_spelling(name):
+    assert sj._GOVT_PARTY_RE.match(name)
+
+
+@pytest.mark.parametrize("name", ["C B Ibrahim", "U O Isaac", "Ubaid Khan"])
+def test_names_that_start_like_an_acronym_are_not_government(name):
+    assert not sj._GOVT_PARTY_RE.match(name)
+
+
+def test_cbi_typed_by_the_user_matches_c_b_i_in_the_index(monkeypatch):
+    es = _ES([], ["SUSHIL SURI VS C.B.I"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("Sushil Suri", "CBI") == (True, [])
+
+
+def test_acronym_respondent_matches_the_index_spelling(monkeypatch):
+    es = _ES([], ["M.P. MATHUR VS D.T.C. ."])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("M.P. Mathur", "DTC") == (True, [])
+
+
+def test_a_different_acronym_is_not_the_same_party(monkeypatch):
+    es = _ES([], ["M.P. MATHUR VS D.D.A."])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("M.P. Mathur", "DTC")[0] is not True
+
+
+def test_glued_initials_found_when_the_word_search_finds_namesakes(monkeypatch):
+    # word search: another Stephen Joseph; infix search: the record itself
+    es = _ES(["STEPHEN JOSEPH VS RAM KUMAR"], ["D.STEPHEN JOSEPH VS UNION OF INDIA"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("D.Stephen Joseph", "Union of India") == (True, [])
+
+
+def test_glued_search_needs_the_users_initials(monkeypatch):
+    es = _ES(["STEPHEN JOSEPH VS RAM KUMAR"], ["A.STEPHEN JOSEPH VS UNION OF INDIA"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("D. Stephen Joseph", "Union of India")[0] is not True
+
+
+def test_no_extra_infix_search_for_a_name_without_initials(monkeypatch):
+    # "Swapnil v. Siddharth Kapoor" (absent) passed when any "SWAPNIL ..." record
+    # turned up in a second, looser search.
+    es = _ES([], ["SWAPNIL VS STATE OF MAHARASHTRA"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("Swapnil", "Siddharth Kapoor")[0] is not True
+    # the only infix search is the pre-existing one on the whole title (two words)
+    infix = [b for b in es.bodies if "wildcard" in str(b)]
+    assert all(len(b["query"]["bool"]["filter"]) == 2 for b in infix)
+
+
+@pytest.mark.parametrize("pet,resp,key_side", [
+    ("SBI", "L. Kanniah", "SBI"), ("HUDA", "R.S. Banga", "HUDA"), ("A.P.S.R.T.C", "B.S. David Paul", "A.P.S.R.T.C"),
+])
+def test_acronym_petitioner_is_matched_by_the_named_party(pet, resp, key_side):
+    tokens, side, _key = sj._gate_parties(pet, resp)
+    assert side == key_side and tokens == sj._significant_party_tokens(resp)
+
+
+def test_acronym_petitioner_found(monkeypatch):
+    es = _ES([], ["H.U.D.A. VS R.S. BANGA"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("HUDA", "R.S. Banga") == (True, [])
+
+
+def test_initials_on_a_common_surname_against_the_government(monkeypatch):
+    es = _ES(["SHYAM SHARMA VS RAM LAL"], ["UNION OF INDIA VS M.C.SHARMA"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("Union of India", "M.C. Sharma") == (True, [])
+    should = es.bodies[1]["query"]["bool"]["should"]
+    assert should[0]["constant_score"]["filter"]["match"]["parties"]["query"] == "M.C. Sharma"
+    assert should[1]["constant_score"]["filter"]["match"]["parties"]["query"] == "m c sharma"
+    assert should[2]["constant_score"]["filter"]["bool"]["filter"][0]["wildcard"]["parties"]["value"] == "m*c*shar*"
+    assert should[0]["constant_score"]["boost"] > should[3]["constant_score"]["boost"]   # exact spellings first
+
+
+def test_initials_and_an_acronym_respondent(monkeypatch):
+    es = _ES([], ["MAHAVIR JAIN VS STATE OF M.P."], ["R L JAIN (D) BY LRS. VS D D A"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("R L Jain", "DDA") == (True, [])
+
+
+def test_acronym_with_a_company_suffix():
+    assert sj._acronym("C.M.C. Ltd") == "cmc" and sj._acronym("I.S.D.S. Private Limited") == "isds"
+
+
+def test_acronym_title_never_turns_into_not_found(monkeypatch):
+    # "C.M.C. Ltd v. Unit Trust of India": the word search on "Unit Trust" brings
+    # hundreds of other cases; an unconfirmed acronym title stays open (research).
+    es = _ES([], ["UNIT TRUST OF INDIA VS RAM LAL"] * 3, [], ["UNIT TRUST OF INDIA VS SHYAM LAL"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("C.M.C. Ltd", "Unit Trust of India") == (None, [])
+
+
+def test_acronym_title_does_not_pass_on_the_other_partys_words_alone(monkeypatch):
+    # "L.I.C v. Raj Devi" (absent): "KUNTI DEVI VS SOM RAJ" carries Raj and Devi
+    # on different sides; with nothing but "L.I.C" to check on the other side,
+    # that is not the title (2026-12-08 sweep).
+    es = _ES(["KUNTI DEVI VS SOM RAJ .", "CENTRAL GOVT. OF INDIA VS RAJ DEVI ALIAS RAJ KUMARI AND ANR."])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("L.I.C", "Raj Devi alias Raj Kumari and Anr") == (None, [])
+    es = _ES(["L.I.C. VS RAJ DEVI"])
+    monkeypatch.setattr("core.clients.get_es_client", lambda: es)
+    assert sj._party_in_sci_index("L.I.C", "Raj Devi") == (True, [])

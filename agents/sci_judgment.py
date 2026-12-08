@@ -170,8 +170,12 @@ _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 # gate for "State Bank of Mysore v. M.C. Krishnappa".
 _NOT_THE_STATE = (r"(?!\s+(?:bank|transport|electricity|road|warehousing|trading|industrial|financial"
                   r"|co-?operative|seeds|farming|mineral|marketing|housing|handloom|textile|agro|sugar|tea)\b)")
+# "UOI", "U.O.I.", "U O I"; "CBI", "C.B.I." - the index writes all of them, and
+# a user typing "CBI" was not matched to a record stored as "C.B.I".
+_GOVT_ACRONYMS = r"u\.?\s?o\.?\s?i|c\.?\s?b\.?\s?i"
 _GOVT_PARTY_RE = re.compile(r"(?i)^\s*(?:the\s+)?(?:hon'?ble\s+)?(?:state\b" + _NOT_THE_STATE
-                            + r"|union|govt|government|commissioner|collector|secretary|cbi|central bureau|u\.?o\.?i|high\s+court|registrar)\b")
+                            + r"|union|govt|government|commissioner|collector|secretary|central bureau|"
+                            + _GOVT_ACRONYMS + r"|high\s+court|registrar)\b")
 
 
 def _significant_party_tokens(name: str) -> list[str]:
@@ -316,8 +320,36 @@ def _other_party_is_government(parties: str, pet_tokens: list[str]) -> bool | No
     if other is None:
         return None
     return bool(_GOVT_PARTY_RE.match(other) or re.search(
-        r"(?i)\b(?:govt|government|state\b" + _NOT_THE_STATE + r"|union of india|u\.?o\.?i|cbi|central bureau|nct|high court|registrar)\b",
+        r"(?i)\b(?:govt|government|state\b" + _NOT_THE_STATE + r"|union of india|central bureau|nct|high court|registrar|"
+        + _GOVT_ACRONYMS + r")\b",
         other))
+
+
+def _other_side(parties: str, pet_tokens: list[str]) -> str | None:
+    """The side of an index `parties` string "A VS B" that is not the petitioner."""
+    sides = [x.strip() for x in re.split(r"\s+v(?:s?\.?|ersus)\s+", parties or "", maxsplit=1, flags=re.IGNORECASE)]
+    if len(sides) != 2:
+        return None
+    has = [all(t in side.lower() for t in pet_tokens) for side in sides]
+    return sides[1] if has[0] and not has[1] else sides[0] if has[1] else None
+
+
+_ACRONYM_FURNITURE_RE = re.compile(
+    r"(?i)^\s*the\s+|\s*(?:,|\band\b|&)\s*(?:\d+\s+)?(?:ors?|others?|anr|another)\.?\s*$"
+    r"|\s+(?:(?:pvt|private)\.?\s+)?(?:ltd|limited)\.?\s*$")
+
+
+def _acronym(side: str) -> str | None:
+    """The letters of a party written as an acronym ("D.T.C.", "D D A",
+    "M.C.D. and Ors", "DTC" -> "dtc"); None for a name ("Union of India",
+    "Ram")."""
+    s = _ACRONYM_FURNITURE_RE.sub("", (side or "").strip(" .,")).strip(" .,")
+    parts = [x for x in re.split(r"[.\s]+", s) if x]
+    if len(parts) >= 2 and all(len(x) == 1 and x.isalpha() for x in parts):
+        return "".join(parts).lower()
+    if len(parts) == 1 and 2 <= len(parts[0]) <= 6 and parts[0].isalpha() and parts[0].isupper():
+        return parts[0].lower()
+    return None
 
 
 def _same_private_party(other_side: str, respondent: str) -> bool:
@@ -391,7 +423,7 @@ def _parties_match_title(parties: str, pet_tokens: list[str], resp_key: str | No
         return has(resp_key)
     if resp_is_govt:
         return bool(re.search(r"(?i)\b(?:govt|government|state\b" + _NOT_THE_STATE
-                              + r"|union|u\.?o\.?i|cbi|nct|commissioner|collector|high court)\b", parties))
+                              + r"|union|nct|commissioner|collector|high court|" + _GOVT_ACRONYMS + r")\b", parties))
     return False
 
 
@@ -400,6 +432,12 @@ def _gate_parties(petitioner: str, respondent: str) -> tuple[list[str], str, str
     party when the petitioner is the State."""
     pet, resp = petitioner, respondent
     if _GOVT_PARTY_RE.match(pet or "") and not _GOVT_PARTY_RE.match(resp or ""):
+        pet, resp = resp, pet
+    elif (_acronym(pet) and _significant_party_tokens(resp)
+          and not _GOVT_PARTY_RE.match(resp or "") and not _acronym(resp)):
+        # "SBI v. L. Kanniah", "HUDA v. R.S. Banga": the index writes the body
+        # "S.B.I." / "H.U.D.A.", which no word search finds; key on the named
+        # party and match the acronym letter by letter.
         pet, resp = resp, pet
     return _significant_party_tokens(pet), resp, _respondent_key(resp)
 
@@ -484,6 +522,20 @@ def _hc_index_directive(found: dict) -> str:
 
 
 def _party_in_sci_index(petitioner: str, respondent: str) -> tuple[bool | str | None, list[str]]:
+    """The gate verdict (see _party_lookup). A title whose first party is an
+    acronym ("SBI v. L. Kanniah") is looked up by the other party; that
+    reading may only confirm the judgment. When it cannot, the gate stays
+    open (research runs), as it did before such titles were read at all: the
+    acronym's body ("Unit Trust of India") is a party to hundreds of
+    judgments, and "not found" / "cited only" on it would be a guess."""
+    verdict, related = _party_lookup(petitioner, respondent)
+    if verdict is not True and not _GOVT_PARTY_RE.match(petitioner or "") \
+            and _gate_parties(petitioner, respondent)[1] == petitioner and petitioner != respondent:
+        return None, []
+    return verdict, related
+
+
+def _party_lookup(petitioner: str, respondent: str) -> tuple[bool | str | None, list[str]]:
     """(present, related). present is True / False when the index can answer,
     "cited" when the title is not a judgment in the index but its name occurs
     in the text of other judgments, None when the index cannot answer (fail
@@ -544,17 +596,79 @@ def _party_in_sci_index(petitioner: str, respondent: str) -> tuple[bool | str | 
 
         if resp_key and _hits(pet_tokens + [resp_key], 1):
             return True, []
-        hits = _hits(pet_tokens, 10) or _glued(pet_tokens, 10)
         related = []
-        for h in hits:
-            src = h.get("_source", {})
-            parties = (src.get("parties") or "").strip()
-            kind = _other_party_is_government(parties, pet_tokens)
-            if kind is None or (kind == resp_is_govt and (kind or _same_private_party(parties, resp))):
-                return True, []                                 # same title, variant spelling
-            if len(related) < 3:
-                tail = ", ".join(x for x in (src.get("case_no"), src.get("judgment_date")) if x)
-                related.append(parties + (f" ({tail})" if tail else ""))
+        resp_acronym = _acronym(resp)
+        # A respondent that is only an acronym ("L.I.C") gives no word to
+        # check, so a hit whose sides cannot be told apart ("KUNTI DEVI VS
+        # SOM RAJ" for "L.I.C v. Raj Devi") must not pass on the petitioner's
+        # words alone; only the acronym itself can confirm it.
+        acronym_only = bool(resp_acronym and not resp_key and not resp_is_govt)
+
+        def _same_title(hit_list) -> bool:
+            for h in hit_list:
+                src = h.get("_source", {})
+                parties = (src.get("parties") or "").strip()
+                kind = _other_party_is_government(parties, pet_tokens)
+                if (kind is None and not acronym_only) or (
+                        kind is not None and kind == resp_is_govt and (kind or _same_private_party(parties, resp))):
+                    return True                                 # same title, variant spelling
+                # "M.P. MATHUR VS D.T.C." asked as "M.P. Mathur v. DTC"
+                if resp_acronym and _acronym(_other_side(parties, pet_tokens) or "") == resp_acronym:
+                    return True
+                if len(related) < 3:
+                    tail = ", ".join(x for x in (src.get("case_no"), src.get("judgment_date")) if x)
+                    related.append(parties + (f" ({tail})" if tail else ""))
+            return False
+
+        hits = _hits(pet_tokens, 10)
+        if _same_title(hits):
+            return True, []
+        if not hits:
+            hits = _glued(pet_tokens, 10)
+            if _same_title(hits):
+                return True, []
+        # "D.STEPHEN JOSEPH VS UNION OF INDIA": the index glues initials to the
+        # name, so the word search finds nobody or only other people called
+        # Stephen Joseph. A hit of the initials search counts only when it names
+        # both sides AND carries the user's initials (a looser check passed 17%
+        # more absent titles, 2026-12-08 sweep).
+        pet_name = petitioner if resp == respondent else respondent
+        initials = [i.lower() for i in re.findall(r"(?<![A-Za-z])([A-Za-z])(?=[.\s])", pet_name or "")]
+        if initials:
+            # One search, three spellings of "M.C. Sharma" in `parties`:
+            # "M C SHARMA" (words), "M.C.SHARMA" (one glued word),
+            # "...SHARMA" anywhere. Common surnames bring dozens of
+            # namesakes, so the initials are part of the search.
+            seen = {(h.get("_source") or {}).get("parties") for h in hits}
+            wild = lambda v: {"wildcard": {"parties": {"value": v}}}  # noqa: E731
+            cand = es.search(index=index, body={
+                "size": 20, "_source": ["parties", "judgment_date", "case_no"],
+                # The exact spellings rank first; the bare surname matches
+                # thousands of records that would otherwise tie with them.
+                # The index stems words ("RIYAS" is stored as "riya"): the
+                # name as typed goes through the same analyzer, and the
+                # infix patterns use four letters.
+                "query": {"bool": {"should": [
+                    {"constant_score": {"boost": 4, "filter": {
+                        "match": {"parties": {"query": pet_name, "operator": "and"}}}}},
+                    {"constant_score": {"boost": 4, "filter": {
+                        "match": {"parties": {"query": " ".join(initials + pet_tokens), "operator": "and"}}}}},
+                    {"constant_score": {"boost": 4, "filter": {"bool": {"filter": [
+                        wild("*".join(initials) + "*" + pet_tokens[0][:4] + "*")]
+                        + [wild(f"*{t[:4]}*") for t in pet_tokens[1:]]}}}},
+                    {"constant_score": {"boost": 1, "filter": {"bool": {"filter": [
+                        wild(f"*{t[:5]}*") for t in pet_tokens]}}}},
+                ], "minimum_should_match": 1}},
+            }, request_timeout=15)["hits"]["hits"]
+            for h in cand:
+                parties = (h.get("_source") or {}).get("parties") or ""
+                if parties in seen:
+                    continue
+                side = (_other_side(parties, [resp_key]) if resp_key else None) or parties
+                names_both = _parties_match_title(parties, pet_tokens, resp_key, resp_is_govt) or bool(
+                    resp_acronym and _acronym(_other_side(parties, pet_tokens) or "") == resp_acronym)
+                if names_both and all(re.search(rf"(?<![a-z]){i}[.\s]", side.lower()) for i in initials):
+                    return True, []
         if resp_key and _glued(pet_tokens + [resp_key], 1):
             return True, []
         # The title is not a judgment in the index. If later judgments cite it

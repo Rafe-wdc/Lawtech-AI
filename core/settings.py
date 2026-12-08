@@ -296,6 +296,11 @@ CHAT_HISTORY_DB_PATH = os.getenv(
     "CHAT_HISTORY_DB_PATH",
     str(_PROJECT_ROOT / "data" / "chat_history.db"),
 )
+# --- Judgment facts table (judge persona), when POSTGRES_URL is not set ---
+JUDGMENT_FACTS_DB_PATH = os.getenv(
+    "JUDGMENT_FACTS_DB_PATH",
+    str(_PROJECT_ROOT / "data" / "judgment_facts.db"),
+)
 # --- AWS S3 ---
 S3_BUCKET = os.getenv("S3_BUCKET", "lawttorney")
 S3_REGION = os.getenv("S3_REGION", "ap-south-1")

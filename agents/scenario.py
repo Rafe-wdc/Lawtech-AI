@@ -95,6 +95,11 @@ async def scenario_node(state: LegalAgentState) -> dict:
                 system_prompt = system_prompt + "\n\n" + _file_prefix
                 log.info("Scenario: uploaded file context injected",
                          prefix_len=len(_file_prefix))
+            # Case sheet: the user's matter facts from earlier turns (core/case_sheet.py).
+            from core.case_sheet import conversation_context_block as _conv_block
+            _conv = _conv_block(state)
+            if _conv:
+                system_prompt = system_prompt + "\n\n" + _conv
             template = ChatPromptTemplate.from_messages([
                 ("system", system_prompt),
                 MessagesPlaceholder("chat_history", optional=True),

@@ -2297,6 +2297,21 @@ async def orchestrator_plan_node(state: LegalAgentState) -> dict:
             )
             tasks_planned = _stripped
 
+    # Questions about the conversation itself ("what was the cheque number
+    # again?", "summarise the matter for my client") are answered from the
+    # thread by the Conversation agent, with no legal search. The memory
+    # node's rewriter labels them `recall` (it sees the chat and the case
+    # sheet; the classifier sees only the rewritten query). Before this they
+    # went to Document - with no file attached - or Legislation, which
+    # answered "not contained in the available record" 4/4 on prod
+    # (2026-12-07). Applied last so no later rule re-adds a search agent.
+    if (state.get("followup_kind") == "recall"
+            and not state.get("conversational_followup")):
+        log.info("Recall follow-up - routing to the Conversation agent",
+                 classifier_task=task, classifier_agents=tasks_planned)
+        task = "Conversation"
+        tasks_planned = ["Conversation"]
+
     # The tax-appellate fan-out guardrail was removed on 2026-07-25 along
     # with the _is_tax_appellate_query keyword detector it depended on.
     # Callers explicitly opt in to citation fanout via cite_appendix=true;

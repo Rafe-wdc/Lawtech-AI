@@ -93,6 +93,27 @@ def _fire_and_forget(coro) -> asyncio.Task:
     return task
 
 
+def _queue_case_sheet_update(i: "ChatRunnerInputs", turn: int, response: str) -> None:
+    """Fold this turn's facts into the thread's case sheet (core/case_sheet.py).
+
+    Fire-and-forget - the answer is already delivered and the next turn reads
+    whatever has been saved by then. The user's OWN words go in (i.query), not
+    the rewritten query that save_turn stores. Called at every place this
+    pipeline saves a turn: a turn saved without it (the partial-edit path did,
+    eval 2026-12-08) is only caught up at the next turn's update, so a
+    correction made in a draft edit ("Correction: received on 2 July, not
+    30 June") was missing from the sheet one turn later.
+    """
+    if not (turn and response):
+        return
+    from core.case_sheet import file_text_for_sheet, sheet_updates_enabled, update_case_sheet
+    if sheet_updates_enabled():
+        _fire_and_forget(update_case_sheet(
+            i.thread_id, turn, i.query, response,
+            file_text=file_text_for_sheet(i.file_context),
+        ))
+
+
 def _sse(event: dict) -> str:
     return f"data: {json.dumps(event)}\n\n"
 
@@ -443,6 +464,7 @@ async def run_chat_pipeline(
             except Exception as e:
                 log.error("Failed to save cached turn to chat history",
                           endpoint=i.endpoint_name, error=str(e))
+            _queue_case_sheet_update(i, cached_turn, cached.response)
 
             # Observability: record request in the same log as live paths,
             # tagged with fallback_used=False so operators can distinguish
@@ -536,6 +558,7 @@ async def run_chat_pipeline(
             except Exception as e:
                 log.error("Failed to save chat history (partial edit)",
                           endpoint=i.endpoint_name, error=str(e))
+            _queue_case_sheet_update(i, _edit_turn, _edit["markdown"])
             _edit_ms = (time.perf_counter() - start) * 1000
             _edit_usage = _tk.to_dict(include_calls=True) if _tk else {}
             _fire_and_forget(chat_store.log_request(
@@ -620,6 +643,7 @@ async def run_chat_pipeline(
     all_source_metadata: list[dict] = []
     effective_query = i.query
     query_rewritten = False
+    followup_kind_stream = ""
 
     # Bug 3 fix (2026-09-09): the token stream and the terminal `response`
     # event MUST render to the same text. `StreamingHtmlFilter` applies the
@@ -777,6 +801,9 @@ async def run_chat_pipeline(
 
                     if node_name == "memory" and "user_language" in update:
                         user_language_stream = update.get("user_language", "en") or "en"
+
+                    if node_name == "memory" and "followup_kind" in update:
+                        followup_kind_stream = update.get("followup_kind") or ""
 
                     if "final_response" in update and update["final_response"]:
                         final_response = update["final_response"]
@@ -972,6 +999,9 @@ async def run_chat_pipeline(
             log.error("Failed to save chat history",
                       endpoint=i.endpoint_name, error=str(e))
 
+    if not turn_is_blocked:
+        _queue_case_sheet_update(i, conversation_turn, final_response)
+
     # Compute token usage NOW so it's available for both the cache write
     # and the done event below. Previously this assignment lived AFTER the
     # cache-set block, which crashed every streaming first-turn request
@@ -1037,6 +1067,10 @@ async def run_chat_pipeline(
         "conversation_turn": conversation_turn,
         "query_rewritten": query_rewritten,
         "effective_query": effective_query if query_rewritten else None,
+        # The rewriter's label for a follow-up (recall, legal, judgment,
+        # draft, draft_edit, document, new_matter, chat); "" on a first turn
+        # or when not labelled. Additive - for logs and eval scripts.
+        "followup_kind": followup_kind_stream,
     }
     _audit_status = get_audit_status()
     if _audit_status:

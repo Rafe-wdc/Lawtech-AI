@@ -119,6 +119,11 @@ async def gst_judgment_node(state: LegalAgentState) -> dict:
             _gst_system_prompt = _gst_system_prompt + "\n\n" + _file_prefix
             log.info("GST_Judgment: uploaded file context injected",
                      prefix_len=len(_file_prefix))
+        # Case sheet: the user's matter facts from earlier turns (core/case_sheet.py).
+        from core.case_sheet import conversation_context_block as _conv_block
+        _conv = _conv_block(state)
+        if _conv:
+            _gst_system_prompt = _gst_system_prompt + "\n\n" + _conv
         agent = create_react_agent(
             llm,
             tools,

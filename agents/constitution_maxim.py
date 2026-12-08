@@ -348,6 +348,9 @@ async def constitution_node(state: LegalAgentState) -> dict:
     from core.state import FileContextData as _FileContextData
     from core.file_context import format_file_context_prefix as _fmt_files
     _file_prefix = _fmt_files(_FileContextData.from_state(state))
+    # Case sheet: the user's matter facts from earlier turns (core/case_sheet.py).
+    from core.case_sheet import conversation_context_block as _conv_block
+    _file_prefix = "\n\n".join(p for p in (_file_prefix, _conv_block(state)) if p)
     try:
         result = await _handle_constitution_or_maxim("Constitution", gen_query, chat_history,
                                                       user_language, state.get("user_intent"),
@@ -388,6 +391,9 @@ async def maxim_node(state: LegalAgentState) -> dict:
     from core.state import FileContextData as _FileContextData
     from core.file_context import format_file_context_prefix as _fmt_files
     _file_prefix = _fmt_files(_FileContextData.from_state(state))
+    # Case sheet: the user's matter facts from earlier turns (core/case_sheet.py).
+    from core.case_sheet import conversation_context_block as _conv_block
+    _file_prefix = "\n\n".join(p for p in (_file_prefix, _conv_block(state)) if p)
     try:
         result = await _handle_constitution_or_maxim("Maxim", gen_query, chat_history,
                                                       user_language, state.get("user_intent"),
@@ -425,6 +431,9 @@ async def legal_concepts_node(state: LegalAgentState) -> dict:
     from core.state import FileContextData as _FileContextData
     from core.file_context import format_file_context_prefix as _fmt_files
     _file_prefix = _fmt_files(_FileContextData.from_state(state))
+    # Case sheet: the user's matter facts from earlier turns (core/case_sheet.py).
+    from core.case_sheet import conversation_context_block as _conv_block
+    _file_prefix = "\n\n".join(p for p in (_file_prefix, _conv_block(state)) if p)
     try:
         result = await _handle_legal_concepts(gen_query, chat_history, user_language,
                                               state.get("user_intent"),

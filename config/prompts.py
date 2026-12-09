@@ -2720,6 +2720,105 @@ def _insert_after(prompt: str, anchor: str, addition: str) -> str:
     return prompt.replace(anchor, anchor + addition)
 
 
+# --- Paragraph openings: "That" for averments, "Because" for grounds ---
+# 2026-12-09. A lawyer's Section 138 complaint came back without the
+# "1. That the Complainant ..." paragraphs a filed complaint carries; nothing
+# set the convention, so each section writer picked its own style. Scope
+# settled with the user: complaints, plaints, petitions, appeals,
+# applications, written statements, replies / counter-affidavits and
+# affidavits; grounds open with "Because"; notices keep the template's style;
+# the user's own draft or requested style comes first. English and Hindi
+# only: Marathi, Gujarati and the other languages keep their existing style,
+# and in the eval a Marathi draft still picked up "हे की" / "या कारणास्तव की"
+# with the rule in its prompt (1 of 3) although the rule told it not to, so
+# for those languages the writers get the prompt without the rule
+# (`paragraph_openers_for_language`), i.e. the earlier prompt byte for byte.
+PARAGRAPH_OPENER_LANGUAGES = frozenset({"en", "hi"})
+_PARAGRAPH_OPENERS_RULE_SINGLE_PASS = """
+   PARAGRAPH OPENINGS: "THAT" FOR AVERMENTS, "BECAUSE" FOR GROUNDS. In a
+   complaint (criminal or civil), a plaint, a petition (writ, Article
+   226 / 227, quashing, revision and the like), a memo of appeal, an
+   application (bail, anticipatory bail, maintenance, interim relief and
+   the like), a written statement, a reply, rejoinder or
+   counter-affidavit, or an affidavit, begin every numbered paragraph of
+   the body — facts, preliminary objections, para-wise reply,
+   submissions, the averments of an affidavit — with "That": "1. That
+   the Complainant is a resident of [Place] and carries on business as
+   ...", "2. That the Accused approached the Complainant in [Month,
+   Year] and ...". In a GROUNDS section begin every ground with
+   "Because" instead, and keep each ground numbered as before: "14.
+   Because the impugned order is contrary to the settled principles of
+   law ...", "15. Because the learned Court failed to consider the
+   material on record ...". "Because" belongs only under the GROUNDS
+   heading of a petition, appeal or application. Legal submissions
+   inside a complaint, plaint or written statement are averments and
+   begin with "That". Never use "Because" for facts, objections,
+   replies, headings or the prayer.
+   - The opener changes only the first word. An affidavit stays in the
+     first person, as the deponent speaks: "1. That I am the Complainant
+     in the above case and am well conversant with its facts ...", "2.
+     That the Accused approached me on [Date] ...". A pleading keeps the
+     party labels its cause title set.
+   - The opener is in the language of the document. Hindi: "यह कि"
+     where English has "That" and "क्योंकि" where English has "Because"
+     ("1. यह कि प्रार्थी इस माननीय न्यायालय के क्षेत्राधिकार में निवास
+     करता है।", "क्योंकि प्रार्थी को झूठा फंसाया गया है ...") — never
+     the English word "That" or "Because" inside a Hindi document. After
+     the opener write natural legal Hindi; never translate an English
+     sentence word for word.
+   - Any other language (Marathi, Gujarati, Bengali, Tamil and the
+     rest): this rule does not apply. Add no opener — neither "That" /
+     "Because" nor a translation of them — unless the user's own draft or
+     template uses one.
+   - Not covered: a legal notice, a letter, a deed, an agreement and any
+     other document outside the list above follows the REFERENCE DRAFT's
+     style. Inside a covered document the opener does not go on the cause
+     title, headings, the opening line ("MOST RESPECTFULLY SHOWETH:"),
+     sub-points under a paragraph, the prayer clauses, the verification
+     or the signature block.
+   - THE USER'S OWN STYLE COMES FIRST. When the user has supplied their
+     own draft or template of the document being prepared, or asked for a
+     style ("Bombay High Court format", "begin each paragraph with 'The
+     Applicant submits that'"), follow that style instead of this
+     default. A document the user is answering or relies on as evidence
+     (the other side's plaint or notice, an FIR, an agreement) does not
+     set the style, and neither does the REFERENCE DRAFT, which is a
+     sample from our collection.
+   - The opener is a filing convention, not the stock filler Rule 7
+     forbids, and Rule 7 still applies after it: "That the Accused issued
+     ...", never "That it is humbly submitted that the Accused issued
+     ...".
+"""
+_PARAGRAPH_OPENERS_RULE_SECTIONWISE = """   - PARAGRAPH OPENINGS: "THAT" FOR AVERMENTS, "BECAUSE" FOR GROUNDS. In a complaint (criminal or civil), a plaint, a petition (writ, Article 226 / 227, quashing, revision and the like), a memo of appeal, an application (bail, anticipatory bail, maintenance, interim relief and the like), a written statement, a reply, rejoinder or counter-affidavit, or an affidavit, begin every numbered paragraph of the body — facts, preliminary objections, para-wise reply, submissions, the averments of an affidavit — with "That": "1. That the Complainant is a resident of [Place] and carries on business as ...", "2. That the Accused approached the Complainant in [Month, Year] and ...". In a GROUNDS section begin every ground with "Because" instead, and keep each ground numbered as before: "14. Because the impugned order is contrary to the settled principles of law ...", "15. Because the learned Court failed to consider the material on record ...". "Because" belongs only under the GROUNDS heading of a petition, appeal or application. Legal submissions inside a complaint, plaint or written statement are averments and begin with "That". Never use "Because" for facts, objections, replies, headings or the prayer.
+     - The opener changes only the first word. An affidavit stays in the first person, as the deponent speaks: "1. That I am the Complainant in the above case and am well conversant with its facts ...", "2. That the Accused approached me on [Date] ...". A pleading keeps the party labels its cause title set.
+     - The opener is in the language of the document. Hindi: "यह कि" where English has "That" and "क्योंकि" where English has "Because" ("1. यह कि प्रार्थी इस माननीय न्यायालय के क्षेत्राधिकार में निवास करता है।", "क्योंकि प्रार्थी को झूठा फंसाया गया है ...") — never the English word "That" or "Because" inside a Hindi document. After the opener write natural legal Hindi; never translate an English sentence word for word.
+     - Any other language (Marathi, Gujarati, Bengali, Tamil and the rest): this rule does not apply. Add no opener — neither "That" / "Because" nor a translation of them — unless the user's own draft or template uses one.
+     - Not covered: a legal notice, a letter, a deed, an agreement and any other document outside the list above follows the REFERENCE DRAFT's style. Inside a covered document the opener does not go on the cause title, headings, the opening line ("MOST RESPECTFULLY SHOWETH:"), sub-points under a paragraph, the prayer clauses, the verification or the signature block.
+     - THE USER'S OWN STYLE COMES FIRST. When the user has supplied their own draft or template of the document being prepared, or asked for a style ("Bombay High Court format", "begin each paragraph with 'The Applicant submits that'"), follow that style instead of this default. A document the user is answering or relies on as evidence (the other side's plaint or notice, an FIR, an agreement) does not set the style, and neither does the REFERENCE DRAFT, which is a sample from our collection.
+     - The opener is a filing convention, not the stock filler Rule 7 forbids, and Rule 7 still applies after it: "That the Accused issued ...", never "That it is humbly submitted that the Accused issued ...".
+"""
+DRAFTING_SYSTEM_PROMPT = _insert_after(
+    DRAFTING_SYSTEM_PROMPT,
+    "   is unnumbered single declaratory paragraph) — do NOT continue the body\n"
+    "   counter into them.\n",
+    _PARAGRAPH_OPENERS_RULE_SINGLE_PASS)
+DRAFTING_SECTION_PAIR_PROMPT = _insert_after(
+    DRAFTING_SECTION_PAIR_PROMPT,
+    "   - Schedule / List of Documents: own local numbering, restarting at 1.\n",
+    _PARAGRAPH_OPENERS_RULE_SECTIONWISE)
+
+
+def paragraph_openers_for_language(prompt: str, language: str | None) -> str:
+    """Leave the paragraph-openers rule out for languages other than English
+    and Hindi (their drafts keep the style they had before the rule).
+    An empty or missing language is treated as English."""
+    if (language or "en").strip().lower() in PARAGRAPH_OPENER_LANGUAGES:
+        return prompt
+    for rule in (_PARAGRAPH_OPENERS_RULE_SINGLE_PASS, _PARAGRAPH_OPENERS_RULE_SECTIONWISE):
+        prompt = prompt.replace(rule, "", 1)
+    return prompt
+
+
 DRAFTING_SYSTEM_PROMPT_LABOUR_CODES = _insert_after(
     _insert_after(DRAFTING_SYSTEM_PROMPT,
                   "     name the BNSS provision and add the CrPC counterpart in brackets.\n",

@@ -12,6 +12,11 @@ Scoring, per field:
 - accuracy is reported with its Wilson 95% range and checked against the
   bar: 95% for outcome and posture, 90% for the other fields;
 - relief_sought is free text: answers are counted, not scored by code.
+
+Repeat runs (score_runs, at the end): evaluation output of several runs of
+one model on the same orders, never stored in judgment_facts. Per model and
+field: agreement (every run gave the same answer) and the accuracy of the
+majority answer against the key.
 """
 
 from __future__ import annotations
@@ -457,4 +462,195 @@ def format_report(scores: dict[str, FieldScore], extractor_version: str, n_rows:
     lines.append("")
     lines.append("Not counted: \"can't tell\" answers, unanswered cells, records with no stored row. "
                  "A stored null (quote not found) counts as wrong.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Repeat runs (evaluation only; never stored in judgment_facts)
+# ---------------------------------------------------------------------------
+#
+# The model is run several times on the same orders (scripts/bail_form_extract.py
+# --runs N). Gemini 3.x ignores temperature, so its answers can change from run
+# to run. Per model and field this reports:
+#   agreement  share of orders where ALL runs gave the same answer;
+#   accuracy   the MAJORITY answer (given by more than half the runs) against
+#              the answer key. An order with no majority counts as wrong.
+# The runs file is JSON lines, one per order per run:
+#   {"index_key", "record_id", "opinion_no", "model_version", "extractor_version",
+#    "run", "answers": {field: answer}}
+
+DEFAULT_MIN_AGREEMENT = 0.90
+_LIST_SEP = re.compile(r"\s*;\s*")
+_WORDS = re.compile(r"[a-z][a-z _\-']*")
+
+
+def canonical_answer(v: Any) -> str:
+    """One spelling per answer, for comparing runs: case, spaces and "_"/"-"
+    in answer words, the order of ";"-separated items, and 52 vs 52.0."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return "; ".join(sorted({canonical_answer(x) for x in v} - {""}))
+    s = re.sub(r"\s+", " ", str(v)).strip().lower()
+    if ";" in s:
+        return "; ".join(sorted({canonical_answer(p) for p in _LIST_SEP.split(s)} - {""}))
+    if _WORDS.fullmatch(s):
+        return re.sub(r"[ \-]+", "_", s)
+    try:
+        n = float(s)
+    except ValueError:
+        return s
+    return str(int(n)) if n.is_integer() else str(n)
+
+
+def majority_answer(answers: list[Any]) -> Any | None:
+    """The answer more than half the runs gave (as one run spelled it), else None."""
+    counts: dict[str, list] = {}
+    for a in answers:
+        counts.setdefault(canonical_answer(a), []).append(a)
+    best = max(counts.values(), key=len) if counts else []
+    return best[0] if len(best) * 2 > len(answers) else None
+
+
+def _key_readable(name: str, key_answer: Any) -> bool:
+    if name not in KIND or KIND[name] in ("text", "list"):
+        return True
+    try:
+        if KIND[name] == "date":
+            parse_date(key_answer)
+        else:
+            normalize_value(name, key_answer)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def key_matches(name: str, key_answer: Any, run_answer: Any) -> bool:
+    """Does a run's answer agree with the answer key? Facts-table fields are
+    compared as score() compares them; other fields by canonical_answer. An
+    answer the field does not allow is wrong."""
+    if name in KIND:
+        try:
+            return answers_match(name, key_answer, run_answer)
+        except (ValueError, TypeError):
+            return False
+    return canonical_answer(key_answer) == canonical_answer(run_answer)
+
+
+@dataclass
+class RunFieldScore:
+    model: str
+    field: str
+    orders: int = 0               # orders with at least two runs
+    agreed: int = 0               # ... where every run gave the same answer
+    no_majority: int = 0          # ... where no answer had more than half the runs
+    compared: int = 0             # orders with a usable key answer
+    matched: int = 0              # ... where the majority answer matches it
+    cant_tell: int = 0
+    bad_key: int = 0              # key answer not readable for this field
+    disagreements: list[tuple] = field(default_factory=list)   # (record_id, [answers by run])
+
+    @property
+    def agreement(self) -> float | None:
+        return self.agreed / self.orders if self.orders else None
+
+    @property
+    def accuracy(self) -> float | None:
+        return self.matched / self.compared if self.compared else None
+
+    def as_dict(self) -> dict:
+        lo, hi = wilson(self.matched, self.compared)
+        return {"model": self.model, "field": self.field, "orders": self.orders, "agreed": self.agreed,
+                "agreement": self.agreement, "no_majority": self.no_majority, "compared": self.compared,
+                "matched": self.matched, "accuracy": self.accuracy, "range95": [round(lo, 4), round(hi, 4)],
+                "cant_tell": self.cant_tell, "bad_key": self.bad_key,
+                "disagreements": [[r, list(a)] for r, a in self.disagreements[:20]]}
+
+
+def load_runs(paths: Iterable[str]) -> list[dict]:
+    import json
+    out = []
+    for p in paths:
+        with open(p, encoding="utf-8") as fh:
+            out += [json.loads(line) for line in fh if line.strip()]
+    return out
+
+
+def score_runs(runs: list[dict], key_rows: list[dict] | None = None) -> dict[str, dict[str, RunFieldScore]]:
+    """{model label: {field: RunFieldScore}}. A model label is
+    "<model_version> / <extractor_version>"; two extractor versions of one
+    model are scored apart. key_rows are read_label_sheet() rows (or dicts of
+    the same shape); fields the key does not have are scored for agreement only."""
+    grouped: dict[str, dict[tuple, dict[int, dict]]] = {}
+    fields: dict[str, list[str]] = {}
+    for r in runs:
+        label = f"{r.get('model_version') or '(no model)'} / {r.get('extractor_version') or '-'}"
+        key = (str(r["index_key"]), str(r["record_id"]), int(r.get("opinion_no") or 1))
+        by_run = grouped.setdefault(label, {}).setdefault(key, {})
+        run = int(r["run"])
+        if run in by_run:
+            raise ValueError(f"{label}: run {run} of {key[1]} appears twice")
+        by_run[run] = r.get("answers") or {}
+        seen = fields.setdefault(label, [])
+        seen += [f for f in by_run[run] if f not in seen]
+    key_by = {row["key"]: row for row in (key_rows or [])}
+    out: dict[str, dict[str, RunFieldScore]] = {}
+    for label, orders in grouped.items():
+        scores = {f: RunFieldScore(label, f) for f in fields[label]}
+        for key, by_run in sorted(orders.items()):
+            answers_by_field = {f: [by_run[k].get(f) for k in sorted(by_run)] for f in scores}
+            krow = key_by.get(key)
+            for f, s in scores.items():
+                answers = answers_by_field[f]
+                if len(answers) >= 2:
+                    s.orders += 1
+                    if len({canonical_answer(a) for a in answers}) == 1:
+                        s.agreed += 1
+                    else:
+                        s.disagreements.append((key[1], answers))
+                maj = majority_answer(answers)
+                if maj is None and len(answers) >= 2:
+                    s.no_majority += 1
+                if krow is None or f not in krow or _blank(krow[f]):
+                    continue
+                if is_cant_tell(krow[f]):
+                    s.cant_tell += 1
+                    continue
+                if not _key_readable(f, krow[f]):
+                    s.bad_key += 1
+                    continue
+                s.compared += 1
+                if maj is not None and key_matches(f, krow[f], maj):
+                    s.matched += 1
+        out[label] = scores
+    return out
+
+
+def low_agreement(scores: dict[str, dict[str, RunFieldScore]],
+                  min_agreement: float = DEFAULT_MIN_AGREEMENT) -> dict[str, list[str]]:
+    return {label: [f for f, s in by_field.items() if s.agreement is not None and s.agreement < min_agreement]
+            for label, by_field in scores.items()}
+
+
+def format_runs_report(scores: dict[str, dict[str, RunFieldScore]],
+                       min_agreement: float = DEFAULT_MIN_AGREEMENT) -> str:
+    lines = []
+    for label, by_field in scores.items():
+        lines += [f"Repeat runs: {label}", "",
+                  f"{'field':24s} {'orders':>6s} {'all runs agree':>15s} {'no majority':>12s} "
+                  f"{'key n':>6s} {'accuracy (majority)':>20s} {'95% range':>14s}"]
+        for f, s in by_field.items():
+            agr = f"{s.agreed}/{s.orders} {s.agreement:5.0%}" if s.orders else "-"
+            if s.compared:
+                lo, hi = wilson(s.matched, s.compared)
+                acc, rng = f"{s.matched}/{s.compared} {s.accuracy:5.0%}", f"{lo:6.1%}-{hi:6.1%}"
+            else:
+                acc, rng = "no key", ""
+            lines.append(f"{f:24s} {s.orders:6d} {agr:>15s} {s.no_majority:12d} {s.compared:6d} {acc:>20s} {rng:>14s}")
+        low = low_agreement({label: by_field}, min_agreement)[label]
+        lines += ["", f"Agreement below {min_agreement:.0%}: " + (", ".join(low) if low else "none"), ""]
+    lines.append("Agreement: orders where every run gave the same answer. Accuracy: the answer more than half "
+                 "the runs gave, against the answer key; an order with no such answer counts as wrong.")
     return "\n".join(lines)

@@ -1,8 +1,11 @@
 """Where judgment facts are kept: the `judgment_facts` table.
 
-One row per opinion per extractor_version, keyed by (index_key, record_id,
-opinion_no, extractor_version), so a new extractor never mixes with older
-rows. Each field of core.judgment_facts has four columns: the value, the
+One row per opinion per extractor_version and model, keyed by (index_key,
+record_id, opinion_no, extractor_version, model_version), so a new extractor
+never mixes with older rows, and two models' runs of one extractor version
+(the 3.5 Flash-Lite vs 3.8 Flash comparison) sit side by side. Reading a
+version that holds more than one model's rows without naming the model is
+an error, so nothing ever counts two models' answers together. Each field of core.judgment_facts has four columns: the value, the
 verbatim quote, the paragraph id and quote_found. Values are plain columns
 (lists as JSON text, yes/no as 0/1, dates as ISO text) so counts can be done
 in SQL.
@@ -28,7 +31,7 @@ from core.logger import get_logger
 log = get_logger("JudgmentFactsStore")
 
 TABLE = "judgment_facts"
-_KEY = ("index_key", "record_id", "opinion_no", "extractor_version")
+_KEY = ("index_key", "record_id", "opinion_no", "extractor_version", "model_version")
 _IN_CHUNK = 500
 
 
@@ -40,7 +43,7 @@ def _field_columns(name: str) -> list[tuple[str, str]]:
 
 COLUMNS: list[tuple[str, str]] = (
     [("index_key", "TEXT NOT NULL"), ("record_id", "TEXT NOT NULL"), ("opinion_no", "INTEGER NOT NULL"),
-     ("extractor_version", "TEXT NOT NULL")]
+     ("extractor_version", "TEXT NOT NULL"), ("model_version", "TEXT NOT NULL DEFAULT ''")]
     + [c for name in FIELDS for c in _field_columns(name)]
     + [("decision_year", "INTEGER"), ("decision_date_source", "TEXT"), ("decision_date_flags", "TEXT"),
        ("created_at", "TEXT NOT NULL"), ("updated_at", "TEXT NOT NULL")]
@@ -53,7 +56,7 @@ DDL = (
     + f",\n    PRIMARY KEY ({', '.join(_KEY)})\n)"
 )
 INDEXES = (
-    f"CREATE INDEX IF NOT EXISTS {TABLE}_version ON {TABLE} (extractor_version, court)",
+    f"CREATE INDEX IF NOT EXISTS {TABLE}_version ON {TABLE} (extractor_version, model_version, court)",
 )
 
 
@@ -88,7 +91,7 @@ def _from_db(name: str, value):
 def _row_values(row: FactRow, created_at: str) -> list:
     row = validate_row(row)
     vals = {"index_key": row.index_key, "record_id": row.record_id, "opinion_no": int(row.opinion_no),
-            "extractor_version": row.extractor_version}
+            "extractor_version": row.extractor_version, "model_version": row.model_version or ""}
     for name in FIELDS:
         fv = row.get(name)
         vals[name] = _to_db(name, fv.value)
@@ -113,7 +116,8 @@ def _row_from_db(rec: dict) -> FactRow:
         if fv != FieldValue():
             fields[name] = fv
     return FactRow(index_key=rec["index_key"], record_id=rec["record_id"], opinion_no=int(rec["opinion_no"]),
-                   extractor_version=rec["extractor_version"], fields=fields,
+                   extractor_version=rec["extractor_version"], model_version=rec.get("model_version") or "",
+                   fields=fields,
                    decision_date_source=rec.get("decision_date_source"),
                    decision_date_flags=json.loads(rec.get("decision_date_flags") or "[]"))
 
@@ -215,10 +219,14 @@ class JudgmentFactsStore:
                 cur.execute(sql, vals)
         return len(prepared)
 
-    def delete_version(self, extractor_version: str) -> int:
+    def delete_version(self, extractor_version: str, model_version: str | None = None) -> int:
+        """Delete a version's rows: every model's, or only model_version's."""
         self.ensure_schema()
+        where, params = "extractor_version = {ph}", [extractor_version]
+        if model_version is not None:
+            where, params = where + " AND model_version = {ph}", params + [model_version]
         with self._cursor(write=True) as (cur, ph):
-            cur.execute(f"DELETE FROM {TABLE} WHERE extractor_version = {ph}", (extractor_version,))
+            cur.execute(f"DELETE FROM {TABLE} WHERE " + where.format(ph=ph), params)
             return cur.rowcount or 0
 
     # -- reads ---------------------------------------------------------------
@@ -232,32 +240,52 @@ class JudgmentFactsStore:
             out.append(_row_from_db(rec))
         return out
 
-    def get(self, index_key: str, record_id: str, extractor_version: str) -> list[FactRow]:
-        """Every opinion of one record under one extractor version."""
+    @staticmethod
+    def _one_model(rows: list[FactRow], extractor_version: str) -> list[FactRow]:
+        models = sorted({r.model_version for r in rows})
+        if len(models) > 1:
+            raise ValueError(
+                f"extractor_version {extractor_version!r} holds rows from more than one model "
+                f"({', '.join(m or '(none)' for m in models)}); pass model_version to choose one")
+        return rows
+
+    def get(self, index_key: str, record_id: str, extractor_version: str,
+            model_version: str | None = None) -> list[FactRow]:
+        """Every opinion of one record under one extractor version (and model)."""
         self.ensure_schema()
+        where = "index_key = {ph} AND record_id = {ph} AND extractor_version = {ph}"
+        params = [index_key, record_id, extractor_version]
+        if model_version is not None:
+            where, params = where + " AND model_version = {ph}", params + [model_version]
         with self._cursor(write=False) as (cur, ph):
-            return self._fetch(cur, ph, f"index_key = {ph} AND record_id = {ph} AND extractor_version = {ph}",
-                               [index_key, record_id, extractor_version])
+            got = self._fetch(cur, ph, where.format(ph=ph), params)
+        return got if model_version is not None else self._one_model(got, extractor_version)
 
     def rows(self, extractor_version: str,
-             records: Iterable[tuple[str, str]] | None = None) -> list[FactRow]:
-        """Rows of one extractor version, all of them or those of the given
-        (index_key, record_id) records."""
+             records: Iterable[tuple[str, str]] | None = None,
+             model_version: str | None = None) -> list[FactRow]:
+        """Rows of one extractor version (and model), all of them or those of
+        the given (index_key, record_id) records. Without model_version, a
+        version holding more than one model's rows raises ValueError."""
         self.ensure_schema()
+        base, base_params = "extractor_version = {ph}", [extractor_version]
+        if model_version is not None:
+            base, base_params = base + " AND model_version = {ph}", base_params + [model_version]
         with self._cursor(write=False) as (cur, ph):
             if records is None:
-                return self._fetch(cur, ph, f"extractor_version = {ph}", [extractor_version])
-            by_index: dict[str, list[str]] = {}
-            for index_key, record_id in records:
-                by_index.setdefault(index_key, []).append(record_id)
-            out = []
-            for index_key, ids in by_index.items():
-                for k in range(0, len(ids), _IN_CHUNK):
-                    chunk = ids[k: k + _IN_CHUNK]
-                    out += self._fetch(cur, ph, f"extractor_version = {ph} AND index_key = {ph} AND record_id IN "
-                                                f"({', '.join([ph] * len(chunk))})",
-                                       [extractor_version, index_key, *chunk])
-            return out
+                out = self._fetch(cur, ph, base.format(ph=ph), base_params)
+            else:
+                by_index: dict[str, list[str]] = {}
+                for index_key, record_id in records:
+                    by_index.setdefault(index_key, []).append(record_id)
+                out = []
+                for index_key, ids in by_index.items():
+                    for k in range(0, len(ids), _IN_CHUNK):
+                        chunk = ids[k: k + _IN_CHUNK]
+                        out += self._fetch(cur, ph, base.format(ph=ph) + f" AND index_key = {ph} AND record_id IN "
+                                                    f"({', '.join([ph] * len(chunk))})",
+                                           [*base_params, index_key, *chunk])
+        return out if model_version is not None else self._one_model(out, extractor_version)
 
 
 def make_facts_store(**overrides) -> JudgmentFactsStore:

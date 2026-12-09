@@ -112,6 +112,22 @@ GEMINI_MODELS = {
 # 2.5-era `thinking_budget=0` this codebase used, so we pin "low".
 GEMINI_THINKING_DEFAULT = os.getenv("GEMINI_THINKING_LEVEL", "low")
 
+# --- Bench Research (judge persona: the bail form extractor) ---
+# Its own model, separate from the tiers above: the chat's tiers change for
+# the chat's reasons, and every judgment facts row must say exactly which
+# model read the judgment. This is the ONLY place it is set.
+#   BENCH_RESEARCH_MODEL           gemini-3.5-flash-lite (default) or
+#                                  gemini-3.8-flash; the two are compared on
+#                                  the lawyers' 100 labelled orders.
+#   BENCH_RESEARCH_THINKING_LEVEL  low (default): the lowest level BOTH models
+#                                  take (3.8 Flash rejects "minimal"), so the
+#                                  comparison runs at the same level.
+# core/bench_research_llm.py checks both before any call. There is no
+# fallback: a model it does not know, a model Google does not serve, or a
+# response from any other model is an error.
+BENCH_RESEARCH_MODEL = os.getenv("BENCH_RESEARCH_MODEL", "gemini-3.5-flash-lite").strip()
+BENCH_RESEARCH_THINKING_LEVEL = os.getenv("BENCH_RESEARCH_THINKING_LEVEL", "low").strip()
+
 # --- Model IDs (per-stage; resolved from the tiers above) ---
 # OpenAI entries are retained for the stages that may move to GPT later.
 # NOTE: nothing in the runtime currently calls an OpenAI model — get_gpt4o /

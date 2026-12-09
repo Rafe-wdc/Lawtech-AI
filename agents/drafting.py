@@ -2276,7 +2276,10 @@ async def _generate_single_pass(
     English legal terms of art). Empty string is a no-op — the base
     prompt handles the matter on its own.
     """
-    from config.prompts import DRAFTING_SYSTEM_PROMPT, DRAFTING_SYSTEM_PROMPT_LABOUR_CODES
+    from config.prompts import (
+        DRAFTING_SYSTEM_PROMPT, DRAFTING_SYSTEM_PROMPT_LABOUR_CODES,
+        paragraph_openers_for_language,
+    )
     from langchain_core.messages import SystemMessage, HumanMessage
 
     # The Labour Codes / no-facts rules reach only a draft the statute
@@ -2285,6 +2288,9 @@ async def _generate_single_pass(
     # rules had reached every draft while the switch was on).
     _base_prompt = (DRAFTING_SYSTEM_PROMPT_LABOUR_CODES if _labour_rules_apply(gathered_context)
                     else DRAFTING_SYSTEM_PROMPT)
+    # The "That" / "Because" paragraph-openers rule is for English and Hindi
+    # drafts; other languages keep their earlier style (config/prompts.py).
+    _base_prompt = paragraph_openers_for_language(_base_prompt, user_language)
     system_prompt = localize_prompt(_base_prompt, user_language, user_intent)
     if niche_overlay:
         system_prompt = system_prompt + "\n\n" + niche_overlay
@@ -3036,7 +3042,10 @@ async def _generate_section_pair(
     pair system prompt AFTER localisation so overlay statutory anchors
     and section headings survive the localiser.
     """
-    from config.prompts import DRAFTING_SECTION_PAIR_PROMPT, DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES
+    from config.prompts import (
+        DRAFTING_SECTION_PAIR_PROMPT, DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES,
+        paragraph_openers_for_language,
+    )
     from langchain_core.messages import SystemMessage, HumanMessage
 
     # In review-and-redraft mode, `reference_draft` is the entire uploaded
@@ -3080,8 +3089,11 @@ async def _generate_section_pair(
             )
 
     system_prompt = localize_prompt(
-        DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES if _labour_rules_apply(gathered_context)
-        else DRAFTING_SECTION_PAIR_PROMPT,
+        paragraph_openers_for_language(
+            DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES if _labour_rules_apply(gathered_context)
+            else DRAFTING_SECTION_PAIR_PROMPT,
+            user_language,
+        ),
         user_language, user_intent,
     )
     if niche_overlay:

@@ -108,6 +108,48 @@ def test_delete_version(store):
     assert store.rows("jf-0") == [] and len(store.rows("jf-1")) == 1
 
 
+def _model_row(model, outcome="allowed", record_id="HCBM010262992025_2025-11-25_8"):
+    r = _row(record_id=record_id, version="jf-1", outcome=FieldValue(outcome, "Mumbai is set aside.", "16", True))
+    r.model_version = model
+    return r
+
+
+def test_model_version_is_saved_and_read_back(store):
+    store.upsert([_model_row("gemini-3.5-flash-lite")])
+    [got] = store.rows("jf-1")
+    assert got.model_version == "gemini-3.5-flash-lite"
+
+
+def test_two_models_of_one_version_sit_side_by_side(store):
+    # The 3.5 Flash-Lite vs 3.8 Flash comparison: same record, same extractor
+    # version, different answers. Neither overwrites the other.
+    store.upsert([_model_row("gemini-3.5-flash-lite", "allowed"), _model_row("gemini-3.8-flash", "dismissed")])
+    [lite] = store.rows("jf-1", model_version="gemini-3.5-flash-lite")
+    [flash] = store.rows("jf-1", model_version="gemini-3.8-flash")
+    assert (lite.get("outcome").value, flash.get("outcome").value) == ("allowed", "dismissed")
+    [got] = store.get("judgments", "HCBM010262992025_2025-11-25_8", "jf-1", model_version="gemini-3.8-flash")
+    assert got.model_version == "gemini-3.8-flash"
+    recs = [("judgments", "HCBM010262992025_2025-11-25_8")]
+    assert len(store.rows("jf-1", records=recs, model_version="gemini-3.8-flash")) == 1
+
+
+def test_reading_a_version_with_two_models_without_choosing_one_is_an_error(store):
+    store.upsert([_model_row("gemini-3.5-flash-lite"), _model_row("gemini-3.8-flash")])
+    with pytest.raises(ValueError, match="more than one model"):
+        store.rows("jf-1")
+    with pytest.raises(ValueError, match="more than one model"):
+        store.rows("jf-1", records=[("judgments", "HCBM010262992025_2025-11-25_8")])
+    with pytest.raises(ValueError, match="more than one model"):
+        store.get("judgments", "HCBM010262992025_2025-11-25_8", "jf-1")
+
+
+def test_delete_one_model_of_a_version(store):
+    store.upsert([_model_row("gemini-3.5-flash-lite"), _model_row("gemini-3.8-flash")])
+    assert store.delete_version("jf-1", model_version="gemini-3.8-flash") == 1
+    [left] = store.rows("jf-1")
+    assert left.model_version == "gemini-3.5-flash-lite"
+
+
 def test_make_facts_store_picks_the_backend(monkeypatch, tmp_path):
     from core import settings as S
     monkeypatch.setattr(S, "POSTGRES_URL", "")

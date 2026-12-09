@@ -24,9 +24,13 @@ from typing import Any
 
 from core.judgment_paragraphs import Paragraph, split_paragraphs
 
-# Rows are stored per extractor version; bump with every extraction prompt
-# or field change. "jf-0" is the groundwork: no extractor exists yet.
-EXTRACTOR_VERSION = "jf-0"
+# Rows are stored per extractor version; bump with every extraction prompt,
+# field or model-call change. "jf-0" was the groundwork (no extractor).
+# "jf-1" (2026-12-09): the model is set only by BENCH_RESEARCH_MODEL /
+# BENCH_RESEARCH_THINKING_LEVEL (core/bench_research_llm.py), the thinking
+# level is sent explicitly, and every row records the model that answered
+# (model_version), checked equal to the one asked for.
+EXTRACTOR_VERSION = "jf-1"
 ALLOWED_VERSION = "2026-12-08"
 
 FIELDS = (
@@ -67,6 +71,12 @@ class FactRow:
     record_id: str
     opinion_no: int = 1
     extractor_version: str = EXTRACTOR_VERSION
+    # The model that filled the row, as the API reported it (core/
+    # bench_research_llm checks it equals the one asked for). Part of the
+    # row's key, so runs of two models under one extractor version (the
+    # 3.5 Flash-Lite vs 3.8 Flash comparison) sit side by side. "" = filled
+    # without a model.
+    model_version: str = ""
     fields: dict[str, FieldValue] = field(default_factory=dict)
     decision_date_source: str | None = None           # header | index | case_number_year | none
     decision_date_flags: list[str] = field(default_factory=list)

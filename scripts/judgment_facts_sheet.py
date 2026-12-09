@@ -4,6 +4,7 @@
         --record judgments:HCBM010262992025_2025-11-25_8 --record sci_judgments:45058
     python scripts/judgment_facts_sheet.py export --records-file picked.txt --out sheet.xlsx
     python scripts/judgment_facts_sheet.py score sheet.xlsx --extractor-version jf-1 [--json]
+    python scripts/judgment_facts_sheet.py runs out/*/runs.jsonl [--sheet sheet.xlsx] [--json]
 
 `export` reads only what identifies each judgment from the search index
 (read-only) and writes empty answer cells: no extracted value is on the
@@ -14,6 +15,12 @@ sheet. A record is "index_key:record_id" or "index_key:record_id:opinion_no"
 extractor version (Postgres when POSTGRES_URL is set, else
 JUDGMENT_FACTS_DB_PATH) and reports each field against its bar: 95% for
 outcome and posture, 90% for the other fields.
+
+`runs` scores repeat runs (scripts/bail_form_extract.py --runs N; evaluation
+output only, never the judgment_facts table): per model and field, the share
+of orders where every run gave the same answer, and, with a filled sheet, the
+accuracy of the majority answer. Fields below --min-agreement (default 90%)
+are listed.
 """
 
 from __future__ import annotations
@@ -28,7 +35,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("EMBEDDING_SERVICE_URL", "http://127.0.0.1:9")
 
 from core.judgment_facts_eval import (  # noqa: E402
-    build_label_sheet, format_report, load_record_meta, read_label_sheet, score,
+    DEFAULT_MIN_AGREEMENT, build_label_sheet, format_report, format_runs_report, load_record_meta, load_runs,
+    low_agreement, read_label_sheet, score, score_runs,
 )
 
 INDEX_KEYS = ("judgments", "sci_judgments")
@@ -61,13 +69,30 @@ def cmd_score(args) -> int:
     from core.judgment_facts_store import make_facts_store
     rows = read_label_sheet(args.sheet)
     store = make_facts_store()
-    facts = store.rows(args.extractor_version, records={(k[0], k[1]) for k in (r["key"] for r in rows)})
+    facts = store.rows(args.extractor_version, records={(k[0], k[1]) for k in (r["key"] for r in rows)},
+                       model_version=args.model_version)
     scores = score(rows, facts)
     if args.json:
-        print(json.dumps({"extractor_version": args.extractor_version, "rows": len(rows),
+        print(json.dumps({"extractor_version": args.extractor_version, "model_version": args.model_version,
+                          "rows": len(rows),
                           "fields": [s.as_dict() for s in scores.values()]}, indent=1))
     else:
-        print(format_report(scores, args.extractor_version, len(rows)))
+        version = args.extractor_version + (f" ({args.model_version})" if args.model_version else "")
+        print(format_report(scores, version, len(rows)))
+    return 0
+
+
+def cmd_runs(args) -> int:
+    runs = load_runs(args.runs_file)
+    key_rows = read_label_sheet(args.sheet) if args.sheet else None
+    scores = score_runs(runs, key_rows)
+    if args.json:
+        print(json.dumps({"min_agreement": args.min_agreement,
+                          "below_min_agreement": low_agreement(scores, args.min_agreement),
+                          "models": {m: [s.as_dict() for s in by_field.values()] for m, by_field in scores.items()}},
+                         indent=1))
+    else:
+        print(format_runs_report(scores, args.min_agreement))
     return 0
 
 
@@ -82,8 +107,16 @@ def main(argv=None) -> int:
     s = sub.add_parser("score", help="compare a filled sheet with judgment_facts rows")
     s.add_argument("sheet")
     s.add_argument("--extractor-version", required=True)
+    s.add_argument("--model-version", help="the model whose rows to score (needed when the version "
+                                           "holds rows from more than one model)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_score)
+    r = sub.add_parser("runs", help="agreement (and accuracy) of repeat runs")
+    r.add_argument("runs_file", nargs="+", help="runs.jsonl written by scripts/bail_form_extract.py")
+    r.add_argument("--sheet", help="filled answer key (optional: without it, agreement only)")
+    r.add_argument("--min-agreement", type=float, default=DEFAULT_MIN_AGREEMENT)
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(fn=cmd_runs)
     args = p.parse_args(argv)
     return args.fn(args)
 

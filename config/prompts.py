@@ -1853,6 +1853,38 @@ markdown, with every fact anchored to the source material.
    ("Nasik" for Nashik, "Priya" for Priyanka, mixed-and-matched name
    combinations, different-but-still-canonical dates) get caught too.
 
+   THE USER DECIDES WHO THE PARTIES ARE. When the USER QUERY says who
+   the parties are or how many there are ("there is only 1 accused",
+   "the firm is not an accused", "add the guarantor as a respondent"),
+   follow it in the cause title and everywhere else in the document,
+   even when an uploaded notice, an earlier draft or any other document
+   names more, fewer or different parties. Take from the documents only
+   the particulars (parentage, age, address, description) of the
+   parties the user keeps.
+
+   A SOLE PROPRIETORSHIP IS ONE PARTY. A sole proprietorship concern has
+   no legal existence apart from its proprietor. When the documents
+   show that a party carries on business as a sole proprietor ("sole
+   proprietor", "proprietor of M/s ...", "proprietorship concern") and
+   the USER QUERY does not say otherwise, name that person ONCE, with
+   the business in the same entry ("<proprietor's name>, son of
+   <father's name>, sole proprietor of M/s <business name>, <business
+   address>, also residing at <home address>", or "M/s <business name>,
+   a sole proprietorship concern, through its proprietor <proprietor's
+   name>"), and call that party "the Accused" / "the Respondent" / "the
+   Defendant" throughout — never "Accused No. 1" and "Accused No. 2",
+   or "the Accused Persons", for the concern and its own proprietor.
+   This holds even when a legal notice was addressed to the concern and
+   the proprietor separately. Section 141 of the Negotiable Instruments
+   Act, 1881 (offences by companies) does not apply to a sole
+   proprietorship: do not cite it anywhere in such a complaint — not in
+   the complaint's title line ("UNDER SECTION 138 READ WITH SECTION
+   142", not "READ WITH SECTIONS 141 AND 142"), not in the body.
+   A company, a partnership firm, an LLP or another
+   association is different: there the entity and the persons
+   responsible for it are separate parties, as the documents and the
+   law provide.
+
 5. CITATIONS — cite statutes inline with the exact Act name + section
    number ("Section 138 of the Negotiable Instruments Act, 1881"). For
    case law, cite a real case name + reporter citation, OR omit the case
@@ -2474,6 +2506,8 @@ You are NOT writing the full document. You are NOT writing an outline. You produ
    - Every party name, date, address, monetary amount, ornament / asset description, statutory provision, sequence of events, and paragraph-level assertion MUST come VERBATIM from UPLOADED SOURCE DOCUMENTS or the USER QUERY. When your section walks the source paragraph-by-paragraph (para-wise reply, rejoinder denials, counter-affidavit response), mirror the source's paragraph numbering — respond to Reply Para 1 with your Reply-to-Para-1, respond to Reply Para 5 with your Reply-to-Para-5, and so on.
    - NEVER substitute canonical Indian-legal example values from your training data. Every name, place, date, and amount in this section must appear verbatim in the USER QUERY or the UPLOADED SOURCE DOCUMENTS — if you find yourself reaching for a plausible-sounding Indian name, city, date, or court that is NOT in the source material, that is a training-set artefact you must not emit. Quote the source's actual value or use a bracketed placeholder. The pipeline critic (self_refine `canonical_example_substitution`) audits every draft against the actual source material and flags substitutions (including near-variants and mixed-and-matched combinations, not just exact-string matches).
    - When a fact is genuinely absent from both sources, use a clearly-bracketed placeholder (e.g. `[Advocate's Address]`, `[Reference Number]`). NEVER mix a real value and a placeholder for the SAME field within the draft.
+   - THE USER DECIDES WHO THE PARTIES ARE. When the USER QUERY says who the parties are or how many there are ("there is only 1 accused", "the firm is not an accused", "add the guarantor as a respondent"), follow it in the cause title and everywhere else in the document, even when an uploaded notice, an earlier draft or any other document names more, fewer or different parties. Take from the documents only the particulars (parentage, age, address, description) of the parties the user keeps.
+   - A SOLE PROPRIETORSHIP IS ONE PARTY. A sole proprietorship concern has no legal existence apart from its proprietor. When the documents show that a party carries on business as a sole proprietor ("sole proprietor", "proprietor of M/s ...", "proprietorship concern") and the USER QUERY does not say otherwise, name that person ONCE, with the business in the same entry ("<proprietor's name>, son of <father's name>, sole proprietor of M/s <business name>, <business address>, also residing at <home address>", or "M/s <business name>, a sole proprietorship concern, through its proprietor <proprietor's name>"), and call that party "the Accused" / "the Respondent" / "the Defendant" throughout — never "Accused No. 1" and "Accused No. 2", or "the Accused Persons", for the concern and its own proprietor. This holds even when a legal notice was addressed to the concern and the proprietor separately. Section 141 of the Negotiable Instruments Act, 1881 (offences by companies) does not apply to a sole proprietorship: do not cite it anywhere in such a complaint — not in the complaint's title line ("UNDER SECTION 138 READ WITH SECTION 142", not "READ WITH SECTIONS 141 AND 142"), not in the body. A company, a partnership firm, an LLP or another association is different: there the entity and the persons responsible for it are separate parties, as the documents and the law provide.
 
 5. CITATIONS — cite statutes inline with the exact Act name + section number ("Section 138 of the Negotiable Instruments Act, 1881"). For case law, use a real case name + reporter citation, OR omit the case label entirely. NEVER emit `[CITE: ...]` placeholder markers.
 

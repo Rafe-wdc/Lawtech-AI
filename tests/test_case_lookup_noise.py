@@ -273,3 +273,91 @@ def test_namesake_hits_are_not_listed_under_a_case_the_agent_does_not_hold():
                  "The Supreme Court upheld direct recourse to Section 14 of the SARFAESI Act."),
         sources=[_sci_source(t, 500 + i) for i, t in enumerate(hits)])
     assert _serialize_sources(result) == []
+
+
+# --- a named Supreme Court case asked without a court (2026-11-17) ------------------
+# The High Court agent is planned as primary, finds nothing (the SC judgments
+# left its index) and answers from web search. The Supreme Court agent found
+# the judgment and its PDF; synthesis dropped it. Local run: 15 of 24 named
+# SC cases came back with no PDF.
+
+from agents.orchestrator import _add_supreme_court_agent_for_named_case, _holds_queried_case
+
+PRITHI_QUERY = "Share the judgment copy of Prithi Nath Singh v. Suraj Ahir"
+PRITHI_PDF = "https://lawttorney.s3.ap-south-1.amazonaws.com/sc_pdfs/1803.pdf"
+PRITHI_SCI = (
+    "*Prithi Nath Singh and Others v. Suraj Ahir and Others*, decided on May 4, 1962, held that "
+    "a usufructuary mortgage ceases once the mortgage money is paid.\n\n"
+    "### Key Legal Issues\n- Whether the mortgage subsists after payment.\n\n"
+    f"**PDF Links:**\n- [Prithi Nath Singh v. Suraj Ahir Judgment PDF]({PRITHI_PDF})\n"
+)
+PRITHI_WEB = (
+    "### Case Overview\nThe decision in *Prithi Nath Singh and Others v. Suraj Ahir and Others*, "
+    "AIR 1963 SC 1041, is a landmark ruling on mortgages.\n"
+)
+
+
+def _prithi_state(sci=None, query=PRITHI_QUERY):
+    sci = sci or AgentResult(agent_name="SCI_Judgment", content=PRITHI_SCI, sources=[
+        SourceMetadata(source_type="sci_judgment", title="PRITHI NATH SINGH AND OTHERS VS SURAJ AHIR AND OTHERS",
+                       parties="PRITHI NATH SINGH AND OTHERS VS SURAJ AHIR AND OTHERS", db_id="1803",
+                       agent_name="SCI_Judgment", doc_link=PRITHI_PDF)])
+    return {
+        "original_query": query, "query": query,
+        "task": "Judgment", "tasks_planned": ["Judgment", "SCI_Judgment"],
+        "previous_artifact_content": "",
+        "agent_results": {
+            "Judgment": AgentResult(agent_name="Judgment", content=PRITHI_WEB, fallback_used=True),
+            "SCI_Judgment": sci,
+        },
+    }
+
+
+def test_and_others_before_v_still_names_the_case():
+    case = _query_case_tokens(PRITHI_QUERY)
+    assert _mentions_case(PRITHI_SCI, case)
+    assert _mentions_case("PRITHI NATH SINGH & ORS. VS SURAJ AHIR", case)
+    assert _mentions_case("Raja Ram (Dead) by LRs. v. Suraj Ahir", ({"raja"}, {"suraj"}))
+
+
+def test_indexed_answer_with_the_judgment_replaces_a_web_primary():
+    out = asyncio.run(orchestrator_synthesize_node(_prithi_state()))
+    assert out["final_response"] == PRITHI_SCI.rstrip()
+    assert PRITHI_PDF in out["final_response"] and "AIR 1963 SC 1041" not in out["final_response"]
+    assert out["source_metadata"][0]["doc_link"] == PRITHI_PDF
+
+
+def test_no_promotion_when_the_index_does_not_hold_the_named_case():
+    # the agent's prose names the case, but none of its records is that case
+    sci = AgentResult(agent_name="SCI_Judgment", content=PRITHI_SCI.replace(PRITHI_PDF, "x"), sources=[
+        SourceMetadata(source_type="sci_judgment", title="RAM SINGH VS STATE OF BIHAR",
+                       parties="RAM SINGH VS STATE OF BIHAR", db_id="7", agent_name="SCI_Judgment",
+                       doc_link="https://lawttorney.s3.ap-south-1.amazonaws.com/sc_pdfs/7.pdf")])
+    assert not _holds_queried_case(sci, _query_case_tokens(PRITHI_QUERY))
+    out = asyncio.run(orchestrator_synthesize_node(_prithi_state(sci)))
+    assert out["final_response"].startswith(PRITHI_WEB.rstrip()[:40])
+
+
+def test_no_promotion_when_the_user_asked_for_a_high_court_decision():
+    q = "Share the Allahabad High Court judgment copy of Prithi Nath Singh v. Suraj Ahir"
+    out = asyncio.run(orchestrator_synthesize_node(_prithi_state(query=q)))
+    assert out["final_response"].startswith(PRITHI_WEB.rstrip()[:40])
+
+
+def test_named_case_without_a_court_also_searches_the_supreme_court_index():
+    q = "Devidas Ramachandra Tuljapurkar v. State of Maharashtra pdf"
+    assert _add_supreme_court_agent_for_named_case(q, "Judgment", ["Judgment"]) == (
+        "Judgment", ["Judgment", "SCI_Judgment"], True)
+
+
+def test_supreme_court_agent_not_added_when_a_high_court_is_named_or_no_case():
+    for q, task, plan in [
+        ("Devidas Ramachandra Tuljapurkar v. State of Maharashtra Bombay High Court", "Judgment", ["Judgment"]),
+        ("Tuljapurkar v. State of Maharashtra Delhi HC order", "Judgment", ["Judgment"]),
+        (QUERY, "Judgment", ["Judgment"]),                                   # All LJ citation
+        ("bail cases on Section 437 CrPC", "Judgment", ["Judgment"]),         # no case named
+        ("Devidas Tuljapurkar v. State of Maharashtra", "SCI_Judgment", ["SCI_Judgment"]),
+        ("Devidas Tuljapurkar v. State of Maharashtra", "Judgment", ["Judgment", "SCI_Judgment"]),
+        ("Draft a reply citing Devidas Tuljapurkar v. State of Maharashtra", "Drafting", ["Drafting"]),
+    ]:
+        assert _add_supreme_court_agent_for_named_case(q, task, list(plan)) == (task, plan, False)

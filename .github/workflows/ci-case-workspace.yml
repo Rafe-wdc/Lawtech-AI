@@ -20,7 +20,7 @@ on:
       - "requirements-ci-case.txt"
       - ".github/workflows/ci-case-workspace.yml"
   push:
-    branches: ["dev", "feat/case-workspace", "feat/case-workspace-slice1"]
+    branches: ["dev", "feat/case-workspace-slice2"]
 
 jobs:
   case-tests:

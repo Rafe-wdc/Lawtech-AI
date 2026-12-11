@@ -34,7 +34,9 @@ def _pdf_with_scanned_page(text_first: str = "typed page") -> bytes:
     doc = fitz.open()
     doc.new_page().insert_text((72, 72), text_first, fontsize=11)
     pg = doc.new_page()
-    pg.insert_image(pg.rect, stream=_png_bytes())
+    # keep_proportion=False: PyMuPDF 2.0 started honouring the aspect ratio of
+    # square images; the page must be fully covered to count as a scan (>= 75%).
+    pg.insert_image(pg.rect, stream=_png_bytes(), keep_proportion=False)
     return doc.tobytes()
 
 
@@ -43,7 +45,7 @@ def _scanned_pdf(pages: int = 3) -> bytes:
     doc = fitz.open()
     for _ in range(pages):
         pg = doc.new_page()
-        pg.insert_image(pg.rect, stream=_png_bytes())
+        pg.insert_image(pg.rect, stream=_png_bytes(), keep_proportion=False)
     return doc.tobytes()
 
 

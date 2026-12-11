@@ -28,7 +28,9 @@ from core.clients import (
     get_gemini_flash, get_gemini_flash_full, get_drafting_llm,
     get_gemini_flash_planning,
 )
-from core.language import devanagari_language, localize_prompt, script_of
+from core.language import (
+    devanagari_language, localize_prompt, requested_language, script_of,
+)
 from core.logger import get_logger, log_time, short_err
 from core.progress import progress
 from core.source_registry import (
@@ -79,6 +81,18 @@ _INTERNAL_CITE_MARKER_RE = re.compile(
 # extractor (`_extract_user_intent`) is now the single source of truth —
 # downstream consumers read `state["user_intent"].wants_table` via
 # `_resolve_wants_table`. See docs/intent_layer_implementation_plan.md.
+
+
+def _uploaded_text(state) -> str:
+    """Raw text of the files uploaded with this request, for telling the
+    matter's own litigation history apart from cited authorities."""
+    try:
+        fc = FileContextData.from_state(state)
+    except Exception:
+        return ""
+    if not fc or not fc.extracted_texts:
+        return ""
+    return (chr(10) * 2).join((e.get("text") or "") for e in fc.extracted_texts)
 
 
 def _strip_internal_cite_markers(text: str) -> str:
@@ -756,6 +770,27 @@ Agents: {agents}
 
 Return JSON object like: {{"Judgment": "...", "Legislation": "..."}}"""
 
+# Inserted before "User Query:" only when the user attached documents and
+# core.case_focus produced a focus line. Without it the search agents saw the
+# question alone: an NDPS anticipatory-bail application asked "case laws based
+# on the attached FIR" came back with IPC 406/420 cheating cases (prod
+# 2026-11-01). No attachment: the prompt above is sent unchanged.
+AGENT_QUERY_REWRITE_FILE_ADDENDUM = """ATTACHED DOCUMENTS: the user uploaded documents with this question. Their case focus (statute and sections, offence, key facts, stage, relief):
+{case_focus}
+
+8. When the question refers to the attached documents or to the user's own matter ("attached FIR", "this document", "my case", "based on the file", "on these facts"), build every search agent's query (Judgment, SCI_Judgment, Newacts, Legislation, GST_Judgment, Tribunal_Judgment, Scenario, Constitution) around the case focus: carry its statute and section numbers, the offence, the facts that decide the legal test (e.g. substance and quantity), the stage and the relief asked about. Never replace the document's statute or offence with a different one.
+   - Newacts: give section numbers only for BNS/IPC, BNSS/CrPC and BSA/IEA provisions; name any other statute by its act name, without its section numbers.
+   - Drafting: write its query from the user's request only; the drafter reads the documents itself.
+9. When the question is about a different legal topic than the attached documents, ignore the case focus.
+
+"""
+
+# Agents whose search query the case focus can sharpen.
+_CASE_FOCUS_AGENTS = frozenset({
+    "Judgment", "SCI_Judgment", "Newacts", "Legislation", "GST_Judgment",
+    "Tribunal_Judgment", "Scenario", "Constitution",
+})
+
 
 class AgentQueries(BaseModel):
     queries: dict[str, str] = Field(
@@ -1071,6 +1106,15 @@ def _legacy_response_instructions(intent: UserIntent) -> str:
 
 _INTENT_CONFIDENCE_THRESHOLD = 0.7
 
+# How long the plan phase waits for the intent extractor. It runs in
+# parallel with classify+plan (30 s), so a longer wait only costs time when
+# the extractor itself is slow. It was 10 s until 2026-12-04: live that day
+# the extractor took ~10 s or more on 25 of 33 prod drafts, and every miss
+# fell back to default_intent() — named Acts lost, and the draft review
+# (self_refine) skipped because a confidence-0 intent has no directives.
+# Kept below classify's 30 s.
+_INTENT_TIMEOUT_S = float(os.getenv("INTENT_TIMEOUT_S", "25"))
+
 
 def _resolve_wants_table(state: LegalAgentState) -> bool:
     """True iff the user wants a markdown table (TABLE or COMPARISON format).
@@ -1221,14 +1265,29 @@ def _resolve_user_language(state: LegalAgentState) -> str:
       3. `state["user_language"]` — populated by the memory agent's
          `detect_language()` (langdetect + script markers + Romanized
          heuristic). The default path.
+
+    Between 1 and 2: a language the user named, read deterministically by
+    `core.language.requested_language`. It applies whenever the extractor
+    did not itself report an explicit language — in particular when the
+    extractor timed out (10 s; 21 of 33 live dev drafts on 2026-12-03) and
+    `default_intent()` (confidence 0) stands in for it. Before this, those
+    requests fell through to case 3 and "Draft a legal notice in Marathi"
+    came back in English.
     """
     detected = state.get("user_language", "en")
     intent: UserIntent | None = state.get("user_intent")
-    if intent is None or intent.confidence < _INTENT_CONFIDENCE_THRESHOLD:
-        return detected
+    confident = (intent is not None
+                 and intent.confidence >= _INTENT_CONFIDENCE_THRESHOLD)
 
-    if intent.language_explicit:
+    if confident and intent.language_explicit:
         return intent.language
+
+    requested = requested_language(state.get("original_query", "") or "")
+    if requested:
+        return requested
+
+    if not confident:
+        return detected
 
     if (
         state.get("user_language_source") != "client"
@@ -1244,7 +1303,8 @@ def _resolve_user_language(state: LegalAgentState) -> str:
     return detected
 
 
-def _rewrite_queries_for_agents(query: str, agents: list[str]) -> dict[str, str]:
+def _rewrite_queries_for_agents(query: str, agents: list[str],
+                                case_focus: str = "") -> dict[str, str]:
     """Generate per-agent optimized queries using LLM.
 
     For single-agent plans, returns empty dict (agent uses original query).
@@ -1272,6 +1332,10 @@ def _rewrite_queries_for_agents(query: str, agents: list[str]) -> dict[str, str]
     In this case we rewrite ONLY for the non-Drafting agents; Drafting is
     NOT emitted in the returned dict, so drafting_node's own fallback to
     state["query"] preserves the raw prompt verbatim (invariant intact).
+
+    `case_focus` is the one-line summary of the user's attached documents
+    (core.case_focus). When set, the rewriter builds the search agents'
+    queries around it; when empty, the prompt is unchanged.
     """
     if len(agents) <= 1:
         return {}
@@ -1290,16 +1354,24 @@ def _rewrite_queries_for_agents(query: str, agents: list[str]) -> dict[str, str]
                 query_chars=len(query),
                 citation_agents=citation_agents,
             )
-            return _run_rewrite_llm(query, citation_agents)
+            return _run_rewrite_llm(query, citation_agents, case_focus)
 
         log.debug("Skipping per-agent query rewrite — query already standalone-length",
                   query_chars=len(query), agents=agents)
         return {}
 
-    return _run_rewrite_llm(query, agents)
+    return _run_rewrite_llm(query, agents, case_focus)
 
 
-def _run_rewrite_llm(query: str, agents: list[str]) -> dict[str, str]:
+def _rewrite_prompt_template(case_focus: str) -> str:
+    if not case_focus:
+        return AGENT_QUERY_REWRITE_PROMPT
+    return AGENT_QUERY_REWRITE_PROMPT.replace(
+        "User Query: {query}", AGENT_QUERY_REWRITE_FILE_ADDENDUM + "User Query: {query}", 1,
+    )
+
+
+def _run_rewrite_llm(query: str, agents: list[str], case_focus: str = "") -> dict[str, str]:
     """Invoke the LLM query rewriter for the given agent list.
 
     Returns {} on any failure — callers fall back to state["query"] in that
@@ -1308,13 +1380,16 @@ def _run_rewrite_llm(query: str, agents: list[str]) -> dict[str, str]:
     try:
         with log_time(log, "Per-agent query rewriting"):
             llm = get_gemini_flash(temperature=0.1)
-            prompt = ChatPromptTemplate.from_template(AGENT_QUERY_REWRITE_PROMPT)
+            prompt = ChatPromptTemplate.from_template(_rewrite_prompt_template(case_focus))
             chain = prompt | llm
 
-            response = chain.invoke({
+            _vars = {
                 "query": query,
                 "agents": ", ".join(agents),
-            })
+            }
+            if case_focus:
+                _vars["case_focus"] = case_focus
+            response = chain.invoke(_vars)
         from core.token_tracker import record as _record_tokens
         _record_tokens("Orchestrator", "rewrite_per_agent_queries", response)
 
@@ -1690,6 +1765,14 @@ async def orchestrator_plan_node(state: LegalAgentState) -> dict:
 
     fc = FileContextData.from_state(state)
 
+    # Case focus of the attached documents, for the per-agent search queries
+    # (Step 4). Started now so it runs alongside classification.
+    _case_focus_task = None
+    if (fc and fc.has_content and not is_greeting
+            and not state.get("conversational_followup")):
+        from core.case_focus import extract_case_focus
+        _case_focus_task = asyncio.create_task(asyncio.to_thread(extract_case_focus, fc))
+
     # Intent extractor result (Phase 1, telemetry-only). Stays None on the
     # short-circuit paths (greeting / skip-normalize) and on extractor
     # failures. Populated only inside the parallel-gather path below when
@@ -1859,7 +1942,7 @@ async def orchestrator_plan_node(state: LegalAgentState) -> dict:
                     _extract_user_intent, _original_query, summary or "",
                     _previous_intent,
                 ),
-                timeout=10,
+                timeout=_INTENT_TIMEOUT_S,
             )
             classify_coro = asyncio.wait_for(
                 asyncio.to_thread(
@@ -2036,6 +2119,11 @@ async def orchestrator_plan_node(state: LegalAgentState) -> dict:
     if _hc_changed:
         log.info("High Court reporter citation: Supreme Court agent dropped from plan",
                  query=_original_query[:80], task=task, agents=tasks_planned)
+    task, tasks_planned, _sc_added = _add_supreme_court_agent_for_named_case(
+        _original_query, task, tasks_planned)
+    if _sc_added:
+        log.info("Named case without a court: Supreme Court agent added to plan",
+                 query=_original_query[:80], task=task, agents=tasks_planned)
 
     # Drafting reconciliation (post multi-intent): when Drafting appears in
     # the plan but wasn't the primary task, the typed UserIntent from the
@@ -2203,6 +2291,35 @@ async def orchestrator_plan_node(state: LegalAgentState) -> dict:
             )
             tasks_planned = _stripped
 
+    # Questions about the conversation itself ("what was the cheque number
+    # again?", "summarise the matter for my client") are answered from the
+    # thread by the Conversation agent, with no legal search. The memory
+    # node's rewriter labels them `recall` (it sees the chat and the case
+    # sheet; the classifier sees only the rewritten query). Before this they
+    # went to Document - with no file attached - or Legislation, which
+    # answered "not contained in the available record" 4/4 on prod
+    # (2026-12-07). Applied last so no later rule re-adds a search agent.
+    if (state.get("followup_kind") == "recall"
+            and not state.get("conversational_followup")):
+        log.info("Recall follow-up - routing to the Conversation agent",
+                 classifier_task=task, classifier_agents=tasks_planned)
+        task = "Conversation"
+        tasks_planned = ["Conversation"]
+
+    # A follow-up the rewriter marked as a legal question about the matter is
+    # not "non-legal". Eval 2026-12-08: "How much rent is pending as of today?"
+    # (rewritten "Calculate the total rent pending ... up to the present date")
+    # was classified "basic arithmetic rather than a legal task"; the
+    # Non_legal agent, without the matter or today's date, replied that June
+    # 2026 was in the future. Scenario answers questions on the user's matter.
+    # An unrelated question mid-chat is labelled new_matter, not legal.
+    if (state.get("followup_kind") == "legal" and task == "Non_legal"
+            and not state.get("conversational_followup")):
+        log.info("Legal follow-up classified non-legal - routing to Scenario",
+                 classifier_agents=tasks_planned)
+        task = "Scenario"
+        tasks_planned = ["Scenario"]
+
     # The tax-appellate fan-out guardrail was removed on 2026-07-25 along
     # with the _is_tax_appellate_query keyword detector it depended on.
     # Callers explicitly opt in to citation fanout via cite_appendix=true;
@@ -2210,11 +2327,22 @@ async def orchestrator_plan_node(state: LegalAgentState) -> dict:
 
     # Step 4: Per-agent query rewriting (only for multi-agent plans)
     agent_queries = {}
+    case_focus = ""
+    if _case_focus_task is not None:
+        if len(tasks_planned) > 1 and _CASE_FOCUS_AGENTS.intersection(tasks_planned):
+            try:
+                case_focus = await asyncio.wait_for(_case_focus_task, timeout=15)
+            except asyncio.TimeoutError:
+                log.warning("Case focus extraction timed out; agents search with the question only")
+            if case_focus:
+                log.info("Case focus for search queries", focus=case_focus[:300])
+        else:
+            _case_focus_task.cancel()
     if len(tasks_planned) > 1:
         progress("orchestrator", f"Preparing search queries for {len(tasks_planned)} agents...", found=len(tasks_planned), step="plan")
         try:
             agent_queries = await asyncio.wait_for(
-                asyncio.to_thread(_rewrite_queries_for_agents, query, tasks_planned),
+                asyncio.to_thread(_rewrite_queries_for_agents, query, tasks_planned, case_focus),
                 timeout=15,
             )
         except asyncio.TimeoutError:
@@ -2334,6 +2462,50 @@ _STOP_WORDS = frozenset((
 _CLIP_MARKER_RE = re.compile(r"[ \t]*\[\.\.\. truncated for (?:merge|synthesis)\][ \t]*\r?\n?")
 
 
+# A citation agent that FAILED is not an agent that found nothing. Until
+# 2026-11 synthesis dropped errored agents with a log line and nothing else;
+# the merge model, seeing only High Court and statute sources for a query
+# that asked for Supreme Court judgments, wrote that "no verified Supreme
+# Court judgments from that window are present in the authoritative record"
+# (prod, 2026-10-27; the index held 54; the SCI agent had timed out).
+_CITATION_AGENT_LABELS = {
+    "SCI_Judgment": "Supreme Court",
+    "Judgment": "High Court",
+    "GST_Judgment": "GST appellate",
+    "Tribunal_Judgment": "tribunal",
+}
+
+
+def _missing_sources_note(errored: dict) -> str:
+    """Appended to the merge / synthesis input: which citation searches
+    failed, and that the gap is a failure, not a finding."""
+    lines = []
+    for name, err in (errored or {}).items():
+        label = _CITATION_AGENT_LABELS.get(name)
+        if label:
+            lines.append(f"- {label} judgments ({name}): the search failed before "
+                         f"returning results ({str(err or 'error')[:120]}).")
+    if not lines:
+        return ""
+    return ("\n\n### SOURCES THAT COULD NOT BE RETRIEVED THIS RUN:\n" + "\n".join(lines)
+            + "\nTheir judgments are missing from the input above because the search did "
+            "not complete, NOT because none exist. Do not write that no such judgments "
+            "exist, were found, or are in the database. State in one sentence that the "
+            "search could not be completed in this run and that the user should retry "
+            "for those authorities.")
+
+
+def _missing_sources_banner(errored: dict) -> str:
+    """One line above the answer, on every return path, naming the courts
+    whose search failed. Empty when no citation agent failed."""
+    courts = [_CITATION_AGENT_LABELS[n] for n in (errored or {}) if n in _CITATION_AGENT_LABELS]
+    if not courts:
+        return ""
+    return ("> ⚠ The " + " and ".join(courts) + " judgment search could not be completed "
+            "in this run, so those authorities are missing below. Please retry the query "
+            "for them.\n\n")
+
+
 def _audit_intent(intent, user_language: str):
     """The critic and refiner must audit under the language the answer was
     actually written in (the resolved user_language), not the extractor's
@@ -2415,6 +2587,36 @@ def _build_source_registry(agent_results: dict[str, AgentResult]) -> SourceRegis
             if record:
                 registry.add(record)
     return registry
+
+
+async def _with_section_case_list(user_query: str, agent_results_text: str, source_registry):
+    """Append the checked list of judgments naming the asked section, and
+    register them as sources (first, so the prompt's record cap keeps them).
+    Unchanged inputs when the request names no section, the list is
+    incomplete, or anything fails."""
+    try:
+        from core.section_cases import (asked_section, find_section_judgments,
+                                        format_block, to_sources)
+        ask = asked_section(user_query or "")
+        if ask is None:
+            return agent_results_text, source_registry
+        found, complete = await asyncio.wait_for(
+            asyncio.to_thread(find_section_judgments, ask), timeout=15)
+        if not complete:
+            log.info("Section case list not used: database holds more than one search returns",
+                     section=ask.section, found=len(found))
+            return agent_results_text, source_registry
+        progress("orchestrator", f"Checked {len(found)} judgments that name Section {ask.section}",
+                 substep=True, step="synthesize")
+        checked = SourceRegistry()
+        checked.extend(to_sources(found))
+        log.info("Section case list added", section=ask.section, found=len(found),
+                 asked=ask.count)
+        return (agent_results_text + chr(10) * 2 + format_block(ask, found),
+                merge_source_registries(checked, source_registry))
+    except Exception as e:
+        log.warning("Section case list skipped", error=f"{type(e).__name__}: {e}"[:200])
+        return agent_results_text, source_registry
 
 
 async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
@@ -2599,9 +2801,10 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
             # for the judgments it cites (see core/judgments_cited.py).
             from core.judgments_cited import append_judgments_cited
             cleaned = await append_judgments_cited(
-                cleaned, user_query=state.get("original_query") or query)
+                cleaned, user_query=state.get("original_query") or query,
+                source_text=_uploaded_text(state))
             return {
-                "final_response": cleaned,
+                "final_response": _missing_sources_banner(errored) + cleaned,
                 "source_metadata": _serialize_sources(result),
                 "tokens_consumed": result.tokens_consumed,
                 # Persist rather than discard — see the pass-through note below.
@@ -2613,7 +2816,7 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
                  tokens=result.tokens_consumed,
                  registry_size=len(source_registry))
         return_dict = {
-            "final_response": await _enforce_response_language(
+            "final_response": _missing_sources_banner(errored) + await _enforce_response_language(
                 result.content, state, source_registry),
             "source_metadata": _serialize_sources(result),
             "tokens_consumed": result.tokens_consumed,
@@ -2713,7 +2916,8 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
             # links and would otherwise be scanned too).
             from core.judgments_cited import append_judgments_cited
             enriched = await append_judgments_cited(
-                enriched, user_query=state.get("original_query") or query)
+                enriched, user_query=state.get("original_query") or query,
+                source_text=_uploaded_text(state))
             if citations_text.strip():
                 enriched += "\n\n---\n\n## REFERENCES & CITATIONS\n" + citations_text
             if research_results:
@@ -2732,7 +2936,7 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
                      total_tokens=total_tokens)
 
             return {
-                "final_response": enriched,
+                "final_response": _missing_sources_banner(errored) + enriched,
                 "source_metadata": all_serialized_sources,
                 "tokens_consumed": total_tokens,
             }
@@ -2859,7 +3063,7 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
                      task=primary_task_state, primary_agent=primary_agent_name,
                      final_len=len(primary), total_tokens=total_tokens)
             return {
-                "final_response": await _enforce_response_language(
+                "final_response": _missing_sources_banner(errored) + await _enforce_response_language(
                     primary, state, source_registry),
                 "source_metadata": all_serialized_sources,
                 "tokens_consumed": total_tokens,
@@ -2876,6 +3080,54 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
         # and the mandated structure, while supporting content lands
         # under its own labelled heading.
         if primary_agent_name in ("SCI_Judgment", "Judgment"):
+            appendix_parts = []
+            _appendix_log: list[str] = []
+            # A primary that came from web search means that agent's index
+            # does not hold the case the user named. See the loop below.
+            _primary_is_web = bool(getattr(primary_result, "fallback_used", False))
+            _query_case = (_query_case_tokens(state.get("original_query") or query)
+                           if _primary_is_web else None)
+            # ...but the OTHER judgment agent may hold it. A named case asked
+            # without a court ("Share the judgment copy of Prithi Nath Singh
+            # v. Suraj Ahir") is planned with the High Court agent as primary;
+            # since the Supreme Court judgments left the High Court index
+            # (2026-10-23, 2026-11-13) that agent finds nothing and answers
+            # from web search, and the Supreme Court agent's answer, built on
+            # the judgment and its PDF, was dropped below as "too long" or
+            # "does not discuss the queried case" (local run 2026-11-17: 15
+            # of 24 named Supreme Court cases came back with no PDF). An
+            # indexed answer about the named case replaces a web primary —
+            # the mirror of the rule below that drops a web supporter next to
+            # an indexed primary.
+            # Not when the user asked for a High Court decision ("... All LJ
+            # 1980", "Bombay High Court"): there the web answer is about the
+            # judgment they want and a Supreme Court record of the same
+            # parties is related authority, appended below as before.
+            _q_text = state.get("original_query") or query or ""
+            if (_primary_is_web and _query_case is not None
+                    and not _HC_MARKER_RE.search(_q_text) and not _HC_REPORTER_RE.search(_q_text)):
+                _indexed = next(
+                    (n for n, r in supporting_results.items()
+                     if n in ("SCI_Judgment", "Judgment")
+                     and not getattr(r, "fallback_used", False)
+                     and _mentions_case(r.content, _query_case)
+                     and _holds_queried_case(r, _query_case)),
+                    None)
+                if _indexed:
+                    _web_name = primary_agent_name
+                    _promoted = supporting_results.pop(_indexed)
+                    kept_supporting.pop(_indexed, None)
+                    kept_supporting.pop(_web_name, None)
+                    _promoted_sources = _serialize_sources(_promoted)
+                    all_serialized_sources = _promoted_sources + [
+                        s for s in all_serialized_sources if s not in _promoted_sources]
+                    primary_result, primary_agent_name = _promoted, _indexed
+                    primary = _promoted.content.rstrip()
+                    primary_tokens = _content_token_set(primary)
+                    _primary_is_web, _query_case = False, None
+                    _appendix_log.append(
+                        f"{_web_name}(web fallback primary replaced by {_indexed}, "
+                        "which found the named case in the index)")
             # Append only what the primary — and the turn before it — does
             # not already carry. Verbatim concatenation made 53-68% of a
             # measured answer duplicate material (dev box, 2026-09-16):
@@ -2886,13 +3138,6 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
             _prev_answer = state.get("previous_artifact_content") or ""
             _known_cites, _known_provs, _known_names = _known_keys(
                 primary, _prev_answer)
-            appendix_parts = []
-            _appendix_log: list[str] = []
-            # A primary that came from web search means our index does not
-            # hold the case the user named. See the loop below.
-            _primary_is_web = bool(getattr(primary_result, "fallback_used", False))
-            _query_case = (_query_case_tokens(state.get("original_query") or query)
-                           if _primary_is_web else None)
             for name, result in kept_supporting.items():
                 # A web-grounded supporter has no case record or PDF behind
                 # it. Next to a primary that already found the case in our
@@ -2967,7 +3212,7 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
                      had_previous_turn=bool(_prev_answer),
                      final_len=len(final_response), total_tokens=total_tokens)
             return {
-                "final_response": final_response,
+                "final_response": _missing_sources_banner(errored) + final_response,
                 "source_metadata": all_serialized_sources,
                 "tokens_consumed": total_tokens,
             }
@@ -3011,6 +3256,11 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
                 if len(content) > _MAX_AGENT_CONTENT:
                     content = content[:_MAX_AGENT_CONTENT] + "\n\n[... truncated for merge]"
                 merge_input += f"\n\n### SUPPORTING AGENT ({name}):\n{content}"
+            merge_input += _missing_sources_note(errored)
+            # Same checked list as the generic synthesis below: case-law
+            # requests reach either path depending on the plan.
+            merge_input, source_registry = await _with_section_case_list(
+                state.get("original_query") or query, merge_input, source_registry)
 
             llm = get_gemini_flash_full(
                 temperature=0.2,
@@ -3071,7 +3321,7 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
                             error=short_err(_refine_err))
 
             return {
-                "final_response": merged,
+                "final_response": _missing_sources_banner(errored) + merged,
                 "source_metadata": all_serialized_sources,
                 "tokens_consumed": total_tokens,
             }
@@ -3090,7 +3340,7 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
                 appendix_parts.append(f"\n\n---\n\n{heading}\n\n{result.content.strip()}")
             final_response = primary + "".join(appendix_parts)
             return {
-                "final_response": final_response,
+                "final_response": _missing_sources_banner(errored) + final_response,
                 "source_metadata": all_serialized_sources,
                 "tokens_consumed": total_tokens,
             }
@@ -3113,6 +3363,17 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
         agent_results_text += f"\n\n### {name.upper()} AGENT RESULTS:\n{content}"
         total_tokens += result.tokens_consumed
         all_serialized_sources.extend(_serialize_sources(result))
+    agent_results_text += _missing_sources_note(errored)
+
+    # "Give me 50 case laws under Section 154B-29": hand the writer the
+    # judgments that actually name the section, checked against their text,
+    # when the database holds few enough that the list is complete. On prod
+    # (2026-11-10) the writer otherwise padded 33 entries with unrelated
+    # Supreme Court judgments and invented why each applied. Common sections
+    # (138, 498A) have more judgments than one search returns, so the list
+    # would be partial and the answer is left as before.
+    agent_results_text, source_registry = await _with_section_case_list(
+        state.get("original_query") or query, agent_results_text, source_registry)
 
     # Pick prompt template: table-mode if user asked for a comparison table,
     # else the general synthesis prompt. SYNTHESIS_TABLE_PROMPT constrains output
@@ -3220,7 +3481,7 @@ async def orchestrator_synthesize_node(state: LegalAgentState) -> dict:
         synthesized = "\n\n---\n\n".join(parts)
 
     return {
-        "final_response": synthesized,
+        "final_response": _missing_sources_banner(errored) + synthesized,
         "source_metadata": all_serialized_sources,
         "tokens_consumed": total_tokens,
     }
@@ -3486,13 +3747,41 @@ def _query_case_tokens(query: str) -> tuple[set[str], set[str]] | None:
     return (left, right) if left and right else None
 
 
+# "Prithi Nath Singh and Others v. Suraj Ahir": `_case_name_keys` reads the
+# capitalised run right before "v.", which is "Others", so the agent's own
+# answer about the queried case did not count as discussing it (2026-11-17).
+_PARTY_SUFFIX_BEFORE_V_RE = re.compile(
+    r"\s*(?:,\s*|\s+)(?:(?:and|&)\s+(?:others|ors|anr|another|connected\s+matters)\.?|etc\.?"
+    r"|\((?:d|dead|deceased)\)(?:\s+(?:by|thr\.?|through)\s+(?:his\s+|her\s+|their\s+)?(?:lrs?|legal\s+\w+)\.?)?)"
+    r"(?=\s+v\.\s)",
+    re.IGNORECASE)
+
+
+def _drop_party_suffixes(text: str) -> str:
+    return _PARTY_SUFFIX_BEFORE_V_RE.sub("", text or "")
+
+
+def _holds_queried_case(result, case: tuple[set[str], set[str]]) -> bool:
+    """One of the agent's retrieved records IS the queried case: its title
+    names a party word from each side (either way round)."""
+    left, right = case
+    for src in (getattr(result, "sources", None) or []):
+        title = getattr(src, "parties", None) or getattr(src, "title", None) or ""
+        words = set(_words(title).split())
+        if not words:
+            continue
+        if (left & words and right & words):
+            return True
+    return False
+
+
 def _mentions_case(text: str, case: tuple[set[str], set[str]]) -> bool:
     """True when `text` cites a case whose parties match the queried one
     (either way round, so an appeal with the parties reversed counts)."""
     if not text:
         return False
     left, right = case
-    for key in _case_name_keys(_vs_to_v(text)):
+    for key in _case_name_keys(_drop_party_suffixes(_vs_to_v(text))):
         a, b = key.split("|", 1)
         if any(t in a for t in left) and any(t in b for t in right):
             return True
@@ -3535,6 +3824,32 @@ def _prefer_high_court_agent_for_hc_citation(
             and _HC_REPORTER_RE.search(q) and not _SC_REPORTER_RE.search(q)):
         return task, tasks_planned, False
     return "Judgment", [a for a in tasks_planned if a != "SCI_Judgment"], True
+
+
+# A court named in the query ("Bombay High Court", "HC", "Delhi HC").
+_HC_MARKER_RE = re.compile(r"\bhigh\s+court\b|\bHC\b|\bhigh\s+courts\b", re.IGNORECASE)
+
+
+def _add_supreme_court_agent_for_named_case(
+    query: str, task: str, tasks_planned: list[str],
+) -> tuple[str, list[str], bool]:
+    """A named case asked without a court is looked up in BOTH judgment
+    indexes.
+
+    "Devidas Ramachandra Tuljapurkar v. State of Maharashtra pdf" was planned
+    as Judgment alone (local run 2026-11-17): the High Court index has not held
+    Supreme Court judgments since 2026-10-23, so the agent answered from web
+    search with no PDF while the Supreme Court index holds the judgment. The
+    Supreme Court agent's case-name gate costs one or two index lookups when
+    the parties are not there, so adding it is cheap for High Court cases.
+    Not added when the query names a High Court or cites a High Court
+    reporter (see `_prefer_high_court_agent_for_hc_citation`)."""
+    if task != "Judgment" or "SCI_Judgment" in tasks_planned:
+        return task, tasks_planned, False
+    q = query or ""
+    if _query_case_tokens(q) is None or _HC_MARKER_RE.search(q) or _HC_REPORTER_RE.search(q):
+        return task, tasks_planned, False
+    return task, tasks_planned + ["SCI_Judgment"], True
 
 
 def _filter_supporting_blocks(

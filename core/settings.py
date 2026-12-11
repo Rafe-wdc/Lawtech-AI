@@ -112,6 +112,22 @@ GEMINI_MODELS = {
 # 2.5-era `thinking_budget=0` this codebase used, so we pin "low".
 GEMINI_THINKING_DEFAULT = os.getenv("GEMINI_THINKING_LEVEL", "low")
 
+# --- Bench Research (judge persona: the bail form extractor) ---
+# Its own model, separate from the tiers above: the chat's tiers change for
+# the chat's reasons, and every judgment facts row must say exactly which
+# model read the judgment. This is the ONLY place it is set.
+#   BENCH_RESEARCH_MODEL           gemini-3.5-flash-lite (default) or
+#                                  gemini-3.8-flash; the two are compared on
+#                                  the lawyers' 100 labelled orders.
+#   BENCH_RESEARCH_THINKING_LEVEL  low (default): the lowest level BOTH models
+#                                  take (3.8 Flash rejects "minimal"), so the
+#                                  comparison runs at the same level.
+# core/bench_research_llm.py checks both before any call. There is no
+# fallback: a model it does not know, a model Google does not serve, or a
+# response from any other model is an error.
+BENCH_RESEARCH_MODEL = os.getenv("BENCH_RESEARCH_MODEL", "gemini-3.5-flash-lite").strip()
+BENCH_RESEARCH_THINKING_LEVEL = os.getenv("BENCH_RESEARCH_THINKING_LEVEL", "low").strip()
+
 # --- Model IDs (per-stage; resolved from the tiers above) ---
 # OpenAI entries are retained for the stages that may move to GPT later.
 # NOTE: nothing in the runtime currently calls an OpenAI model — get_gpt4o /
@@ -201,7 +217,9 @@ ES_USE_SSL = ELASTICSEARCH_URL.startswith("https://")
 
 ES_INDICES = {
     "legislation": "legislation",
-    "judgments": "judgements",
+    # High Court judgments. v2 holds the 2025-26 Bombay loads and correct
+    # dates; JUDGMENTS_INDEX=judgements switches back (core/judgment_index.py).
+    "judgments": os.getenv("JUDGMENTS_INDEX", "judgements_v2"),
     "drafting": "drafting",
     "newacts": "newacts_v1",
     "sci_judgments": "supreme_court_judgement",
@@ -294,6 +312,11 @@ CHAT_HISTORY_DB_PATH = os.getenv(
     "CHAT_HISTORY_DB_PATH",
     str(_PROJECT_ROOT / "data" / "chat_history.db"),
 )
+# --- Judgment facts table (judge persona), when POSTGRES_URL is not set ---
+JUDGMENT_FACTS_DB_PATH = os.getenv(
+    "JUDGMENT_FACTS_DB_PATH",
+    str(_PROJECT_ROOT / "data" / "judgment_facts.db"),
+)
 # --- AWS S3 ---
 S3_BUCKET = os.getenv("S3_BUCKET", "lawttorney")
 S3_REGION = os.getenv("S3_REGION", "ap-south-1")
@@ -350,6 +373,88 @@ POSTGRES_URL = os.getenv("POSTGRES_URL", "")
 API_KEYS = os.getenv("API_KEYS", "")
 # Single admin key for /pyapi/admin/* and /pyapi/metrics
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
+
+# --- User identity (background runs, 2026-11-26) ---
+# The app's user, proven by the Node login JWT (HS256 today) sent as
+# `Authorization: Bearer` or, as before, `integration_token`.
+#   off       the token is not checked; the payload user_id is stored as sent
+#   optional  a valid token sets the user; a bad token is 401; no token falls
+#             back to the payload user_id (rollout mode)
+#   required  no valid token is 401
+USER_AUTH_MODE = os.getenv("USER_AUTH_MODE", "off").strip().lower()
+USER_JWT_SECRET = os.getenv("USER_JWT_SECRET", "")
+USER_JWT_PUBLIC_KEY = os.getenv("USER_JWT_PUBLIC_KEY", "")
+USER_JWT_ALGORITHMS = [a.strip() for a in os.getenv("USER_JWT_ALGORITHMS", "HS256").split(",") if a.strip()]
+USER_JWT_ISSUER = os.getenv("USER_JWT_ISSUER", "").strip()
+USER_JWT_AUDIENCE = os.getenv("USER_JWT_AUDIENCE", "").strip()
+# First claim present wins. `userId` first: the app reads the user from that
+# claim (then `sub`, `id`), so a `sub` meaning something else must not win.
+# Pin this once a real Node token has been seen. Dotted names reach nested
+# claims ("user._id").
+USER_JWT_USER_CLAIM = [c.strip() for c in os.getenv(
+    "USER_JWT_USER_CLAIM", "userId,sub,id,_id,user._id,user.id").split(",") if c.strip()]
+USER_JWT_LEEWAY_S = int(os.getenv("USER_JWT_LEEWAY_S", "30"))
+# Reject tokens without an expiry. Turn off only if Node issues tokens without exp.
+USER_JWT_REQUIRE_EXP = os.getenv("USER_JWT_REQUIRE_EXP", "on").strip().lower() in ("1", "true", "yes", "on")
+
+# --- Background runs (Background_Runs_Implementation_Plan.md) ---
+# off: /pyapi/chat and /pyapi/search/stream generate inside the request, as
+# before. on: they queue a run that the separate runner process
+# (workers/run_worker.py) executes, and stream it from Postgres, so closing
+# the app no longer stops the answer.
+BACKGROUND_RUNS = os.getenv("BACKGROUND_RUNS", "off").strip().lower() in ("1", "true", "yes", "on")
+# Runs one runner process works on at once. Sized from prod (admin
+# usage_stats, 12-26 Nov 2026): 1,100-1,850 answers/day at 73-90 s each, i.e.
+# 1.0-1.6 in flight on a 24 h average, ~4 in business hours, peaks ~8-10.
+# Runs are I/O-bound (model and search calls), so one process carries 8; add
+# a second runner instance (lawttorney-runner@2) when
+# lawtech_background_runs_queued stays above 0. Memory, not CPU, is the limit:
+# the models load once per runner process.
+RUNNER_CONCURRENCY = max(1, int(os.getenv("RUNNER_CONCURRENCY", "8")))
+# Open search and model connections when the runner starts (as gunicorn's
+# post_worker_init does for web workers). Off only for tests and local runs.
+RUNNER_WARMUP = os.getenv("RUNNER_WARMUP", "on").strip().lower() in ("1", "true", "yes", "on")
+RUN_LEASE_S = max(10, int(os.getenv("RUN_LEASE_S", "60")))           # heartbeat every quarter
+RUN_WORKER_STALE_S = int(os.getenv("RUN_WORKER_STALE_S", "45"))      # no runner seen -> inline
+RUN_QUEUE_MAX_WAIT_S = int(os.getenv("RUN_QUEUE_MAX_WAIT_S", "900"))  # queued longer -> failed
+# With no runner alive, the web ends a watched run nobody will finish (lease
+# expired -> "interrupted", queued longer than this -> "could not be started")
+# instead of leaving the page on "Thinking..." (prod 4-5 Dec 2026).
+RUN_STRANDED_QUEUED_S = int(os.getenv("RUN_STRANDED_QUEUED_S", "180"))
+RUN_STRANDED_CHECK_S = float(os.getenv("RUN_STRANDED_CHECK_S", "30"))
+# The runner's memory grows with every answer and it never restarts on its
+# own (gunicorn recycles web workers every 300 requests). On prod, 4 Dec 2026,
+# it went from 0.7 GB to 5.4 GB in ~8 h / ~640 answers; past the unit's
+# MemoryHigh the kernel throttled it (97% of its time stalled, never killed)
+# and it froze for 17 h. Above this much private (anonymous) memory it stops
+# claiming, finishes its runs and replaces itself with a fresh process.
+# 0 turns it off. Not before RUNNER_RECYCLE_MIN_UPTIME_S, so a too-low
+# setting cannot make it restart in a loop.
+RUNNER_RECYCLE_MB = int(os.getenv("RUNNER_RECYCLE_MB", "3072"))
+RUNNER_RECYCLE_MIN_UPTIME_S = int(os.getenv("RUNNER_RECYCLE_MIN_UPTIME_S", "600"))
+RUN_MAX_ATTEMPTS = max(1, int(os.getenv("RUN_MAX_ATTEMPTS", "2")))   # retry only before output
+RUN_TOKEN_FLUSH_MS = int(os.getenv("RUN_TOKEN_FLUSH_MS", "250"))
+RUN_TOKEN_FLUSH_BYTES = int(os.getenv("RUN_TOKEN_FLUSH_BYTES", "2048"))
+RUN_WATCHER_TTL_S = int(os.getenv("RUN_WATCHER_TTL_S", "15"))
+RUN_EVENT_RETENTION_DAYS = int(os.getenv("RUN_EVENT_RETENTION_DAYS", "7"))
+RUN_ROW_RETENTION_DAYS = int(os.getenv("RUN_ROW_RETENTION_DAYS", "90"))
+RUN_STAGING_ROOT = os.getenv("RUN_STAGING_ROOT", str(_PROJECT_ROOT / "data" / "run_staging"))
+# Node run-complete callback. Empty URL: outbox rows are written as
+# 'skipped' and nothing is sent.
+RUN_CALLBACK_URL = os.getenv("RUN_CALLBACK_URL", "").strip()
+RUN_CALLBACK_SECRET = os.getenv("RUN_CALLBACK_SECRET", "").strip()
+RUN_CALLBACK_SEND_CANCELLED = os.getenv("RUN_CALLBACK_SEND_CANCELLED", "off").strip().lower() in ("1", "true", "yes", "on")
+RUN_CALLBACK_TIMEOUT_S = float(os.getenv("RUN_CALLBACK_TIMEOUT_S", "10"))
+# Body sent to RUN_CALLBACK_URL. "store_history" (default): Node's
+# POST /v2/api/chats/cases/ai/store-history, the same fields the app sends to
+# StoreHistory (UserId, SearchTitle, SearchResult, ThreadId, ParentId, Token,
+# source, summary) plus notify. Node stores every call as a new record and
+# deducts tokens each time, so only answers NO app was showing when they
+# finished are sent (the app saves the ones it showed, as before), and only
+# finished answers of a user with a numeric id. The `done` event says which:
+# `history_saved_by_server`. "run_complete": the generic run payload.
+RUN_CALLBACK_FORMAT = ("run_complete" if os.getenv("RUN_CALLBACK_FORMAT", "").strip().lower()
+                       == "run_complete" else "store_history")
 # CORS allowed origins. "*" = open (dev). Set to domain(s) in production.
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*")
 

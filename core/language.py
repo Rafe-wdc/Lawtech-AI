@@ -52,6 +52,24 @@ _ROMANIZED_HINTS: dict[str, list[str]] = {
         "lagta", "hoga", "wala", "mujhe", "humko", "mere", "hamare",
         "iska", "uska", "yeh", "woh", "bhi", "aur", "lekin", "kyunki",
         "dhara", "mukadma", "adalat", "vakil", "nyay", "jameen",
+        # Everyday Hinglish function words (product decision 2026-12-04:
+        # Hinglish with no language named is answered in Hindi). Until
+        # then only a handful of words above counted, so "talak ke liye
+        # petition draft kar do, pati 3 saal se alag reh raha hai" came back
+        # in English while "notice ki reply draft karo ... humne paisa nahi
+        # liya hai aur ..." came back in Hindi — the answer language
+        # depended on which words the user happened to type. Words that are
+        # also English ("me", "do", "to", "par", "main", "hum", "de") are
+        # deliberately absent.
+        "hai", "hain", "nahi", "nahin", "nhi", "ka", "ki", "ke", "ko", "se",
+        "ne", "mein", "mai", "tha", "thi", "raha", "rahi", "rahe",
+        "kiya", "kiye", "karna", "karne", "karke", "kar", "liye", "liya",
+        "diya", "gaya", "gayi", "hua", "hui", "humne", "hamne", "maine",
+        "mera", "meri", "aap", "apne", "apna", "unhone", "usne",
+        "isme", "jisme", "kab", "kahan", "kaun", "kyon", "kyu", "toh",
+        "banao", "bana", "banake", "banaye", "likho", "likha", "bataye",
+        "samjhao", "koi", "kuch", "sab", "abhi", "pehle", "baad", "wapas",
+        "galat", "sahi", "paisa", "paise", "lena", "dena", "chahta", "chahti",
         # NB: do NOT include Indian-legal-act acronyms like "ipc", "crpc",
         # "bns", "bnss", "bsa" here. Indian lawyers writing in English
         # routinely say "Section 302 IPC" or "BNS vs IPC comparison".
@@ -62,17 +80,51 @@ _ROMANIZED_HINTS: dict[str, list[str]] = {
         # by the langdetect call on the Hindi prose surrounding the
         # acronyms, not the acronyms themselves.
     ],
-    "mr": ["kasa", "aahe", "sangaa", "karayche", "mhanje", "tyala", "aapan"],
+    # Marathi-only words. With the everyday Hindi words above, romanized
+    # Marathi ("majhya bhadekarula notice tayar kara, to bhade det nahi
+    # aahe") must still out-score Hindi; ties go to the non-Hindi language
+    # in _detect_romanized because the Hindi list holds words Marathi also
+    # uses ("ka", "ki").
+    "mr": ["kasa", "kashi", "aahe", "ahe", "aahet", "ahet", "sangaa", "sanga",
+           "karayche", "karaycha", "mhanje", "tyala", "tila", "aapan",
+           "majhya", "majha", "majhi", "mazya", "maza", "mazi", "mala",
+           "amhi", "amchi", "amcha", "tumhi", "tumchi", "tumcha", "tyane",
+           "tichi", "tyachi", "tyachya", "zala", "zali", "jhala", "jhali",
+           "madhe", "madhye", "pahije", "kela", "keli", "nahiye", "ani",
+           "kiti", "kuthe", "kadhi", "karnyachi", "karnyasathi", "sathi"],
     "ta": ["eppadi", "enna", "sollunga", "pannum", "irukku", "seiyya"],
     "te": ["ela", "cheyali", "cheppandi", "undi", "kavali", "chesukonu"],
     "kn": ["hege", "enu", "helri", "madbekhu", "ide", "alla"],
     "ml": ["engane", "enna", "cheyyuka", "aanu", "undo"],
     "gu": ["kem", "shu", "karo", "che", "nathi", "tame"],
-    "pa": ["kiwe", "ki", "karo", "hai", "nahi", "tenu", "saanu"],
+    # Punjabi markers only. "ki", "karo", "hai" and "nahi" are ordinary
+    # Hindi and used to be listed here, which sent Hinglish prompts to
+    # Punjabi and got them answered in Gurmukhi (lawyer test report,
+    # 2026-11-25). They now sit in the Hindi list (2026-12-04).
+    "pa": ["kiwe", "kive", "tenu", "tainu", "saanu", "sanu", "tuhanu",
+           "tuhada", "tusi", "tussi", "mainu", "kado", "kithe", "ithe",
+           "othe", "kinni", "kinna", "ohnu", "sade", "saada", "chahida",
+           "chahide", "karde", "jande"],
 }
 
 # Minimum keyword hits to trigger Romanized detection
 _ROMANIZED_MIN_HITS = 2
+# ... and the hits must be a real share of the distinct words. A 100-word
+# English drafting instruction that ends "client ne kaha hai ki sale deed
+# nahi hogi" is an English prompt; until 2026-11-25 two hits anywhere in
+# the text switched the whole answer to Hindi.
+_ROMANIZED_MIN_SHARE = 0.10
+# English grammar words. A Roman-script prompt counts as an Indian language
+# only when its Indian-language words outnumber these (see _detect_romanized).
+_ENGLISH_FUNCTION_WORDS: frozenset[str] = frozenset({
+    "the", "a", "an", "of", "to", "and", "for", "in", "on", "under", "with",
+    "is", "are", "was", "were", "be", "been", "this", "that", "these",
+    "those", "my", "our", "your", "his", "her", "their", "its", "it",
+    "please", "from", "by", "as", "at", "which", "who", "whom", "what",
+    "how", "can", "could", "should", "will", "would", "shall", "may",
+    "not", "or", "if", "into", "against", "before", "after", "there",
+    "has", "have", "had", "did", "does", "about", "regarding", "whether",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -310,13 +362,28 @@ def _detect_romanized(text: str) -> str | None:
     """
     lower = text.lower()
     tokens = set(re.findall(r"\b[a-z]+\b", lower))
+    if not tokens:
+        return None
     best_lang: str | None = None
     best_count = 0
     for lang, keywords in _ROMANIZED_HINTS.items():
-        count = sum(1 for kw in keywords if kw in tokens)
-        if count >= _ROMANIZED_MIN_HITS and count > best_count:
+        count = len(tokens.intersection(keywords))
+        if count < _ROMANIZED_MIN_HITS:
+            continue
+        # Ties go to the non-Hindi language: its list holds words specific
+        # to it, while the Hindi list holds function words other
+        # languages share.
+        if count > best_count or (count == best_count and best_lang == "hi"):
             best_count = count
             best_lang = lang
+    if best_lang and best_count / len(tokens) < _ROMANIZED_MIN_SHARE:
+        return None
+    # An English sentence quoting a few Hinglish words ("Draft a reply to the
+    # notice under Section 138 of the NI Act. Client ne kaha hai ki ...") is
+    # an English prompt: it stays English unless the Indian-language words
+    # outnumber the English grammar words.
+    if best_lang and len(tokens & _ENGLISH_FUNCTION_WORDS) >= best_count:
+        return None
     return best_lang
 
 
@@ -392,6 +459,177 @@ def detect_language(text: str) -> str:
               lang_name=SUPPORTED_LANGUAGES.get(detected, "Unknown"),
               snippet=text[:80])
     return detected
+
+
+# ---------------------------------------------------------------------------
+# Explicitly requested output language ("in Hindi", "Hindi mein", "मराठीत")
+# ---------------------------------------------------------------------------
+# A user who names the language of the answer must get that language. Until
+# 2026-12-03 only the LLM intent extractor recognised such a request, and it
+# runs under a 10 s timeout that it missed on 21 of 33 live dev drafts that
+# day; on a miss the request fell back to `detect_language`, which reads the
+# script/words the prompt was TYPED in. So "Draft a legal notice in Marathi"
+# came back in English, and "notice ki reply Hindi mein draft karo" in
+# English (dev) or Punjabi (main). This deterministic reader closes that gap:
+# it needs no model call, so it cannot time out.
+#
+# Deliberately conservative:
+#   - only a request form counts ("in X", "into X", "X mein/me/lo/la/...",
+#     "translate/convert ... to X", "only X", native "हिंदी में", "मराठीत",
+#     "தமிழில்" ...); a bare language name ("Marathi notice", "Hindi
+#     Sahitya") does not;
+#   - a mention that describes the SOURCE ("is in Marathi", "written in
+#     Hindi", "from Marathi") does not count;
+#   - "Tamil Nadu", "English law", "Hindi medium" and similar are not
+#     language requests;
+#   - when two different languages are requested ("reply in English to the
+#     notice in Marathi") it returns None and the caller keeps its other
+#     signals (LLM intent, then script detection).
+
+_LATIN_LANG_NAMES: dict[str, str] = {
+    "hindi": "hi", "english": "en", "angrezi": "en", "angreji": "en",
+    "angrezee": "en", "marathi": "mr", "punjabi": "pa", "panjabi": "pa",
+    "gurmukhi": "pa", "tamil": "ta", "telugu": "te", "kannada": "kn",
+    "malayalam": "ml", "gujarati": "gu", "gujrati": "gu", "bengali": "bn",
+    "bangla": "bn", "urdu": "ur", "odia": "or", "oriya": "or",
+    "assamese": "as", "asomiya": "as", "sanskrit": "sa",
+}
+_LATIN_NAME_ALT = "|".join(sorted(_LATIN_LANG_NAMES, key=len, reverse=True))
+# Words that turn "<language> <word>" into something other than a language
+# request: "in Tamil Nadu", "in English law", "in Hindi medium".
+_LATIN_NOT_A_REQUEST_NEXT = (
+    r"(?!\s+(?:nadu|law|laws|court|courts|act|acts|medium|university|"
+    r"samaj|sahitya|film|films|movie|movies|news|newspaper|channel|"
+    r"community|people|speaking|family|families|origin|bar|board)\b)"
+)
+_LATIN_REQUEST_PATTERNS: tuple["re.Pattern[str]", ...] = tuple(
+    re.compile(p) for p in (
+        # "in Hindi", "into Marathi", "in simple Hindi", "in the Tamil language"
+        r"\b(?:in|into)\s+(?:the\s+)?(?:(?:pure|simple|plain|proper|formal|"
+        r"legal|easy|full|complete|only)\s+)?(" + _LATIN_NAME_ALT + r")\b"
+        + _LATIN_NOT_A_REQUEST_NEXT,
+        # "translate this to Hindi", "convert it to Marathi"
+        r"\b(?:translat\w*|convert\w*|chang\w*|rewrit\w*)\b[^.?!\n]{0,80}?"
+        r"\bto\s+(" + _LATIN_NAME_ALT + r")\b" + _LATIN_NOT_A_REQUEST_NEXT,
+        # Hinglish / Tanglish / ... postpositions: "Hindi mein", "Marathi
+        # madhe", "Telugu lo", "Tamil la", "Kannada alli", "Punjabi vich",
+        # "Gujarati ma", "Hindi bhasha mein". A bare "Marathi language" or
+        # "Urdu translation" is NOT a request — seen in real prompts as a
+        # department name ("Department of ... Marathi Language") and inside
+        # pasted text.
+        r"\b(" + _LATIN_NAME_ALT + r")(?:\s+(?:bhasha|bhasa|bhaasha|language))?"
+        r"\s*-?\s*(?:mein|me|mei|main|mai|mien|men|madhe|madhye|la|lo|loo|"
+        r"il|ilo|alli|ma|maa|mam|vich|wich|ch)\b",
+        # "only Hindi", "sirf Hindi", "fakt Marathi"
+        r"\b(?:only|purely|strictly|sirf|keval|fakt|fakta)\s+("
+        + _LATIN_NAME_ALT + r")\b" + _LATIN_NOT_A_REQUEST_NEXT,
+        # Fused Marathi locative: "marathit"
+        r"\b(marathit)\b",
+    )
+)
+_LATIN_FUSED: dict[str, str] = {"marathit": "mr"}
+# "is in Marathi", "written in Hindi", "received in Tamil": the language of a
+# document the user already has, not the language they want back.
+_SOURCE_BEFORE_RE = re.compile(
+    r"\b(?:is|was|are|were|written|typed|printed|received|published|"
+    r"available|issued|originally|already|been|drafted|filed|served|sent|"
+    r"from)\s+$"
+    # "This is a plaint in Bengali", "the notice was a letter in Marathi"
+    r"|\b(?:is|was|are|were)\s+(?:a|an|the|this|that|my|our|his|her|their)?"
+    r"\s*[a-z]+\s+$"
+)
+
+_INDIC_LETTER = r"(?![ऀ-෿])"
+_NATIVE_REQUEST_FORMS: tuple[tuple[str, str], ...] = (
+    # Hindi requested — written in Hindi, Marathi, Punjabi, Gujarati,
+    # Bengali, Tamil, Telugu, Kannada, Malayalam, Urdu, Odia script
+    ("hi", r"(?:हिंदी|हिन्दी)\s*(?:में|मे" + _INDIC_LETTER + r"|मध्ये|त"
+           + _INDIC_LETTER + r"|भाषा\s*में|भाषेत)"),
+    ("hi", r"ਹਿੰਦੀ\s*(?:ਵਿੱਚ|ਵਿਚ|'ਚ)"),
+    ("hi", r"(?:હિન્દી|હિંદી)\s*માં"),
+    ("hi", r"(?:হিন্দি|হিন্দী)\s*(?:তে|ভাষায়)"),
+    ("hi", r"(?:இந்தியில்|ஹிந்தியில்)"),
+    ("hi", r"హిందీ\s*లో"),
+    ("hi", r"ಹಿಂದಿ\s*(?:ಯಲ್ಲಿ|ಭಾಷೆಯಲ್ಲಿ)"),
+    ("hi", r"ഹിന്ദിയിൽ"),
+    ("hi", r"ہندی\s*میں"),
+    ("hi", r"ହିନ୍ଦୀ\s*ରେ"),
+    # English requested
+    ("en", r"(?:अंग्रेजी|अँग्रेजी|इंग्लिश|इंग्रजी)\s*(?:में|मे" + _INDIC_LETTER
+           + r"|मध्ये|त" + _INDIC_LETTER + r"|भाषा\s*में|भाषेत)"),
+    ("en", r"(?:ਅੰਗਰੇਜੀ|ਅੰਗ੍ਰੇਜੀ)\s*(?:ਵਿੱਚ|ਵਿਚ|'ਚ)"),
+    ("en", r"(?:અંગ્રેજી|ઇંગ્લિશ)\s*માં"),
+    ("en", r"(?:ইংরেজি|ইংরেজী)\s*তে|ইংৰাজীত"),
+    ("en", r"ஆங்கிலத்தில்"),
+    ("en", r"(?:ఆంగ్లం|ఇంగ్లీష్|ఇంగ్లీషు|ఇంగ్లిష్)\s*లో"),
+    ("en", r"(?:ಇಂಗ್ಲಿಷ್|ಇಂಗ್ಲೀಷ್)\s*ನಲ್ಲಿ|ಆಂಗ್ಲ\s*ದಲ್ಲಿ"),
+    ("en", r"ഇംഗ്ലീഷിൽ"),
+    ("en", r"(?:انگریزی|انگلش)\s*میں"),
+    ("en", r"ଇଂରାଜୀ\s*ରେ"),
+    # Regional languages requested
+    ("mr", r"मराठी\s*(?:त" + _INDIC_LETTER + r"|मध्ये|में|मे" + _INDIC_LETTER
+           + r"|भाषेत|भाषा\s*में)"),
+    ("pa", r"ਪੰਜਾਬੀ\s*(?:ਵਿੱਚ|ਵਿਚ|'ਚ|ਭਾਸ਼ਾ\s*ਵਿੱਚ)|पंजाबी\s*(?:में|मे"
+           + _INDIC_LETTER + r")"),
+    ("ta", r"தமிழில்|தமிழ்\s*மொழியில்|तमिल\s*में"),
+    ("te", r"తెలుగు\s*లో|तेलुगु\s*में"),
+    ("kn", r"ಕನ್ನಡ\s*(?:ದಲ್ಲಿ|ಭಾಷೆಯಲ್ಲಿ)|कन्नड\s*में"),
+    ("ml", r"മലയാളത്തിൽ|മലയാള\s*ഭാഷയിൽ"),
+    ("gu", r"ગુજરાતી\s*માં|गुजराती\s*में"),
+    ("bn", r"বাংলা\s*(?:য়|তে|ভাষায়)|(?:बंगाली|बांग्ला)\s*में"),
+    ("ur", r"(?:اردو|اُردو)\s*میں|उर्दू\s*में"),
+    ("or", r"ଓଡିଆ\s*(?:ରେ|ଭାଷାରେ)|(?:ओडिया|उडिया)\s*में"),
+    ("as", r"অসমীয়া\s*(?:ত|ভাষাত)"),
+)
+
+# Nukta, ZWJ/ZWNJ and Malayalam atomic chillus are written several ways by
+# different keyboards; fold them so one pattern matches every spelling.
+_FOLD_DROP = dict.fromkeys(map(ord, "़়਼઼଼಼‌‍"))
+_FOLD_MAP = {0x0D7A: "ണ്", 0x0D7B: "ന്", 0x0D7C: "ര്",
+             0x0D7D: "ല്", 0x0D7E: "ള്"}
+
+
+def _fold_indic(text: str) -> str:
+    import unicodedata
+    return (unicodedata.normalize("NFC", text)
+            .translate(_FOLD_DROP).translate(_FOLD_MAP))
+
+
+_NATIVE_REQUEST_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
+    (lang, re.compile(_fold_indic(p))) for lang, p in _NATIVE_REQUEST_FORMS
+)
+
+
+def requested_language(text: str) -> str | None:
+    """The response language the user explicitly asked for, or None.
+
+    Deterministic, no model call. Returns an ISO code from
+    SUPPORTED_LANGUAGES only when exactly one language is requested; see the
+    block comment above for what counts as a request.
+    """
+    if not text or not text.strip():
+        return None
+    folded = _fold_indic(text)
+    lower = folded.lower()
+    found: set[str] = set()
+    for pat in _LATIN_REQUEST_PATTERNS:
+        for m in pat.finditer(lower):
+            name = m.group(1)
+            if _SOURCE_BEFORE_RE.search(lower[max(0, m.start() - 30):m.start()]):
+                continue
+            lang = _LATIN_FUSED.get(name) or _LATIN_LANG_NAMES.get(name)
+            if lang:
+                found.add(lang)
+    for lang, pat in _NATIVE_REQUEST_PATTERNS:
+        if pat.search(folded):
+            found.add(lang)
+    found &= SUPPORTED_LANGUAGES.keys()
+    if len(found) == 1:
+        return next(iter(found))
+    if len(found) > 1:
+        log.debug("Several response languages requested; leaving it to the "
+                  "other signals", languages=sorted(found), snippet=text[:80])
+    return None
 
 
 def _format_intent_directives(intent) -> str:

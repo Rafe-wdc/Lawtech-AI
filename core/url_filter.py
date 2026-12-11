@@ -8,6 +8,11 @@ hosts are considered "our own" and allowed to appear in the response:
 - ``lawttorney.s3.<region>.amazonaws.com``  — High Court judgment PDFs
 - ``api.sci.gov.in``                         — Supreme Court PDFs (canonical)
 
+and, since 2026-12-01, the PDF folder of the AWS Open Data High Court
+dataset (``indian-high-court-judgments.s3.ap-south-1.amazonaws.com/data/pdf/``),
+where the Bombay 2025-26 PDFs our own copy cannot serve are public
+(``core.judgment_index._open_data_copy``).
+
 Three surfaces are scrubbed:
 
 1. ``source_metadata`` list in the final API payload — records whose only
@@ -43,6 +48,8 @@ _WHITELIST_PREFIXES: tuple[str, ...] = (
     "http://lawttorney.s3.",
     "https://api.sci.gov.in/",
     "http://api.sci.gov.in/",
+    # Judgment PDFs only: the dataset's metadata folders stay off the list.
+    "https://indian-high-court-judgments.s3.ap-south-1.amazonaws.com/data/pdf/",
 )
 
 

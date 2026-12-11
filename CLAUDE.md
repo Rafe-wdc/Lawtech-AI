@@ -214,8 +214,8 @@ judge call that decides single-pass vs per-section. Before touching
    prayer_relief_mismatch, canonical_example_substitution, etc.). Do NOT add
    per-rule regex/threshold checks anywhere — extend CRITIQUE_PROMPT instead.
 
-   **EXCEPTION (2026-09-02) — two failures are checked deterministically in
-   code, NOT through the critic.** Both were measured slipping past it:
+   **EXCEPTION (2026-09-02, extended 2026-11-11) — three failures are
+   checked outside the critic.** All three were measured slipping past it:
 
    - **Off-target language.** 4 of 42 regional drafts came back wholly or
      largely in English despite a regional request, two at a script ratio of
@@ -233,6 +233,31 @@ judge call that decides single-pass vs per-section. Before touching
      the retrieved statutes verbatim in English.
      `_missing_planned_sections` compares planned headings against emitted
      ones and repairs missing sections in pairs, capped and budget-gated.
+   - **Added facts (2026-11-11), its own LLM check, not the critic.** Drafts
+     stated details the client never gave: an "illiterate" complainant,
+     accused "accompanied by their musclemen", a litigant called "the
+     Complainant's wife", "aged parents wholly dependent on him", "no child
+     was born". On a complaint verified on oath each one is a false
+     statement. The NO ADDED ALLEGATIONS prompt rule reduced it without
+     stopping it, and the critic, given the source text, passed "filthy
+     abuse" and flagged formatting. `core.added_facts.check_added_facts`
+     runs after self-refine in `drafting_node`. Flash calls, one per ~8K-char
+     part of the draft, list details the client's account does not state;
+     two Flash confirm calls must both
+     find a detail unsupported. Code, not the model, then takes the words
+     out and refuses any correction that adds words of its own. A closing
+     note lists what was taken out. It fails closed: on error or a short
+     budget the draft ships unchanged and the request is marked unverified.
+     `ADDED_FACTS_CHECK=on|shadow|off`.
+
+   **Notes for the lawyer never reach the filed copy (2026-11-12).** The
+   warnings and notes a draft carries are for the screen (chat and draft
+   panel): "Details taken out", "Please check before filing", "Draft
+   incomplete", the language and case-law warnings, and the failed-search
+   line. `/pyapi/export` (Word and PDF, Markdown and panel paths) removes
+   them via `core/lawyer_notes.py`. A new note must open with a bold lead,
+   and that lead must be added to `DRAFT_NOTE_MARKERS`, or it will be
+   printed into the document the advocate files.
 
    The rule above still holds for everything else. The exception exists
    because the critic was observed mis-parsing and defaulting to `passes=True`
@@ -321,9 +346,13 @@ Contract:
 - On verifier unavailability: response ships with `x_audit_status="unverified"`
   in the SSE `done` envelope, WARN log with `reason`, in-process counter
   bump.
-- `core.audit_status.mark_unverified()` sets a request-scoped ContextVar
-  that `core.chat_runner` reads onto the `done` event. Envelope only —
-  do NOT show a user-facing banner (UI decision is Rohit's).
+- `core.audit_status.mark_unverified()` writes into a request-scoped
+  holder that `core.chat_runner` reads onto the `done` event. Envelope only —
+  do NOT show a user-facing banner (UI decision is Rohit's). The ContextVar
+  holds a mutable holder on purpose: LangGraph runs each node with a COPY
+  of the request context, so a plain `ContextVar.set` inside a node never
+  reaches `chat_runner` (it didn't until 2026-11-12). Any new request-scoped
+  flag a node must report back needs the same holder pattern.
 - Grep `agent.log` for `self_refine_critic_unavailable`,
   `stream_final_reconciled identical=False`, or a `self_refine_completed
   outcome=unverified_*` line — any hit means regression.
@@ -371,6 +400,66 @@ Byte-for-byte after layout normalization:
 - Regression tests: `tests/test_stream_final_consistency.py` (13 tests
   covering BR / HR / table rows / split tags / adversarial `<script>`
   fragments / safety valve).
+
+## Background runs (do not regress)
+
+`BACKGROUND_RUNS=on` moves generation for `/pyapi/chat` and
+`/pyapi/search/stream` out of the HTTP request into the runner process
+(`workers/run_worker.py`, unit `lawttorney-runner@.service`). Both talk only
+through `core/run_store.py` (Postgres; SQLite locally). Operations:
+DEPLOYMENT.md "Background runs". Design: `Background_Runs_Implementation_Plan.md`.
+
+- **The endpoints and the runner share one code path.** `/pyapi/chat`'s
+  file processing + pipeline is `gateway._chat_request_events`;
+  `/pyapi/search/stream`'s is `gateway._search_stream_events`. Change
+  behaviour there, never in a copy, or inline and background answers drift.
+- **Every runner write is fenced** by its lease token (`append_events`,
+  `heartbeat`, `finalize` match `lease_token` and `status='running'`). A new
+  write path for the holder must do the same, or a runner whose lease
+  expired can corrupt a run another runner now owns.
+- **A run saves its turn at most once.** The pipeline passes `run_id` to
+  `chat_store.save_turn` (`messages.run_id`, partial unique index). Any new
+  save_turn call inside the pipeline must pass `run_id=i.run_id or ""`.
+- **One active run per thread** (partial unique index on `runs(thread_id)`).
+  It also protects the LangGraph checkpoint, which is keyed by thread. A
+  second request on a busy thread gets 409 with `active_run_id`.
+- **The outbox row is written in the same transaction as the terminal
+  status** (`finalize`, `cancel`, sweeper). Never notify Node from anywhere
+  else.
+- **Exactly one side saves an answer to Node's chat history.** Node's
+  store-history endpoint keeps every call as a new record and deducts tokens
+  each time (it does not dedupe). Python sends only finished answers no app
+  was showing (`run_outbox.plan_delivery`); the app saves the ones it showed.
+  The decision is made before the final events are written and stamped on
+  the `done` event as `history_saved_by_server`, so an app replaying a run
+  knows whether to call StoreHistory. A new terminal path must call
+  `_insert_outbox(..., pending=final)` before appending and pass the events
+  through `with_history_flag`.
+- **Retry only before output.** LangGraph does not resume a crashed run; the
+  sweeper re-queues a run only if it stored nothing but progress events
+  (`SAFE_PRE_OUTPUT_TYPES`). A new event type that shows text or causes a
+  side effect (files saved, a draft stored) must NOT be added to that set.
+- **Replayed events are the stored events.** Each carries `seq`; live and
+  reattach use the same "seq > N" read, so nothing is sent twice. Do not
+  emit events to a tail that are not in `run_events` (except the front
+  door's `thread_id` / `run_id` preface and `: ping` comments).
+- **A runner must not freeze silently** (prod froze 17 h on 4-5 Dec 2026:
+  throttled at MemoryHigh, never killed, runs stuck, pages on "Thinking...").
+  It replaces itself above `RUNNER_RECYCLE_MB` of private memory (normal
+  drain, then `os.execv`, same PID); it pings the systemd watchdog from its
+  event loop (never from a thread: a thread keeps pinging while the loop is
+  frozen), also during the drain; and while no runner is alive `tail_run`
+  ends a watched run nobody will finish via `RunStore.fail_stranded`, which
+  never re-queues.
+- Run endpoints are owner-only when `USER_AUTH_MODE` is `optional` or
+  `required` (`core/user_auth.py`; 404, not 403). `core/identity.py` is a
+  different thing: it keeps the model provider out of answers.
+
+Tests: `tests/test_run_store.py`, `test_run_worker.py`,
+`test_run_endpoints.py` (real uvicorn + runner over TCP), `test_run_outbox.py`,
+`test_run_bus.py`, `test_chat_store_run_id.py`, `test_user_auth.py`,
+`test_run_stranded_tail.py`. Set
+`TEST_POSTGRES_URL` to a scratch database to run the Postgres variants.
 
 ## Code Style
 

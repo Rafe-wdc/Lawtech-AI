@@ -1,4 +1,5 @@
-"""Case workspace HTTP API. Slice 1: cases. Slice 2: documents, status, soft delete.
+"""Case workspace HTTP API. Slice 1: cases. Slice 2: documents, status, soft
+delete. Slice 4: brief generation and the suggestion approval queue.
 
 Mounted by ``core/gateway.py`` only when ``CASE_WORKSPACE_ENABLED`` is on, so
 with the flag off every path under ``/pyapi/cases`` is a plain 404.
@@ -19,6 +20,14 @@ worker marks ``duplicate`` after confirming the sha256 (decision 30 Oct).
 
 Logging rule: ids, sizes, codes and outcomes only. Never a filename.
 
+Slice 4: ``POST /{case_id}/brief`` queues one brief (202; 409 while one is
+in flight or when no document is ready), the worker fills it, ``GET
+/{case_id}/brief`` returns the latest with its status. Suggestions (missing
+documents, next steps, client questions) are ``pending`` until an advocate or
+associate approves or rejects them; who may do what per kind comes from
+``config/case_rules.py`` (E1) and the caller's role from the JWT's role
+claim (``CASE_JWT_ROLE_CLAIM``). No role claim -> 403 ``role_required``.
+
 The router is built by a factory so the gateway can pass its slowapi limiter
 (defined in ``core/gateway.py``; importing it here would be circular and would
 pull the whole agent graph into tests). Tests build the router without one.
@@ -35,19 +44,23 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from config.case_types import MATTER_TYPES, SIDES, STAGES, as_suggestions
 from core import settings as _settings
 from core.auth import require_user_key
-from core.case_auth import resolve_case_user
+from core.case_auth import resolve_case_role, resolve_case_user
 from core.case_models import (
     CASE_NUMBER_MAX, CNR_MAX, FILENAME_MAX, OBJECTIVE_MAX, SHORT_MAX, SLUG_MAX, TITLE_MAX,
+    BriefListOut, BriefOut, BriefRequestOut,
     CaseCreate, CaseDeleteOut, CaseListOut, CaseMetaOut, CaseOut, CaseStatusOut, CaseUpdate,
     DocumentCompleteOut, DocumentDeleteOut, DocumentListOut, DocumentOut, DocumentPresignIn,
-    DocumentPresignOut, DownloadOut,
+    DocumentPresignOut, DownloadOut, SuggestionDecisionIn, SuggestionListOut, SuggestionOut,
 )
+from core.case_rules import load_rules
 from core.case_s3 import get_case_s3, raw_key
 from core.case_sniff import SNIFF_BYTES, SUPPORTED_TYPES, canonical_mime, is_media_ext, matches, sanitise_filename
 from core.case_store import (
-    ACTION_CASE_CREATE, ACTION_CASE_DELETE, ACTION_CASE_UPDATE,
+    ACTION_BRIEF_REQUEST, ACTION_CASE_CREATE, ACTION_CASE_DELETE, ACTION_CASE_UPDATE,
     ACTION_DOC_COMPLETE, ACTION_DOC_DELETE, ACTION_DOC_DOWNLOAD, ACTION_DOC_PRESIGN,
+    ACTION_SUGGESTION_APPROVE, ACTION_SUGGESTION_REJECT,
     DOC_FAILED, DOC_QUEUED, DOC_UNSUPPORTED, DOC_UPLOADING,
+    SUGGESTION_APPROVED, SUGGESTION_REJECTED, SUGGESTION_STATUSES,
     CaseLimitError, CaseStoreProtocol, get_case_store,
 )
 from core.logger import get_logger, get_request_id, short_err
@@ -96,6 +109,10 @@ def _download_ttl() -> int:
 
 def _purge_grace_days() -> int:
     return max(0, _cfg("CASE_PURGE_GRACE_DAYS", 7))
+
+
+def _brief_max_attempts() -> int:
+    return _cfg("CASE_BRIEF_MAX_ATTEMPTS", 3)
 
 
 def _job_max_attempts() -> int:
@@ -427,5 +444,147 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         await store.record_audit(out["case_id"], user_id, ACTION_DOC_DELETE, object_id=out["doc_id"],
                                  request_id=_req_id(request))
         return out
+
+    # ---- slice 4: brief -----------------------------------------------------
+
+    @router.post("/{case_id}/brief", response_model=BriefRequestOut, status_code=status.HTTP_202_ACCEPTED)
+    @_rl
+    async def request_brief(
+        request: Request,
+        case_id: str,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        """Queue a brief over the case's ready documents. One at a time per
+        case; the worker fills it. Poll ``GET /{case_id}/brief`` or ``/status``."""
+        try:
+            brief = await store.request_brief(case_id, user_id, max_attempts=_brief_max_attempts())
+        except CaseLimitError as e:
+            raise HTTPException(status_code=409, detail={"code": e.code})
+        if brief is None:
+            raise _not_found()
+        await store.record_audit(brief["case_id"], user_id, ACTION_BRIEF_REQUEST, object_id=brief["brief_id"],
+                                 request_id=_req_id(request))
+        return brief
+
+    @router.get("/{case_id}/brief", response_model=BriefOut)
+    @_rl
+    async def latest_brief(
+        request: Request,
+        case_id: str,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        brief = await store.get_brief(case_id, user_id)
+        if brief is None:
+            raise _not_found("Brief")
+        await store.record_view(brief["case_id"], user_id, _req_id(request), _view_window_sec())
+        return brief
+
+    @router.get("/{case_id}/briefs", response_model=BriefListOut)
+    @_rl
+    async def list_briefs(
+        request: Request,
+        case_id: str,
+        limit: int = Query(20, ge=1, le=100),
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        items = await store.list_briefs(case_id, user_id, limit=limit)
+        if items is None:
+            raise _not_found()
+        return BriefListOut(items=items, total=len(items))
+
+    @router.get("/{case_id}/briefs/{brief_id}", response_model=BriefOut)
+    @_rl
+    async def get_brief(
+        request: Request,
+        case_id: str,
+        brief_id: str,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        brief = await store.get_brief(case_id, user_id, brief_id=brief_id)
+        if brief is None:
+            raise _not_found("Brief")
+        await store.record_view(brief["case_id"], user_id, _req_id(request), _view_window_sec())
+        return brief
+
+    # ---- slice 4: suggestions (E1 approval queue) ---------------------------
+
+    @router.get("/{case_id}/suggestions", response_model=SuggestionListOut)
+    @_rl
+    async def list_suggestions(
+        request: Request,
+        case_id: str,
+        status_filter: Optional[str] = Query(None, alias="status", max_length=20),
+        kind: Optional[str] = Query(None, max_length=40),
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        if status_filter is not None and status_filter not in SUGGESTION_STATUSES:
+            raise HTTPException(status_code=422, detail={"code": "bad_status", "allowed": list(SUGGESTION_STATUSES)})
+        all_items = await store.list_suggestions(case_id, user_id, status=None, kind=kind)
+        if all_items is None:
+            raise _not_found()
+        counts: dict[str, int] = {}
+        for it in all_items:
+            counts[it["status"]] = counts.get(it["status"], 0) + 1
+        items = [it for it in all_items if status_filter is None or it["status"] == status_filter]
+        return SuggestionListOut(items=items, total=len(items), counts=counts)
+
+    async def _decide(request: Request, case_id: str, suggestion_id: str, body: Optional[SuggestionDecisionIn],
+                      user_id: str, role: str, store: CaseStoreProtocol, *, approve: bool):
+        sg = await store.get_suggestion(case_id, suggestion_id, user_id)
+        if sg is None:
+            raise _not_found("Suggestion")
+        if not role:
+            raise HTTPException(status_code=403, detail={"code": "role_required",
+                                                         "roles": list(load_rules().roles)})
+        rules = load_rules()
+        try:
+            allowed = (rules.can_approve if approve else rules.can_reject)(
+                sg["kind"], role, bool(sg.get("involves_filing_or_deadline")))
+        except KeyError:
+            allowed = False
+        if not allowed:
+            raise HTTPException(status_code=403, detail={
+                "code": "role_not_allowed", "role": role, "kind": sg["kind"],
+                "involves_filing_or_deadline": bool(sg.get("involves_filing_or_deadline"))})
+        new_status = SUGGESTION_APPROVED if approve else SUGGESTION_REJECTED
+        out = await store.decide_suggestion(case_id, suggestion_id, user_id, status=new_status, decided_by=user_id,
+                                            decided_role=role, note=body.note if body else None)
+        if out is None:
+            raise _not_found("Suggestion")
+        await store.record_audit(out["case_id"], user_id,
+                                 ACTION_SUGGESTION_APPROVE if approve else ACTION_SUGGESTION_REJECT,
+                                 object_id=out["suggestion_id"], request_id=_req_id(request))
+        return out
+
+    @router.post("/{case_id}/suggestions/{suggestion_id}/approve", response_model=SuggestionOut)
+    @_rl
+    async def approve_suggestion(
+        request: Request,
+        case_id: str,
+        suggestion_id: str,
+        body: Optional[SuggestionDecisionIn] = None,
+        user_id: str = Depends(resolve_case_user),
+        role: str = Depends(resolve_case_role),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        return await _decide(request, case_id, suggestion_id, body, user_id, role, store, approve=True)
+
+    @router.post("/{case_id}/suggestions/{suggestion_id}/reject", response_model=SuggestionOut)
+    @_rl
+    async def reject_suggestion(
+        request: Request,
+        case_id: str,
+        suggestion_id: str,
+        body: Optional[SuggestionDecisionIn] = None,
+        user_id: str = Depends(resolve_case_user),
+        role: str = Depends(resolve_case_role),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        return await _decide(request, case_id, suggestion_id, body, user_id, role, store, approve=False)
 
     return router

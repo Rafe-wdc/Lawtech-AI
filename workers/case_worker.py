@@ -7,9 +7,11 @@ and refreshes this worker's ``case_workers`` row. A missed renewal (the lock
 was reclaimed by another worker) stops the job without writing anything.
 
 Job types: ``ingest`` (core/case_ingest.py: download, sha256 dedupe,
-extraction in a killable child process, sidecar) and ``purge``
+extraction in a killable child process, sidecar), ``purge``
 (core/case_purge.py: every object version under the deleted case or document,
-then the free-text fields on the tombstoned rows).
+then the free-text fields on the tombstoned rows) and ``brief``
+(core/case_brief.py: sidecars -> prompt -> one guarded model call -> filter ->
+``case_briefs`` + ``case_suggestions``).
 
 Outcomes per attempt: permanent errors fail the document on the spot;
 transient ones go back to the queue with backoff (``CASE_RETRY_BACKOFF_SEC``)
@@ -41,6 +43,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional, Sequence
 
+from core.case_brief import BriefJobError, run_brief_job
 from core.case_extract import DEFAULT_ENTRY
 from core.case_ingest import (
     IngestError, JobAborted, job_dir, remove_job_dir, run_ingest_job, sweep_case_tmp,
@@ -48,7 +51,7 @@ from core.case_ingest import (
 from core.case_purge import PurgeRefused, run_purge_job
 from core.case_store import (
     DOC_DELETED, DOC_FAILED, DOC_PROCESSING, DOC_QUEUED,
-    JOB_CANCELLED, JOB_DONE, JOB_FAILED, JOB_INGEST, JOB_PURGE,
+    JOB_BRIEF, JOB_CANCELLED, JOB_DONE, JOB_FAILED, JOB_INGEST, JOB_PURGE,
 )
 from core.logger import get_logger, short_err
 
@@ -117,7 +120,7 @@ class CaseWorker:
                  backoff_s: Sequence[int] = DEFAULT_BACKOFF_S, housekeeping_every_s: int = 600,
                  upload_expire_hours: int = 24, tmp_sweep_age_s: int = 3600, shutdown_grace_s: float = 30,
                  in_process: bool = False, extract_entry: str = DEFAULT_ENTRY, classify: bool = False,
-                 job_types: Optional[Sequence[str]] = None):
+                 job_types: Optional[Sequence[str]] = None, brief_llm=None, statute_lookup=None):
         self.store, self.s3 = store, s3
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self.lock_ttl_s = int(lock_ttl_s)
@@ -133,6 +136,8 @@ class CaseWorker:
         self.extract_entry = extract_entry or DEFAULT_ENTRY
         self.classify = bool(classify)
         self.job_types = tuple(job_types) if job_types else None
+        self.brief_llm = brief_llm                # tests inject a fake model; None = the guarded Gemini call
+        self.statute_lookup = statute_lookup      # D1 row 4 hook; None = law stays references only
         self.started_at = datetime.now(timezone.utc)
         self.stats = {"done": 0, "failed": 0, "claimed": 0}
         self._stop = threading.Event()
@@ -230,6 +235,8 @@ class CaseWorker:
                 outcome = self._run_ingest(job, abort, lost, started)
             elif job["type"] == JOB_PURGE:
                 outcome = self._run_purge(job, lost, started)
+            elif job["type"] == JOB_BRIEF:
+                outcome = self._run_brief(job, lost, started)
             else:
                 self.store.finish_job_sync(jid, self.worker_id, JOB_CANCELLED, error_code="unknown_type",
                                            started_at=started)
@@ -254,6 +261,8 @@ class CaseWorker:
             if self.store.mark_processing_sync(job["doc_id"], job["case_id"]):
                 self.store.finish_document_sync(job["doc_id"], job["case_id"], status=DOC_FAILED,
                                                 error_code="worker_lost", error_detail="attempts exhausted")
+        elif job["type"] == JOB_BRIEF:
+            self._fail_brief_row(job, "worker_lost", "attempts exhausted by reclaims")
         self.store.finish_job_sync(job["job_id"], self.worker_id, JOB_FAILED, error_code="worker_lost",
                                    error="attempts exhausted by reclaims", started_at=started)
         log.warning("Job failed: attempts exhausted by reclaims", job=job["job_id"][:8], attempts=job["attempts"])
@@ -346,6 +355,37 @@ class CaseWorker:
         self.store.finish_job_sync(jid, self.worker_id, JOB_DONE, started_at=started)
         return "done"
 
+    def _run_brief(self, job: dict, lost: threading.Event, started: datetime) -> str:
+        jid = job["job_id"]
+        try:
+            run_brief_job(job, store=self.store, s3=self.s3, llm=self.brief_llm, statute_lookup=self.statute_lookup)
+        except BriefJobError as e:
+            out = self._close_error(job, None, e.code, e.detail, e.permanent, started, lost)
+            if out == "failed" and not e.permanent:               # transient error, attempts exhausted
+                self._fail_brief_row(job, e.code, e.detail)
+            return out
+        except Exception as e:                                   # noqa: BLE001
+            log.error("Brief crashed", job=jid[:8], error=short_err(e))
+            out = self._close_error(job, None, "internal", short_err(e), False, started, lost)
+            if out == "failed":
+                self._fail_brief_row(job, "internal", short_err(e))
+            return out
+        if lost.is_set():
+            return "lost"
+        self.store.finish_job_sync(jid, self.worker_id, JOB_DONE, started_at=started)
+        return "done"
+
+    def _fail_brief_row(self, job: dict, code: str, detail: str) -> None:
+        """The brief row the advocate polls must never stay ``running`` after
+        its job is closed as failed."""
+        try:
+            bid = self.store.brief_for_job_sync(job["job_id"])
+            if bid:
+                self.store.finish_brief_sync(bid, job["case_id"], status="failed", error_code=code,
+                                             error_detail=detail)
+        except Exception as e:                                   # noqa: BLE001
+            log.warning("Could not fail the brief row", job=job["job_id"][:8], error=short_err(e))
+
     def _record(self, job: dict, outcome: str, t0: float) -> None:
         elapsed = time.monotonic() - t0
         good = outcome in GOOD_OUTCOMES
@@ -358,6 +398,8 @@ class CaseWorker:
             METRICS["case_jobs_total"].labels(type=job["type"], outcome=outcome).inc()
             if job["type"] == JOB_INGEST:
                 METRICS["case_ingest_seconds"].observe(elapsed)
+            elif job["type"] == JOB_BRIEF:
+                METRICS["case_brief_seconds"].observe(elapsed)
         except Exception:
             pass
         try:

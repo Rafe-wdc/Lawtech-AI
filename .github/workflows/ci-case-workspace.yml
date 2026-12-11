@@ -13,16 +13,21 @@ on:
       - "core/case_*.py"
       - "core/jwt_auth.py"
       - "config/case_types.py"
+      - "config/case_rules.py"
+      - "config/case_playbooks/**"
       - "workers/**"
       - "tests/test_case_*.py"
       - "tests/case_support.py"
       - "scripts/case_bucket_smoke.py"
+      - "scripts/case_playbook_render.py"
       - "core/file_processor.py"
       - "core/metrics.py"
+      - "core/bench_research_llm.py"
+      - "scripts/mint_dev_jwt.py"
       - "requirements-ci-case.txt"
       - ".github/workflows/ci-case-workspace.yml"
   push:
-    branches: ["dev", "feat/case-workspace-slice3"]
+    branches: ["dev", "feat/case-workspace-slice4"]
 
 jobs:
   case-tests:
@@ -61,5 +66,7 @@ jobs:
           tests/test_case_jwt_auth.py tests/test_case_auth.py tests/test_case_routes.py tests/test_case_health.py
           tests/test_case_sniff.py tests/test_case_s3.py tests/test_case_documents.py
           tests/test_case_extract.py tests/test_case_worker.py
+          tests/test_case_playbook.py tests/test_case_rules.py tests/test_case_deadlines.py tests/test_case_brief.py
           tests/test_case_store_pg.py tests/test_case_store_pg_docs.py tests/test_case_store_pg_jobs.py
+          tests/test_case_store_pg_briefs.py
           -q -p no:cacheprovider

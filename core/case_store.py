@@ -169,10 +169,71 @@ _SCHEMA_V3: list[str] = [
     "ALTER TABLE case_workers ADD COLUMN IF NOT EXISTS current_job_id UUID",
 ]
 
+_SCHEMA_V4: list[str] = [
+    # Slice 4: the brief and the approval queue. ``brief`` holds the filtered
+    # sections (JSONB); ``checks`` what the filter removed, rewrote or flagged;
+    # ``inputs`` the document ids and pack labels the brief was built from.
+    # Free text lives only in ``brief``/``checks``/``inputs`` so a case purge
+    # blanks them in one UPDATE.
+    """CREATE TABLE IF NOT EXISTS case_briefs (
+        brief_id         UUID PRIMARY KEY,
+        case_id          UUID NOT NULL REFERENCES cases(case_id),
+        owner_user_id    TEXT NOT NULL,
+        version          INTEGER NOT NULL,
+        status           TEXT NOT NULL,
+        job_id           UUID,
+        requested_by     TEXT NOT NULL,
+        playbook_id      TEXT,
+        model_requested  TEXT,
+        model_version    TEXT,
+        inputs           JSONB NOT NULL DEFAULT '{}'::jsonb,
+        brief            JSONB,
+        checks           JSONB NOT NULL DEFAULT '[]'::jsonb,
+        meta             JSONB NOT NULL DEFAULT '{}'::jsonb,
+        error_code       TEXT,
+        error_detail     TEXT,
+        created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+        started_at       TIMESTAMPTZ,
+        finished_at      TIMESTAMPTZ,
+        updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+        purged_at        TIMESTAMPTZ,
+        UNIQUE (case_id, version)
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_case_briefs_case ON case_briefs (case_id, version DESC)""",
+    # one brief in flight per case
+    """CREATE UNIQUE INDEX IF NOT EXISTS uq_case_jobs_active_brief_per_case
+         ON case_jobs (case_id) WHERE type = 'brief' AND status IN ('queued','running')""",
+    # Suggestions: one row per (case, key); a later brief that proposes the
+    # same thing updates the payload and the brief id but keeps the decision
+    # (E2: a rejected suggestion is not re-shown as new).
+    """CREATE TABLE IF NOT EXISTS case_suggestions (
+        suggestion_id    UUID PRIMARY KEY,
+        seq              BIGSERIAL NOT NULL,
+        case_id          UUID NOT NULL REFERENCES cases(case_id),
+        brief_id         UUID NOT NULL,
+        kind             TEXT NOT NULL,
+        key              TEXT NOT NULL,
+        payload          JSONB NOT NULL,
+        involves_filing_or_deadline BOOLEAN NOT NULL DEFAULT FALSE,
+        status           TEXT NOT NULL DEFAULT 'pending',
+        decided_by       TEXT,
+        decided_role     TEXT,
+        decided_at       TIMESTAMPTZ,
+        decision_note    TEXT,
+        created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+        purged_at        TIMESTAMPTZ,
+        UNIQUE (case_id, key)
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_case_suggestions_case_status
+         ON case_suggestions (case_id, status, created_at)""",
+]
+
 MIGRATIONS: list[tuple[int, list[str]]] = [
     (1, _SCHEMA_V1),
     (2, _SCHEMA_V2),
     (3, _SCHEMA_V3),
+    (4, _SCHEMA_V4),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]
@@ -217,6 +278,15 @@ class CaseStoreProtocol(Protocol):
                                    purge_after_days: int) -> Optional[dict]: ...
     async def soft_delete_case(self, case_id: str, owner_user_id: str, purge_after_days: int) -> Optional[dict]: ...
     async def case_status(self, case_id: str, owner_user_id: str) -> Optional[dict]: ...
+    # slice 4
+    async def request_brief(self, case_id: str, owner_user_id: str, *, max_attempts: int) -> Optional[dict]: ...
+    async def get_brief(self, case_id: str, owner_user_id: str, brief_id: Optional[str] = None) -> Optional[dict]: ...
+    async def list_briefs(self, case_id: str, owner_user_id: str, limit: int) -> Optional[list[dict]]: ...
+    async def list_suggestions(self, case_id: str, owner_user_id: str, status: Optional[str],
+                               kind: Optional[str]) -> Optional[list[dict]]: ...
+    async def get_suggestion(self, case_id: str, suggestion_id: str, owner_user_id: str) -> Optional[dict]: ...
+    async def decide_suggestion(self, case_id: str, suggestion_id: str, owner_user_id: str, *, status: str,
+                                decided_by: str, decided_role: str, note: Optional[str]) -> Optional[dict]: ...
 
 
 def _as_uuid(value: str) -> Optional[uuid.UUID]:
@@ -268,6 +338,7 @@ DOC_COLUMNS = (
 
 JOB_INGEST = "ingest"
 JOB_PURGE = "purge"
+JOB_BRIEF = "brief"
 JOB_QUEUED = "queued"
 JOB_RUNNING = "running"
 JOB_DONE = "done"
@@ -288,6 +359,29 @@ ACTION_DOC_DELETE = "doc_delete"
 ACTION_DOC_EXPIRE = "doc_expire"
 ACTION_DOC_PURGE = "doc_purge"
 ACTION_CASE_PURGE = "case_purge"
+
+# slice 4
+BRIEF_QUEUED = "queued"
+BRIEF_RUNNING = "running"
+BRIEF_READY = "ready"
+BRIEF_FAILED = "failed"
+BRIEF_COLUMNS = (
+    "brief_id", "case_id", "version", "status", "job_id", "requested_by", "playbook_id",
+    "model_requested", "model_version", "inputs", "brief", "checks", "meta", "error_code", "error_detail",
+    "created_at", "started_at", "finished_at", "updated_at",
+)
+SUGGESTION_PENDING = "pending"
+SUGGESTION_APPROVED = "approved"
+SUGGESTION_REJECTED = "rejected"
+SUGGESTION_STATUSES = (SUGGESTION_PENDING, SUGGESTION_APPROVED, SUGGESTION_REJECTED)
+SUGGESTION_COLUMNS = (
+    "suggestion_id", "case_id", "brief_id", "kind", "key", "payload", "involves_filing_or_deadline",
+    "status", "decided_by", "decided_role", "decided_at", "decision_note", "created_at", "updated_at",
+)
+ACTION_BRIEF_REQUEST = "brief_request"
+ACTION_BRIEF_VIEW = "brief_view"
+ACTION_SUGGESTION_APPROVE = "suggestion_approve"
+ACTION_SUGGESTION_REJECT = "suggestion_reject"
 SYSTEM_USER = "system"
 
 
@@ -310,6 +404,37 @@ def _row_to_job(row: dict) -> dict:
         if isinstance(v, datetime) and not v.tzinfo:
             out[k] = v.replace(tzinfo=timezone.utc)
     out["history"] = list(out.get("history") or [])
+    return out
+
+
+def _tz(v):
+    return v.replace(tzinfo=timezone.utc) if isinstance(v, datetime) and not v.tzinfo else v
+
+
+def _row_to_brief(row: dict, with_body: bool = True) -> dict:
+    out = {k: row.get(k) for k in BRIEF_COLUMNS}
+    for k in ("brief_id", "case_id", "job_id"):
+        if out.get(k) is not None:
+            out[k] = str(out[k])
+    for k in ("created_at", "started_at", "finished_at", "updated_at"):
+        out[k] = _tz(out.get(k))
+    out["inputs"] = dict(out.get("inputs") or {})
+    out["checks"] = list(out.get("checks") or [])
+    out["meta"] = dict(out.get("meta") or {})
+    if not with_body:
+        out["brief"] = None
+    return out
+
+
+def _row_to_suggestion(row: dict) -> dict:
+    out = {k: row.get(k) for k in SUGGESTION_COLUMNS}
+    for k in ("suggestion_id", "case_id", "brief_id"):
+        if out.get(k) is not None:
+            out[k] = str(out[k])
+    for k in ("decided_at", "created_at", "updated_at"):
+        out[k] = _tz(out.get(k))
+    out["payload"] = dict(out.get("payload") or {})
+    out["involves_filing_or_deadline"] = bool(out.get("involves_filing_or_deadline"))
     return out
 
 
@@ -836,13 +961,25 @@ class CaseStore:
             counts = {r["status"]: int(r["n"]) for r in conn.execute(
                 """SELECT status, COUNT(*) AS n FROM case_documents
                     WHERE case_id = %s AND status <> 'deleted' GROUP BY status""", (cid,)).fetchall()}
+            latest = conn.execute(
+                """SELECT brief_id, version, status, finished_at, error_code FROM case_briefs
+                    WHERE case_id = %s ORDER BY version DESC LIMIT 1""", (cid,)).fetchone()
+            pend = conn.execute(
+                """SELECT COUNT(*) AS n FROM case_suggestions WHERE case_id = %s AND status = 'pending'""",
+                (cid,)).fetchone()
         updated = case["updated_at"]
         if isinstance(updated, datetime) and not updated.tzinfo:
             updated = updated.replace(tzinfo=timezone.utc)
+        brief = None
+        if latest:
+            brief = {"brief_id": str(latest["brief_id"]), "version": int(latest["version"]),
+                     "status": latest["status"], "finished_at": _tz(latest["finished_at"]),
+                     "error_code": latest["error_code"]}
         return {
             "case_id": str(cid), "status": case["status"], "doc_count": int(case["doc_count"]),
             "bytes_total": int(case["bytes_total"]), "updated_at": updated, "documents": counts,
             "pending": sum(counts.get(s, 0) for s in (DOC_UPLOADING, DOC_QUEUED, DOC_PROCESSING)),
+            "brief": brief, "suggestions_pending": int(pend["n"]) if pend else 0,
         }
 
     async def case_status(self, case_id: str, owner_user_id: str) -> Optional[dict]:
@@ -1205,7 +1342,7 @@ class CaseStore:
         tombstoned case and the filename on every tombstoned document."""
         cid = _as_uuid(case_id)
         if cid is None:
-            return {"case": 0, "documents": 0}
+            return {"case": 0, "documents": 0, "briefs": 0, "suggestions": 0}
         self.ensure_schema()
         with self._get_pool().connection() as conn:
             c = conn.execute(
@@ -1217,11 +1354,285 @@ class CaseStore:
                 d = conn.execute(
                     """UPDATE case_documents SET filename = '', purged_at = now(), updated_at = now()
                         WHERE case_id = %s AND status = %s""", (cid, DOC_DELETED)).rowcount
+                b = conn.execute(
+                    """UPDATE case_briefs SET brief = NULL, checks = '[]'::jsonb, inputs = '{}'::jsonb,
+                                              meta = '{}'::jsonb, error_detail = NULL, purged_at = now(),
+                                              updated_at = now()
+                        WHERE case_id = %s AND purged_at IS NULL""", (cid,)).rowcount
+                sg = conn.execute(
+                    """UPDATE case_suggestions SET payload = '{}'::jsonb, decision_note = NULL, purged_at = now(),
+                                                   updated_at = now()
+                        WHERE case_id = %s AND purged_at IS NULL""", (cid,)).rowcount
                 conn.execute(
                     "INSERT INTO case_audit (case_id, user_id, action, object_id) VALUES (%s, %s, %s, %s)",
                     (cid, SYSTEM_USER, ACTION_CASE_PURGE, f"{cid}:{int(versions_deleted)}"))
+            else:
+                b = sg = 0
             conn.commit()
-        return {"case": int(c), "documents": int(d)}
+        return {"case": int(c), "documents": int(d), "briefs": int(b), "suggestions": int(sg)}
+
+    # ------------------------------------------------------- briefs (slice 4)
+
+    def _request_brief_sync(self, case_id: str, owner_user_id: str, *, max_attempts: int) -> Optional[dict]:
+        """Next brief version as ``queued`` plus its ``brief`` job, in one
+        transaction. The case row is locked so two requests cannot both pass
+        the in-flight check; the partial unique index on ``case_jobs`` is the
+        second guard. Raises ``CaseLimitError`` with ``case_not_active``,
+        ``no_ready_documents`` or ``brief_in_progress``."""
+        import psycopg
+        cid = _as_uuid(case_id)
+        if cid is None:
+            return None
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            case = conn.execute(
+                """SELECT case_id, status FROM cases
+                    WHERE case_id = %s AND owner_user_id = %s AND status <> 'deleted' FOR UPDATE""",
+                (cid, owner_user_id)).fetchone()
+            if case is None:
+                conn.rollback()
+                return None
+            if case["status"] != "active":
+                conn.rollback()
+                raise CaseLimitError("case_not_active")
+            docs = conn.execute(
+                """SELECT doc_id, status, text_key FROM case_documents
+                    WHERE case_id = %s AND status <> 'deleted' ORDER BY created_at""", (cid,)).fetchall()
+            ready = [str(d["doc_id"]) for d in docs if d["status"] == DOC_READY and d["text_key"]]
+            if not ready:
+                conn.rollback()
+                raise CaseLimitError("no_ready_documents")
+            active = conn.execute(
+                """SELECT 1 FROM case_briefs WHERE case_id = %s AND status IN ('queued','running')
+                    UNION ALL
+                   SELECT 1 FROM case_jobs WHERE case_id = %s AND type = %s AND status IN ('queued','running')
+                   LIMIT 1""",
+                (cid, cid, JOB_BRIEF)).fetchone()
+            if active:
+                conn.rollback()
+                raise CaseLimitError("brief_in_progress")
+            version = int(conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM case_briefs WHERE case_id = %s", (cid,)
+            ).fetchone()["v"])
+            bid, jid = uuid.uuid4(), uuid.uuid4()
+            inputs = {"documents": [{"doc_id": str(d["doc_id"]), "status": d["status"]} for d in docs],
+                      "ready": len(ready)}
+            try:
+                conn.execute(
+                    """INSERT INTO case_jobs (job_id, case_id, doc_id, type, status, priority, max_attempts)
+                       VALUES (%s, %s, NULL, %s, 'queued', 50, %s)""",
+                    (jid, cid, JOB_BRIEF, int(max_attempts)))
+                row = conn.execute(
+                    """INSERT INTO case_briefs (brief_id, case_id, owner_user_id, version, status, job_id,
+                                                requested_by, inputs)
+                       VALUES (%s, %s, %s, %s, 'queued', %s, %s, %s) RETURNING *""",
+                    (bid, cid, owner_user_id, version, jid, owner_user_id, json.dumps(inputs))).fetchone()
+                conn.commit()
+            except psycopg.errors.UniqueViolation:
+                conn.rollback()
+                raise CaseLimitError("brief_in_progress")
+        log.info("Brief requested", case=str(cid)[:8], brief=str(bid)[:8], version=version, ready_docs=len(ready))
+        return _row_to_brief(row)
+
+    async def request_brief(self, case_id: str, owner_user_id: str, *, max_attempts: int) -> Optional[dict]:
+        return await asyncio.to_thread(
+            lambda: self._request_brief_sync(case_id, owner_user_id, max_attempts=max_attempts))
+
+    def _get_brief_sync(self, case_id: str, owner_user_id: str, brief_id: Optional[str] = None) -> Optional[dict]:
+        cid = _as_uuid(case_id)
+        if cid is None:
+            return None
+        bid = _as_uuid(brief_id) if brief_id else None
+        if brief_id and bid is None:
+            return None
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            if bid is None:
+                row = conn.execute(
+                    """SELECT b.* FROM case_briefs b JOIN cases c ON c.case_id = b.case_id
+                        WHERE b.case_id = %s AND c.owner_user_id = %s AND c.status <> 'deleted'
+                        ORDER BY b.version DESC LIMIT 1""", (cid, owner_user_id)).fetchone()
+            else:
+                row = conn.execute(
+                    """SELECT b.* FROM case_briefs b JOIN cases c ON c.case_id = b.case_id
+                        WHERE b.brief_id = %s AND b.case_id = %s AND c.owner_user_id = %s AND c.status <> 'deleted'""",
+                    (bid, cid, owner_user_id)).fetchone()
+        return _row_to_brief(row) if row else None
+
+    async def get_brief(self, case_id: str, owner_user_id: str, brief_id: Optional[str] = None) -> Optional[dict]:
+        return await asyncio.to_thread(self._get_brief_sync, case_id, owner_user_id, brief_id)
+
+    def _list_briefs_sync(self, case_id: str, owner_user_id: str, limit: int) -> Optional[list[dict]]:
+        if self._get_case_sync(case_id, owner_user_id) is None:
+            return None
+        cid = _as_uuid(case_id)
+        with self._get_pool().connection() as conn:
+            rows = conn.execute(
+                """SELECT * FROM case_briefs WHERE case_id = %s ORDER BY version DESC LIMIT %s""",
+                (cid, int(limit))).fetchall()
+        return [_row_to_brief(r, with_body=False) for r in rows]
+
+    async def list_briefs(self, case_id: str, owner_user_id: str, limit: int = 20) -> Optional[list[dict]]:
+        return await asyncio.to_thread(self._list_briefs_sync, case_id, owner_user_id, limit)
+
+    # worker side ------------------------------------------------------------
+
+    def brief_for_job_sync(self, job_id: str) -> Optional[str]:
+        jid = _as_uuid(job_id)
+        if jid is None:
+            return None
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            row = conn.execute("SELECT brief_id FROM case_briefs WHERE job_id = %s", (jid,)).fetchone()
+        return str(row["brief_id"]) if row else None
+
+    def brief_inputs_sync(self, case_id: str, brief_id: str) -> Optional[dict]:
+        """The case row and its live documents for the brief job (no owner
+        scoping: the job was created by the owner's request)."""
+        cid, bid = _as_uuid(case_id), _as_uuid(brief_id)
+        if cid is None or bid is None:
+            return None
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            b = conn.execute("SELECT brief_id FROM case_briefs WHERE brief_id = %s AND case_id = %s",
+                             (bid, cid)).fetchone()
+            if b is None:
+                return None
+            case = conn.execute("SELECT * FROM cases WHERE case_id = %s", (cid,)).fetchone()
+            if case is None:
+                return None
+            docs = conn.execute(
+                """SELECT * FROM case_documents WHERE case_id = %s AND status <> 'deleted' ORDER BY created_at""",
+                (cid,)).fetchall()
+        return {"case": _row_to_case(case), "documents": [_row_to_doc(d) for d in docs]}
+
+    def mark_brief_running_sync(self, brief_id: str, case_id: str, job_id: Optional[str] = None) -> bool:
+        cid, bid = _as_uuid(case_id), _as_uuid(brief_id)
+        if cid is None or bid is None:
+            return False
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            n = conn.execute(
+                """UPDATE case_briefs SET status = 'running', started_at = COALESCE(started_at, now()),
+                                          job_id = COALESCE(%s, job_id), updated_at = now()
+                    WHERE brief_id = %s AND case_id = %s AND status IN ('queued','running')""",
+                (_as_uuid(job_id) if job_id else None, bid, cid)).rowcount
+            conn.commit()
+        return n == 1
+
+    def finish_brief_sync(self, brief_id: str, case_id: str, *, status: str, brief: Optional[dict] = None,
+                          checks: Optional[list] = None, meta: Optional[dict] = None,
+                          error_code: Optional[str] = None, error_detail: Optional[str] = None) -> bool:
+        if status not in (BRIEF_READY, BRIEF_FAILED):
+            return False
+        cid, bid = _as_uuid(case_id), _as_uuid(brief_id)
+        if cid is None or bid is None:
+            return False
+        meta = dict(meta or {})
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            n = conn.execute(
+                """UPDATE case_briefs
+                      SET status = %s, brief = %s, checks = %s, meta = %s,
+                          playbook_id = COALESCE(%s, playbook_id), model_requested = COALESCE(%s, model_requested),
+                          model_version = COALESCE(%s, model_version),
+                          error_code = %s, error_detail = %s, finished_at = now(), updated_at = now()
+                    WHERE brief_id = %s AND case_id = %s AND status IN ('queued','running')""",
+                (status, json.dumps(brief) if brief is not None else None, json.dumps(checks or []),
+                 json.dumps(meta, default=str), meta.get("playbook_id"), meta.get("model_requested"),
+                 meta.get("model_version"), error_code, (error_detail or "")[:200] or None, bid, cid)).rowcount
+            conn.commit()
+        log.info("Brief finished", case=str(cid)[:8], brief=str(bid)[:8], status=status, code=error_code or "")
+        return n == 1
+
+    def upsert_suggestions_sync(self, case_id: str, brief_id: str, suggestions: list[dict]) -> int:
+        """One row per (case, key). A key seen before keeps its decision; only
+        the payload and the brief that last proposed it move. Returns new rows."""
+        cid, bid = _as_uuid(case_id), _as_uuid(brief_id)
+        if cid is None or bid is None:
+            return 0
+        self.ensure_schema()
+        new = 0
+        with self._get_pool().connection() as conn:
+            for sg in suggestions:
+                row = conn.execute(
+                    """INSERT INTO case_suggestions (suggestion_id, case_id, brief_id, kind, key, payload,
+                                                     involves_filing_or_deadline, status)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending')
+                       ON CONFLICT (case_id, key) DO UPDATE
+                          SET payload = EXCLUDED.payload, brief_id = EXCLUDED.brief_id,
+                              involves_filing_or_deadline = EXCLUDED.involves_filing_or_deadline,
+                              updated_at = now()
+                       RETURNING (xmax = 0) AS inserted""",
+                    (uuid.uuid4(), cid, bid, sg["kind"], sg["key"], json.dumps(sg.get("payload") or {}),
+                     bool(sg.get("involves_filing_or_deadline")))).fetchone()
+                new += 1 if row and row["inserted"] else 0
+            conn.commit()
+        return new
+
+    # suggestions, owner side -------------------------------------------------
+
+    def _list_suggestions_sync(self, case_id: str, owner_user_id: str, status: Optional[str],
+                               kind: Optional[str]) -> Optional[list[dict]]:
+        if self._get_case_sync(case_id, owner_user_id) is None:
+            return None
+        cid = _as_uuid(case_id)
+        with self._get_pool().connection() as conn:
+            rows = conn.execute(
+                """SELECT * FROM case_suggestions
+                    WHERE case_id = %s AND (%s::text IS NULL OR status = %s) AND (%s::text IS NULL OR kind = %s)
+                    ORDER BY seq""",
+                (cid, status, status, kind, kind)).fetchall()
+        return [_row_to_suggestion(r) for r in rows]
+
+    async def list_suggestions(self, case_id: str, owner_user_id: str, status: Optional[str] = None,
+                               kind: Optional[str] = None) -> Optional[list[dict]]:
+        return await asyncio.to_thread(self._list_suggestions_sync, case_id, owner_user_id, status, kind)
+
+    def _get_suggestion_sync(self, case_id: str, suggestion_id: str, owner_user_id: str) -> Optional[dict]:
+        cid, sid = _as_uuid(case_id), _as_uuid(suggestion_id)
+        if cid is None or sid is None:
+            return None
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            row = conn.execute(
+                """SELECT s.* FROM case_suggestions s JOIN cases c ON c.case_id = s.case_id
+                    WHERE s.suggestion_id = %s AND s.case_id = %s AND c.owner_user_id = %s AND c.status <> 'deleted'""",
+                (sid, cid, owner_user_id)).fetchone()
+        return _row_to_suggestion(row) if row else None
+
+    async def get_suggestion(self, case_id: str, suggestion_id: str, owner_user_id: str) -> Optional[dict]:
+        return await asyncio.to_thread(self._get_suggestion_sync, case_id, suggestion_id, owner_user_id)
+
+    def _decide_suggestion_sync(self, case_id: str, suggestion_id: str, owner_user_id: str, *, status: str,
+                                decided_by: str, decided_role: str, note: Optional[str]) -> Optional[dict]:
+        if status not in (SUGGESTION_APPROVED, SUGGESTION_REJECTED):
+            return None
+        cid, sid = _as_uuid(case_id), _as_uuid(suggestion_id)
+        if cid is None or sid is None:
+            return None
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            row = conn.execute(
+                """UPDATE case_suggestions s
+                      SET status = %s, decided_by = %s, decided_role = %s, decided_at = now(),
+                          decision_note = %s, updated_at = now()
+                     FROM cases c
+                    WHERE s.suggestion_id = %s AND s.case_id = %s AND c.case_id = s.case_id
+                      AND c.owner_user_id = %s AND c.status <> 'deleted'
+                RETURNING s.*""",
+                (status, decided_by, decided_role, (note or "")[:500] or None, sid, cid, owner_user_id)).fetchone()
+            conn.commit()
+        if row:
+            log.info("Suggestion decided", case=str(cid)[:8], suggestion=str(sid)[:8], status=status,
+                     role=decided_role)
+        return _row_to_suggestion(row) if row else None
+
+    async def decide_suggestion(self, case_id: str, suggestion_id: str, owner_user_id: str, *, status: str,
+                                decided_by: str, decided_role: str, note: Optional[str] = None) -> Optional[dict]:
+        return await asyncio.to_thread(
+            lambda: self._decide_suggestion_sync(case_id, suggestion_id, owner_user_id, status=status,
+                                                 decided_by=decided_by, decided_role=decided_role, note=note))
 
     def case_document_keys_sync(self, case_id: str) -> list[str]:
         """Raw keys of every document row of a case (any status), for a

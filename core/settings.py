@@ -518,3 +518,15 @@ CASE_RETRY_BACKOFF_SEC = os.getenv("CASE_RETRY_BACKOFF_SEC", "30,120,600").strip
 CASE_CLASSIFY_ON_INGEST = _truthy_env("CASE_CLASSIFY_ON_INGEST", "0")             # Gemini kind classification
 CASE_WORKER_METRICS_PORT = int(os.getenv("CASE_WORKER_METRICS_PORT", "0") or 0)    # 0 = no metrics listener
 CASE_WORKER_STALE_SEC = int(os.getenv("CASE_WORKER_STALE_SEC", "180") or 180)      # health: worker considered gone
+
+# --- Case workspace, slice 4: the case brief -----------------------------------
+# One model, set here, no fallback: the brief records the model that answered and
+# refuses an answer served by another model (Google routes retired names).
+CASE_BRIEF_MODEL = os.getenv("CASE_BRIEF_MODEL", "").strip() or GEMINI_MODELS["flash"]
+CASE_BRIEF_THINKING_LEVEL = os.getenv("CASE_BRIEF_THINKING_LEVEL", "medium").strip().lower() or "medium"
+CASE_BRIEF_TIMEOUT_SEC = int(os.getenv("CASE_BRIEF_TIMEOUT_SEC", "900") or 900)          # whole job, model call included
+CASE_BRIEF_MAX_INPUT_CHARS = int(os.getenv("CASE_BRIEF_MAX_INPUT_CHARS", "600000") or 600000)  # evidence pack cap; the rest is "unread"
+CASE_BRIEF_MAX_OUTPUT_TOKENS = int(os.getenv("CASE_BRIEF_MAX_OUTPUT_TOKENS", "65535") or 65535)
+CASE_BRIEF_MAX_ATTEMPTS = int(os.getenv("CASE_BRIEF_MAX_ATTEMPTS", "3") or 3)
+# Role claim in the same JWT as userId ("advocate" | "associate"); approvals need it (E1).
+CASE_JWT_ROLE_CLAIM = os.getenv("CASE_JWT_ROLE_CLAIM", "role").strip() or "role"

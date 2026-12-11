@@ -55,12 +55,13 @@ def test_migration_v2_to_v3(schema_name):
     s = CaseStore(URL, schema=name, min_size=1, max_size=2)
     try:
         s.ensure_schema()
-        assert s.schema_version() == MIGRATIONS[-1][0] == 3
+        assert s.schema_version() == MIGRATIONS[-1][0] >= 3                 # v3 and every later migration applied
         with psycopg.connect(URL, autocommit=True) as conn:
             cols = {(r[0], r[1]) for r in conn.execute(
                 "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = %s", (name,))}
         assert {("cases", "purged_at"), ("case_documents", "purged_at"), ("case_workers", "stopped_at"),
                 ("case_workers", "current_job_id")} <= cols
+        assert {("case_briefs", "brief"), ("case_suggestions", "key")} <= cols   # v4 (slice 4) rode along
     finally:
         s.close()
         with psycopg.connect(URL, autocommit=True) as conn:
@@ -227,7 +228,7 @@ def test_purge_scrubs_only_tombstoned_rows(store):
     # live rows: nothing is a purge target, nothing is scrubbed
     assert store.purge_target_sync(cid, None) is None and store.purge_target_sync(cid, d1) is None
     assert store.purge_document_row_sync(d1, cid) is False
-    assert store.purge_case_rows_sync(cid) == {"case": 0, "documents": 0}
+    assert store.purge_case_rows_sync(cid) == {"case": 0, "documents": 0, "briefs": 0, "suggestions": 0}
     assert run(store.get_case(cid, "owner-1"))["title"] == "Sharma v Mehta"
 
     run(store.soft_delete_document(cid, d1, "owner-1", 7))
@@ -241,7 +242,8 @@ def test_purge_scrubs_only_tombstoned_rows(store):
 
     run(store.soft_delete_case(cid, "owner-1", 7))
     assert store.purge_target_sync(cid, None)["doc_id"] is None
-    assert store.purge_case_rows_sync(cid, versions_deleted=9) == {"case": 1, "documents": 2}
+    assert store.purge_case_rows_sync(cid, versions_deleted=9) == {"case": 1, "documents": 2, "briefs": 0,
+                                                                   "suggestions": 0}
     c = _sql(store, "SELECT title, client_name, case_number, cnr, objective, stage, purged_at FROM cases "
                     "WHERE case_id = %s", (cid,))[0]
     assert (c["title"], c["client_name"], c["case_number"], c["cnr"], c["objective"]) == ("", "", "", "", "")

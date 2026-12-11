@@ -232,3 +232,77 @@ class CaseStatusOut(BaseModel):
     documents: dict[str, int]
     pending: int
     updated_at: datetime
+    brief: Optional[dict] = None                  # slice 4: latest brief {brief_id, version, status, ...}
+    suggestions_pending: int = 0
+
+
+# --- slice 4: brief + suggestions --------------------------------------------
+
+class BriefSummaryOut(BaseModel):
+    """A brief without its body (lists, status polling)."""
+    model_config = ConfigDict(extra="ignore")
+    brief_id: str
+    case_id: str
+    version: int
+    status: str                                   # queued | running | ready | failed
+    job_id: Optional[str] = None
+    requested_by: str
+    playbook_id: Optional[str] = None
+    model_requested: Optional[str] = None
+    model_version: Optional[str] = None
+    error_code: Optional[str] = None
+    error_detail: Optional[str] = None
+    inputs: dict = Field(default_factory=dict)
+    meta: dict = Field(default_factory=dict)
+    created_at: datetime
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    updated_at: datetime
+
+
+class BriefOut(BriefSummaryOut):
+    brief: Optional[dict] = None                  # sections in C1 order, deadlines, parties, anchors, footer
+    checks: list[dict] = Field(default_factory=list)
+
+
+class BriefRequestOut(BriefSummaryOut):
+    pass
+
+
+class BriefListOut(BaseModel):
+    items: list[BriefSummaryOut]
+    total: int
+
+
+class SuggestionOut(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    suggestion_id: str
+    case_id: str
+    brief_id: str
+    kind: str                                     # missing_document | next_step | client_question
+    key: str
+    payload: dict
+    involves_filing_or_deadline: bool = False
+    status: str                                   # pending | approved | rejected
+    decided_by: Optional[str] = None
+    decided_role: Optional[str] = None
+    decided_at: Optional[datetime] = None
+    decision_note: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class SuggestionListOut(BaseModel):
+    items: list[SuggestionOut]
+    total: int
+    counts: dict[str, int]
+
+
+class SuggestionDecisionIn(BaseModel):
+    note: Optional[str] = Field(None, max_length=500)
+
+    @field_validator("note")
+    @classmethod
+    def _n(cls, v):
+        return _strip(v) or None
+

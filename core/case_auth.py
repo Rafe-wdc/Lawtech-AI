@@ -12,12 +12,14 @@ tests can monkeypatch them the way the existing suites do.
 """
 from __future__ import annotations
 
+import json
+
 from typing import Mapping
 
 from fastapi import HTTPException, Request
 
 from core import settings as _settings
-from core.jwt_auth import verify_hs256
+from core.jwt_auth import verify_hs256, b64url_decode
 from core.logger import get_logger, short_err
 
 log = get_logger("CaseAuth")
@@ -43,6 +45,10 @@ def jwt_claims() -> tuple[str, ...]:
     if not raw:
         return ("userId",)
     return tuple(c.strip() for c in raw.split(",") if c.strip()) or ("userId",)
+
+
+def jwt_role_claim() -> str:
+    return getattr(_settings, "CASE_JWT_ROLE_CLAIM", "role") or "role"
 
 
 def jwt_leeway_s() -> float:
@@ -105,3 +111,49 @@ def resolve_case_user(request: Request) -> str:
         raise HTTPException(status_code=401, detail="Missing, expired or invalid access token "
                                                     "(Authorization: Bearer <jwt>)")
     return user_id
+
+
+# ---------------------------------------------------------------- role (E1)
+
+def _bearer_token(headers: Mapping[str, str]) -> str:
+    auth = _header(headers, "Authorization")
+    return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+
+
+def role_from_token(token: str, claim: str) -> str:
+    """The role claim of an ALREADY VERIFIED token, lower-cased, or ''.
+
+    Called only after ``verify_hs256`` accepted the same token, so reading the
+    payload without re-checking the signature is safe. Unknown values are
+    returned as-is for the caller to reject; nothing is inferred."""
+    try:
+        payload = json.loads(b64url_decode(token.split(".")[1]))
+        v = payload.get(claim) if isinstance(payload, dict) else None
+        if v is None or isinstance(v, bool):
+            return ""
+        return str(v).strip().lower()
+    except Exception:
+        return ""
+
+
+def verify_case_role(headers: Mapping[str, str]) -> str:
+    """The verified caller's role (``advocate`` | ``associate``) or ''. A missing
+    or unknown role is '' (the approval routes answer 403 for it); it never
+    defaults to a role."""
+    user_id, status = verify_case_bearer(headers)
+    if status != AUTH_OK or not user_id:
+        return ""
+    from config.case_rules import ROLES
+    role = role_from_token(_bearer_token(headers), jwt_role_claim())
+    return role if role in ROLES else ""
+
+
+def resolve_case_role(request: Request) -> str:
+    """FastAPI dependency: the caller's role or ''. Use after ``resolve_case_user``
+    (which has already turned an invalid token into 401/403)."""
+    try:
+        return verify_case_role(request.headers)
+    except Exception as e:  # defensive: never 500 on a header
+        log.warning("Case role resolution failed", error=short_err(e))
+        return ""
+

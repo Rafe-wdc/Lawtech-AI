@@ -31,12 +31,18 @@ def main() -> int:
                     help="HS256 secret (default: CASE_JWT_SECRET, then USER_MEMORY_JWT_SECRET)")
     ap.add_argument("--claim", default=os.getenv("CASE_JWT_CLAIM", "userId"))
     ap.add_argument("--ttl", type=int, default=3600, help="seconds until expiry (default 3600)")
+    ap.add_argument("--role", default="", help="value for the role claim (advocate | associate); "
+                                               "needed for approve/reject routes")
+    ap.add_argument("--role-claim", default=os.getenv("CASE_JWT_ROLE_CLAIM", "role"))
     args = ap.parse_args()
     if not args.secret:
         print("No secret: pass --secret or set CASE_JWT_SECRET", file=sys.stderr)
         return 2
     now = int(time.time())
-    print(mint_hs256({args.claim: args.user_id, "iat": now, "exp": now + args.ttl}, args.secret))
+    payload = {args.claim: args.user_id, "iat": now, "exp": now + args.ttl}
+    if args.role:
+        payload[args.role_claim] = args.role
+    print(mint_hs256(payload, args.secret))
     return 0
 
 

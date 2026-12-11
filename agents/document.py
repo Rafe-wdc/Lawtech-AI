@@ -19,6 +19,7 @@ import asyncio
 import os
 from datetime import date
 
+from langchain_core.messages import SystemMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.documents import Document
 from core.state import LegalAgentState, AgentResult, SourceMetadata, FileContextData
@@ -487,7 +488,7 @@ the gap with general legal knowledge or invented details.""",
         # whole file, 24K tokens on a 28-page PDF, was re-billed in full on
         # every follow-up because the history preceded it).
         prompt_messages = [
-            ("system", system_prompt),
+            SystemMessage(content=system_prompt),
             ("user", "Document content:\n{docs}"),
             ("user", "Source size and required length: {size_note}"),
         ]
@@ -621,6 +622,12 @@ async def document_node(state: LegalAgentState) -> dict:
     try:
         # Use chat history from state (loaded by memory node from SQLite)
         history_text = _format_chat_history(chat_history)
+        # Case sheet: the user's matter facts from earlier turns
+        # (core/case_sheet.py), next to the recent turns.
+        from core.case_sheet import conversation_context_block as _conv_block
+        _conv = _conv_block(state)
+        if _conv:
+            history_text = (history_text + "\n\n" + _conv) if history_text else _conv
 
         # Step 1: Full-document read via get_full_attachment (Phase D default
         # lossless path). One Document per uploaded collection containing

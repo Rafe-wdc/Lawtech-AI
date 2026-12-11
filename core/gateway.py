@@ -33,13 +33,13 @@ import shutil
 import tempfile
 import time
 import uuid
-from typing import Optional, List
+from typing import Optional, List, Union
 
 from fastapi import Depends, FastAPI, HTTPException, Request, File, Form, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import AliasChoices, BaseModel, Field, ConfigDict, field_validator
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from werkzeug.utils import secure_filename
@@ -53,8 +53,23 @@ from .metrics import METRICS
 from .quality import score_response as _score_response
 from .response_cache import response_cache, CacheEntry
 from .auth import require_user_key, require_admin_key, get_key_identifier, _ADMIN_API_KEY
+from . import run_api as _run_api
 
 log = get_logger("Gateway")
+
+
+def _request_identity(request: Request, *, integration_token: str | None = None,
+                      payload_user_id: str | None = None):
+    """The caller's user (core/user_auth.py), or an HTTP 401/400."""
+    from .user_auth import IdentityError, resolve_identity
+    try:
+        return resolve_identity(
+            authorization=request.headers.get("Authorization"),
+            integration_token=integration_token,
+            payload_user_id=payload_user_id,
+        )
+    except IdentityError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
 
 
 def _fire_and_forget(coro) -> asyncio.Task:
@@ -220,6 +235,7 @@ async def lifespan(app: FastAPI):
     log.info("Startup complete")
     yield
     # Shutdown
+    await _run_api.shutdown()
     if _gc_task is not None:
         _gc_task.cancel()
         try:
@@ -439,7 +455,7 @@ _MAX_INFLIGHT = int(os.getenv("MAX_INFLIGHT_PER_WORKER", "20"))
 _inflight_sem = asyncio.Semaphore(_MAX_INFLIGHT)
 _INFLIGHT_EXCLUDE_PATHS = {
     "/", "/pyapi/health", "/pyapi/health/detailed",
-    "/pyapi/health/verifier_stats", "/pyapi/metrics",
+    "/pyapi/health/verifier_stats", "/pyapi/metrics", "/pyapi/health/runs",
 }
 _INFLIGHT_RETRY_AFTER_SEC = 5
 
@@ -540,6 +556,35 @@ class SearchRequest(BaseModel):
         None, max_length=200000,
         description="Previous assistant response to refine.",
     )
+    # Who is asking (2026-11-24). The app sends its own user id so the
+    # thread can be tied to its owner in threads.user_id; the first step
+    # towards telling a user their answer finished without asking Node.
+    # Optional while the app rolls the field out. Not used for
+    # authorisation: the X-API-Key still gates access.
+    user_id: Optional[str] = Field(None, max_length=128)
+    # Background runs (2026-11-27): for an edited or regenerated answer, the
+    # Node history id of the answer it replaces (StoreHistory's ParentId).
+    # Python only passes it on when it saves the answer to Node itself;
+    # unused otherwise. The mobile app sends it as `parent_history_id`.
+    parent_id: Optional[Union[int, str]] = Field(
+        None, validation_alias=AliasChoices("parent_id", "parent_history_id"))
+
+    @field_validator("parent_id", mode="before")
+    @classmethod
+    def _clean_parent_id(cls, v):
+        # Never fails a request: anything unusable becomes None.
+        if v is None or isinstance(v, bool):
+            return None
+        v = str(v).strip()[:32]
+        return v or None
+
+    @field_validator("user_id", mode="before")
+    @classmethod
+    def _clean_user_id(cls, v):
+        if v is None:
+            return None
+        v = str(v).strip()
+        return v or None
 
 
 class SearchResponse(BaseModel):
@@ -692,7 +737,21 @@ async def search(data: SearchRequest, request: Request):
 
     log.info("Search request received",
              query=data.prompt_query[:100], thread_id=thread_id,
-             query_len=len(data.prompt_query))
+             query_len=len(data.prompt_query),
+             has_user_id=bool(data.user_id))
+
+    _ident = _request_identity(request, integration_token=data.integration_token,
+                               payload_user_id=data.user_id)
+    data.user_id = _ident.user_id or None
+    # One answer at a time per thread: a background run in progress owns it.
+    # Only while a runner is serving: with none alive, a stuck run would
+    # otherwise lock the thread until the runner returns (its sweeper is
+    # what clears stuck runs).
+    if (_run_api.background_runs_enabled() and data.globalThreadId
+            and await _run_api.runner_available()):
+        _busy = await _run_api.conflict_response(thread_id, endpoint="/pyapi/search")
+        if _busy is not None:
+            return _busy
 
     # --- Cache check: skip graph for repeated first-turn queries ---
     _is_first_turn = not data.globalThreadId  # no thread = first turn
@@ -732,6 +791,7 @@ async def search(data: SearchRequest, request: Request):
                     task="",
                     tasks_planned_json=json.dumps(cached.agents_used or []),
                     primary_artifact_kind="",
+                    user_id=data.user_id or "",
                 )
             except Exception as e:
                 log.error("Failed to save cached turn to chat history",
@@ -948,6 +1008,7 @@ async def search(data: SearchRequest, request: Request):
                 task=_turn_task,
                 tasks_planned_json=json.dumps(_turn_tasks_planned),
                 primary_artifact_kind=_turn_artifact_kind,
+                user_id=data.user_id or "",
             )
             log.debug("Chat history saved",
                       thread_id=thread_id[:12], turn=conversation_turn)
@@ -1045,6 +1106,50 @@ _NODE_STATUS = {
 }
 
 
+async def _search_stream_events(
+    agent_graph,
+    *,
+    query: str,
+    thread_id: str,
+    is_first_turn: bool,
+    preferred_language,
+    integration_token,
+    cite_appendix,
+    regenerate_of,
+    user_id,
+    run_id: str | None = None,
+    emit_thread_id: bool = True,
+):
+    """/pyapi/search/stream's pipeline call, as SSE strings. The endpoint runs
+    it inline; the runner (core/run_executor.py) runs it for background runs."""
+    from core.chat_runner import ChatRunnerInputs, run_chat_pipeline
+    pipeline_inputs = ChatRunnerInputs(
+        agent_graph=agent_graph,
+        query=query,
+        thread_id=thread_id,
+        is_first_turn=is_first_turn,
+        endpoint_name="/pyapi/search/stream",
+        preferred_language=preferred_language,
+        file_context=None,
+        integration_token=integration_token,
+        cite_appendix=cite_appendix,
+        regenerate_of=regenerate_of,
+        user_id=user_id,
+        run_id=run_id,
+        enable_cache=True,
+        enable_quality_scoring=True,
+        skip_thread_id_event=not emit_thread_id,
+    )
+    async for sse_chunk in run_chat_pipeline(
+        pipeline_inputs,
+        build_initial_state=_build_initial_state,
+        followup_suggestions_fn=_generate_followup_suggestions,
+        async_timeout_cm=_async_timeout,
+        node_status_map=_NODE_STATUS,
+    ):
+        yield sse_chunk
+
+
 @app.post("/pyapi/search/stream", dependencies=[Depends(require_user_key)])
 @limiter.limit(_get_limit_for_request)
 async def search_stream(data: SearchRequest, request: Request):
@@ -1063,32 +1168,42 @@ async def search_stream(data: SearchRequest, request: Request):
 
     log.info("Stream request received",
              query=data.prompt_query[:100], thread_id=thread_id,
-             has_integration_token=bool(getattr(data, "integration_token", None)))
+             has_integration_token=bool(getattr(data, "integration_token", None)),
+             has_user_id=bool(data.user_id))
 
-    from core.chat_runner import ChatRunnerInputs, run_chat_pipeline
-    pipeline_inputs = ChatRunnerInputs(
-        agent_graph=agent_graph,
-        query=data.prompt_query,
-        thread_id=thread_id,
-        is_first_turn=not data.globalThreadId,
-        endpoint_name="/pyapi/search/stream",
-        preferred_language=data.preferred_language,
-        file_context=None,
-        integration_token=getattr(data, "integration_token", None),
-        cite_appendix=getattr(data, "cite_appendix", None),
-        regenerate_of=getattr(data, "regenerate_of", None),
-        enable_cache=True,
-        enable_quality_scoring=True,
-    )
+    _ident = _request_identity(request, integration_token=getattr(data, "integration_token", None),
+                               payload_user_id=data.user_id)
+    _user_id = _ident.user_id or None
+
+    # Background run: generated by the runner, streamed from the run store.
+    if _run_api.background_runs_enabled() and await _run_api.runner_available_counted():
+        return await _run_api.start_run(
+            endpoint="/pyapi/search/stream",
+            thread_id=thread_id,
+            is_first_turn=not data.globalThreadId,
+            ident=_ident,
+            request_fields={
+                "query": data.prompt_query,
+                "preferred_language": data.preferred_language,
+                "cite_appendix": getattr(data, "cite_appendix", None),
+                "regenerate_of": getattr(data, "regenerate_of", None),
+                "parent_id": data.parent_id,
+            },
+            integration_token=getattr(data, "integration_token", None),
+        )
 
     async def event_generator():
         try:
-            async for sse_chunk in run_chat_pipeline(
-                pipeline_inputs,
-                build_initial_state=_build_initial_state,
-                followup_suggestions_fn=_generate_followup_suggestions,
-                async_timeout_cm=_async_timeout,
-                node_status_map=_NODE_STATUS,
+            async for sse_chunk in _search_stream_events(
+                agent_graph,
+                query=data.prompt_query,
+                thread_id=thread_id,
+                is_first_turn=not data.globalThreadId,
+                preferred_language=data.preferred_language,
+                integration_token=getattr(data, "integration_token", None),
+                cite_appendix=getattr(data, "cite_appendix", None),
+                regenerate_of=getattr(data, "regenerate_of", None),
+                user_id=_user_id,
             ):
                 yield sse_chunk
         except (asyncio.CancelledError, GeneratorExit):
@@ -1287,6 +1402,77 @@ def _docx_page_count(path: str) -> int | None:
     return None
 
 
+# fontconfig answers per Unicode block of 128 code points (one Indian script
+# each); cached for the life of the worker.
+_script_font_cache: dict[int, bool] = {}
+
+
+def _fonts_cover(text: str) -> bool:
+    """Whether the server's fonts have glyphs for every non-Latin script in
+    `text`, so a LibreOffice PDF will not print empty boxes. The dev box had
+    no font for any Indian script (2026-11-13). A host without fontconfig
+    (Windows) is taken to have them."""
+    import shutil
+    import subprocess
+    import unicodedata
+
+    fc_list = shutil.which("fc-list")
+    if not fc_list:
+        return True
+    samples: dict[int, str] = {}
+    for ch in text:
+        if ord(ch) >= 0x0590 and unicodedata.category(ch)[0] in "LM":
+            samples.setdefault(ord(ch) >> 7, ch)
+    for block, ch in samples.items():
+        if block not in _script_font_cache:
+            try:
+                out = subprocess.run([fc_list, f":charset={ord(ch):04x}", "family"],
+                                     capture_output=True, text=True, timeout=10).stdout
+                _script_font_cache[block] = bool(out.strip())
+            except (subprocess.TimeoutExpired, OSError):
+                _script_font_cache[block] = False
+        if not _script_font_cache[block]:
+            return False
+    return True
+
+
+def _docx_to_pdf(data: bytes) -> bytes | None:
+    """A .docx as PDF, converted by LibreOffice (headless) on a warm profile
+    from the same pool as the page count, so the PDF lays out exactly as the
+    Word file. None when LibreOffice is missing or the conversion fails; the
+    caller then falls back."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    soffice = _find_soffice()
+    if not soffice:
+        log.warning("DOCX to PDF: LibreOffice not installed")
+        return None
+    pool = _soffice_profile_pool()
+    profile_dir = pool.get()
+    try:
+        with tempfile.TemporaryDirectory(prefix="docx_pdf_") as work:
+            src = Path(work, "draft.docx")
+            src.write_bytes(data)
+            subprocess.run(
+                [soffice, "--headless", "--norestore",
+                 f"-env:UserInstallation={profile_dir.as_uri()}",
+                 "--convert-to", "pdf", "--outdir", work, str(src)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=_DOCX_CONVERT_TIMEOUT_S, check=False,
+            )
+            pdf = Path(work, "draft.pdf")
+            if pdf.is_file() and pdf.stat().st_size > 0:
+                return pdf.read_bytes()
+            log.warning("DOCX to PDF: conversion produced no PDF")
+    except (subprocess.TimeoutExpired, OSError) as e:
+        log.warning("DOCX to PDF: conversion failed", error=str(e)[:120])
+    finally:
+        pool.put(profile_dir)
+    return None
+
+
 def _document_page_count(path: str, ext: str) -> int | None:
     """Pages for the per-plan page budget. PDF and Word count their pages
     (None when a Word count is unavailable); any other file counts as 1."""
@@ -1316,6 +1502,352 @@ def safe_upload_name(original: str) -> str:
     return f"{stem}{ext}"
 
 
+UPLOAD_FAILED_MESSAGE = (
+    "We could not read the file(s) you attached, so we have not answered yet: "
+    "an answer without your document would not be about your case. "
+    "Please upload the file again and resend your question."
+)
+
+
+def _attachment_failure_message(
+    rejected_files: list[dict] | None,
+    processed_errors: list[dict] | None,
+) -> str:
+    """User-facing message for when every attachment this turn was unusable.
+
+    ``rejected_files`` are gate-level rejections (bad type, oversized);
+    ``processed_errors`` are files that reached ``process_files`` but failed
+    (e.g. an unreadable .doc LibreOffice could not convert). Each entry is a
+    ``{"name", "reason"}`` dict. De-duplicates so a file rejected twice is
+    listed once. Kept pure so it is unit-testable without the SSE plumbing.
+    """
+    lines: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for item in list(rejected_files or []) + list(processed_errors or []):
+        name = (item.get("name") or "attachment").strip()
+        reason = (item.get("reason") or "could not be read").strip()
+        key = (name, reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"• {name} — {reason}")
+    body = "\n".join(lines)
+    return (
+        "I couldn't read the file(s) you attached, so I haven't drafted or "
+        "answered anything from them:\n" + body +
+        "\n\nPlease upload the file(s) in a supported format "
+        "(PDF, DOCX, JPG, PNG, TXT, CSV, XLSX) and send your request again."
+    )
+
+
+async def _batch_has_saved_files(thread_id: str, batch_id: str) -> bool:
+    """True when at least one file of this upload batch reached thread_files.
+
+    A failed lookup counts as none saved: answering without the user's
+    document is the outcome this guard exists to prevent.
+    """
+    try:
+        records = await chat_store.load_thread_files(thread_id)
+    except Exception as e:
+        log.warning("Saved-file check failed after upload error", error=short_err(e))
+        return False
+    return any((r.get("batch_id") or "") == batch_id for r in records or [])
+
+
+async def _chat_request_events(
+    agent_graph,
+    *,
+    query: str,
+    thread_id: str,
+    is_first_turn: bool,
+    file_tuples: list,
+    page_counts: dict,
+    rejected_files: list,
+    force_ocr,
+    preferred_language,
+    integration_token,
+    cite_appendix,
+    regenerate_of,
+    user_id,
+    run_id: str | None = None,
+    emit_thread_id: bool = True,
+):
+    """/pyapi/chat after its uploads were validated: file processing, then the
+    shared pipeline, as SSE strings. The endpoint runs it inline; for
+    background runs the runner (core/run_executor.py) runs it with the staged
+    uploads, emit_thread_id=False (the front door already sent thread_id).
+    Moved here verbatim from the endpoint's event generator on 2026-11-26.
+    """
+    from .file_processor import process_files
+    # Process files before invoking the pipeline (they need to be staged
+    # into ChromaDB + Gemini Files API, which is /chat-specific).
+    file_context_dict = None
+    _upload_failed = False
+    # Did any attachment this turn yield usable content? Stays False when
+    # every file was rejected at the gate or failed to process — the signal
+    # the stop-and-warn guard below reads so a draft is never fabricated from
+    # nothing.
+    _any_usable_file = False
+    _processed_file_errors: list[dict] = []
+    # Start the per-request token tracker BEFORE process_files runs so
+    # the Vision OCR calls inside file_processor.py accumulate under a
+    # "FileProcessor" bucket. chat_runner.run_chat_pipeline reuses this
+    # tracker via get_tracker() instead of overwriting it.
+    from core.token_tracker import start_request as _start_token_tracking
+    _start_token_tracking()
+    # First, emit thread_id and file_processing events directly.
+    if emit_thread_id:
+        yield f"data: {json.dumps({'type': 'thread_id', 'data': thread_id})}\n\n"
+
+    if rejected_files:
+        _names = ", ".join(r["name"] for r in rejected_files)
+        yield f"data: {json.dumps({'type': 'file_processing', 'message': f'{len(rejected_files)} file(s) could not be accepted: {_names}', 'rejected': rejected_files, 'files': []})}\n\n"
+
+    if file_tuples:
+        yield f"data: {json.dumps({'type': 'file_processing', 'message': 'Processing uploaded files...'})}\n\n"
+        # Drain in-flight progress events from process_files while it runs.
+        # Before 2026-06-23 the gateway awaited process_files directly,
+        # so when a sub-task (Gemini upload / PDF extract / Chroma write)
+        # stalled, the SSE channel went silent for the duration of the
+        # stall — the user-visible symptom of the V2 file-processing
+        # regression. The queue-drained pattern surfaces per-stage
+        # events to the user as they happen.
+        _fp_events: asyncio.Queue = asyncio.Queue()
+        _FP_SENTINEL = object()
+
+        # Gap #8: one UUID per multipart upload request. All files
+        # in this request share the same batch_id, so memory node's
+        # _restore_file_context can group them deterministically
+        # (instead of the fragile ±10s created_at window that
+        # merged double-clicks and split slow saves).
+        _batch_id = uuid.uuid4().hex
+
+        def _fp_writer(evt: dict) -> None:
+            # Called from process_files; runs on the same event loop.
+            # put_nowait is safe because the queue is unbounded.
+            _fp_events.put_nowait(evt)
+
+        async def _run_fp():
+            try:
+                return await process_files(
+                    file_tuples, thread_id, writer=_fp_writer,
+                    force_ocr=bool(force_ocr),
+                    batch_id=_batch_id,
+                    page_counts=page_counts,
+                )
+            finally:
+                _fp_events.put_nowait(_FP_SENTINEL)
+
+        _fp_task = asyncio.create_task(_run_fp())
+        # Wall-clock envelope on the whole file-processing phase.
+        # Per-file inner timeouts (60–180s each) don't bound the
+        # aggregate; 30 files hitting their ceiling serially can
+        # blow past the outer 300s SSE envelope with no user
+        # signal. 240s here leaves 60s for the graph phase.
+        _FILE_PROC_TOTAL_TIMEOUT = 240.0
+        _fp_start = time.time()
+        try:
+            while True:
+                elapsed = time.time() - _fp_start
+                remaining_budget = _FILE_PROC_TOTAL_TIMEOUT - elapsed
+                if remaining_budget <= 0:
+                    raise asyncio.TimeoutError(
+                        "File processing exceeded 240s envelope"
+                    )
+                evt = await asyncio.wait_for(
+                    _fp_events.get(),
+                    timeout=remaining_budget,
+                )
+                if evt is _FP_SENTINEL:
+                    break
+                yield f"data: {json.dumps(evt)}\n\n"
+            fc = await _fp_task
+            file_context_dict = fc.to_dict()
+            _any_usable_file = any(pf.error is None for pf in fc.files)
+            _processed_file_errors = [
+                {"name": pf.original_name, "reason": pf.error}
+                for pf in fc.files if pf.error
+            ]
+            # Final summary event (kept for frontend back-compat — the
+            # 'all_files_done' stage event above carries the same data
+            # but with stage='all_files_done').
+            yield f"data: {json.dumps({'type': 'file_processing', 'message': fc.summary, 'files': fc.file_names})}\n\n"
+            log.info("Files processed for chat",
+                     summary=fc.summary, thread_id=thread_id[:12],
+                     new_file_count=len(fc.file_names),
+                     elapsed_s=round(time.time() - _fp_start, 1))
+        except asyncio.TimeoutError:
+            _upload_failed = True
+            log.error("File processing exceeded total budget",
+                      budget_s=_FILE_PROC_TOTAL_TIMEOUT,
+                      elapsed_s=round(time.time() - _fp_start, 1),
+                      file_count=len(file_tuples))
+            yield f"data: {json.dumps({'type': 'file_processing', 'message': 'File processing took too long — proceeding with any files that finished; please retry with fewer/smaller files if the response is thin.', 'files': []})}\n\n"
+            if not _fp_task.done():
+                _fp_task.cancel()
+                try:
+                    await _fp_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        except Exception as e:
+            _upload_failed = True
+            log.error("File processing failed", error=short_err(e))
+            from core.redact import redact_brands
+            _fp_msg = redact_brands(f"File processing failed: {short_err(e)}")
+            yield f"data: {json.dumps({'type': 'file_processing', 'message': _fp_msg, 'files': []})}\n\n"
+            # Make sure the background task is cleaned up.
+            if not _fp_task.done():
+                _fp_task.cancel()
+                try:
+                    await _fp_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+        # The memory node restores files of this upload that were
+        # saved before the failure. With none saved, the pipeline
+        # would answer as if nothing was attached (prod 2026-11-02,
+        # thread 9e29f471: "case laws based on the attached FIR"
+        # answered with no file on record; dev the same day: upload
+        # failed on "the connection is closed"). Stop and say so.
+        if _upload_failed and not await _batch_has_saved_files(thread_id, _batch_id):
+            log.error("Upload failed with no file saved; not answering without it",
+                      thread_id=thread_id[:12], file_count=len(file_tuples))
+            from core.token_tracker import get_tracker as _get_tracker
+            _tracker = _get_tracker()
+            _done = {
+                "type": "done",
+                "agents_used": [],
+                "token_usage": _tracker.to_dict() if _tracker else {},
+                "thread_id": thread_id,
+                "conversation_turn": 0,
+                "query_rewritten": False,
+                "effective_query": None,
+                "upload_failed": True,
+            }
+            yield f"data: {json.dumps({'type': 'error', 'data': UPLOAD_FAILED_MESSAGE})}\n\n"
+            yield f"data: {json.dumps(_done)}\n\n"
+            return
+
+    elif force_ocr:
+        # "Use it anyway" with no new attachment — the common shape,
+        # since the user is confirming an image they already sent.
+        # process_files is never reached in this branch (it is gated
+        # on `file_tuples`), so the deferred OCR is driven here.
+        from core.file_processor import ocr_retry_unreadable_files
+        yield f"data: {json.dumps({'type': 'file_processing', 'message': 'Reading the image you confirmed...'})}\n\n"
+        _reocr_events: asyncio.Queue = asyncio.Queue()
+
+        def _reocr_writer(evt: dict) -> None:
+            _reocr_events.put_nowait(evt)
+
+        try:
+            _reocr_task = asyncio.create_task(
+                ocr_retry_unreadable_files(thread_id, writer=_reocr_writer)
+            )
+            while not _reocr_task.done() or not _reocr_events.empty():
+                try:
+                    evt = await asyncio.wait_for(_reocr_events.get(), timeout=0.5)
+                    yield f"data: {json.dumps(evt)}\n\n"
+                except asyncio.TimeoutError:
+                    continue
+            collections = await _reocr_task
+            if collections:
+                # Surface the newly-readable text to THIS turn rather
+                # than making the user ask again.
+                file_context_dict = {
+                    "chromadb_collections": collections,
+                    "file_names": [],
+                    "extracted_texts": [],
+                    "summary": f"Read {len(collections)} previously-skipped image(s)",
+                }
+                _any_usable_file = True
+        except Exception as e:
+            log.error("OCR retry failed", error=short_err(e))
+
+    # Attachments were sent this turn but nothing usable came through — every
+    # file was rejected at the gate or failed to process. Do NOT run the
+    # graph: a drafting request would otherwise fabricate a blank placeholder
+    # (prod run 73ae700e, 2026-12-02 — a .doc was rejected and a boilerplate
+    # complaint was drafted anyway). Mirror the upload-failed guard above:
+    # name the files that failed and stop. A processing failure that still
+    # saved some files sets _upload_failed (handled above) and leaves
+    # _any_usable_file reflecting the saved file, so partial successes and
+    # follow-up turns that reuse earlier files are unaffected.
+    if ((rejected_files or file_tuples)
+            and not _any_usable_file
+            and not force_ocr
+            and not _upload_failed):
+        _msg = _attachment_failure_message(rejected_files, _processed_file_errors)
+        log.info("All attachments unusable; not running graph",
+                 thread_id=thread_id[:12],
+                 rejected=len(rejected_files or []),
+                 processed_errors=len(_processed_file_errors))
+        from core.token_tracker import get_tracker as _get_tracker
+        _tracker = _get_tracker()
+        yield f"data: {json.dumps({'type': 'error', 'data': _msg})}\n\n"
+        yield f"data: {json.dumps({'type': 'done', 'agents_used': [], 'token_usage': _tracker.to_dict() if _tracker else {}, 'thread_id': thread_id, 'conversation_turn': 0, 'query_rewritten': False, 'effective_query': None, 'upload_failed': True})}\n\n"
+        return
+
+    # Translate branch: when the turn asks to translate AND a document with
+    # text came through this turn, run the map-reduce translator instead of the
+    # agent graph (core/translate_runner.py). Deterministic detection, no model
+    # call. Runs inline or as a background run (the runner calls this same
+    # generator), and persists via chat_store so export/delivery are unchanged.
+    # Falls through to the normal pipeline when no attached document has text.
+    from core.translate_runner import (
+        detect_translate_request, pick_document, translate_events,
+    )
+    _target_lang = detect_translate_request(query)
+    if _target_lang and file_context_dict:
+        _doc = pick_document(file_context_dict)
+        if _doc is not None:
+            log.info("Routing turn to document translation",
+                     thread_id=thread_id[:12], target=_target_lang,
+                     doc=_doc[0][:60])
+            async for _tev in translate_events(
+                query=query,
+                thread_id=thread_id,
+                doc_name=_doc[0],
+                source_text=_doc[1],
+                target_language=_target_lang,
+                user_id=(user_id or "").strip() or None,
+                run_id=run_id,
+                preferred_language=preferred_language,
+            ):
+                yield _tev
+            return
+
+    # Delegate the rest (integration + agent graph + persistence) to the
+    # shared pipeline. Note that the pipeline emits its own thread_id event,
+    # which is deduplicated by the frontend (same thread_id value).
+    from core.chat_runner import ChatRunnerInputs, run_chat_pipeline
+    pipeline_inputs = ChatRunnerInputs(
+        agent_graph=agent_graph,
+        query=query,
+        thread_id=thread_id,
+        is_first_turn=is_first_turn,
+        endpoint_name="/pyapi/chat",
+        preferred_language=preferred_language,
+        file_context=file_context_dict,
+        integration_token=integration_token,
+        cite_appendix=cite_appendix,
+        regenerate_of=regenerate_of,
+        user_id=(user_id or "").strip() or None,
+        run_id=run_id,
+        enable_cache=False,   # uploads / integration context make caching unsafe
+        enable_quality_scoring=True,
+        skip_thread_id_event=True,  # /chat already emitted before file processing
+    )
+    async for sse_chunk in run_chat_pipeline(
+        pipeline_inputs,
+        build_initial_state=_build_initial_state,
+        followup_suggestions_fn=_generate_followup_suggestions,
+        async_timeout_cm=_async_timeout,
+        node_status_map=_NODE_STATUS,
+    ):
+        yield sse_chunk
+
+
 @app.post("/pyapi/chat", dependencies=[Depends(require_user_key)])
 @limiter.limit(_get_limit_for_request)
 async def chat_with_files(
@@ -1326,6 +1858,8 @@ async def chat_with_files(
     integration_token: Optional[str] = Form(None),
     cite_appendix: Optional[bool] = Form(None),
     regenerate_of: Optional[str] = Form(None),  # Sagar bug #5
+    # The app's user id (2026-11-24): stored on the thread as its owner.
+    user_id: Optional[str] = Form(None, max_length=128),
     # "Use it anyway" — the user's override for the blur gate. When true,
     # newly-uploaded images skip the sharpness check, AND any image this
     # thread whose OCR output was withheld as unreadable is retried and
@@ -1334,6 +1868,10 @@ async def chat_with_files(
     # Subscription plan name, e.g. "First Justice Plan" or "Basic". When set,
     # every uploaded PDF must fit that plan's page limit (PLAN_UPLOAD_LIMITS).
     plan: Optional[str] = Form(None),
+    # Background runs: Node history id of the answer a regenerate replaces
+    # (see SearchRequest.parent_id). The mobile app sends `parent_history_id`.
+    parent_id: Optional[str] = Form(None),
+    parent_history_id: Optional[str] = Form(None),
     files: List[UploadFile] = File(default=[]),
 ):
     """Chat endpoint with inline file attachments (SSE streaming).
@@ -1371,6 +1909,22 @@ async def chat_with_files(
     log.info("Chat with files request",
              query=query[:100], thread_id=thread_id,
              file_count=len(files) if files else 0)
+
+    # Who is asking (core/user_auth.py; USER_AUTH_MODE=off keeps the payload
+    # user_id as sent). A thread already generating answers 409 before any
+    # upload is read.
+    _ident = _request_identity(request, integration_token=integration_token,
+                               payload_user_id=user_id)
+    user_id = _ident.user_id or None
+    # Decided once, before any upload is read. With no runner alive the
+    # request is answered inline and the busy check is skipped (see
+    # /pyapi/search).
+    _background = (_run_api.background_runs_enabled()
+                   and await _run_api.runner_available_counted())
+    if _background and globalThreadId:
+        _busy = await _run_api.conflict_response(thread_id, endpoint="/pyapi/chat")
+        if _busy is not None:
+            return _busy
 
     # Validate query
     if not query or len(query) > 200000:
@@ -1480,13 +2034,6 @@ async def chat_with_files(
                     "name": original_name,
                     "reason": f"Unsupported file type: {_ext}. Allowed: "
                               f"{', '.join(sorted(_ALLOWED_EXTENSIONS))}",
-                })
-                continue
-            if _ext == ".doc":
-                rejected_files.append({
-                    "name": original_name,
-                    "reason": "Old .doc format is not supported. "
-                              "Please convert to .docx",
                 })
                 continue
 
@@ -1634,179 +2181,46 @@ async def chat_with_files(
                            f"pages per chat{_left_clause(f'{_left} pages', _existing_pages)}.",
                 )
 
+    # Background run: the runner does the work below; this request only
+    # streams it, so closing the app no longer stops the answer.
+    if _background:
+        return await _run_api.start_run(
+            endpoint="/pyapi/chat",
+            thread_id=thread_id,
+            is_first_turn=not globalThreadId,
+            ident=_ident,
+            request_fields={
+                "query": query,
+                "preferred_language": preferred_language,
+                "cite_appendix": cite_appendix,
+                "regenerate_of": regenerate_of,
+                "force_ocr": bool(force_ocr),
+                "rejected_files": rejected_files,
+                "parent_id": ((parent_id or "").strip() or (parent_history_id or "").strip())[:32]
+                             or None,
+            },
+            integration_token=integration_token,
+            uploads=(file_tuples, page_counts, temp_paths),
+        )
+
     async def event_generator():
-        # Process files before invoking the pipeline (they need to be staged
-        # into ChromaDB + Gemini Files API, which is /chat-specific).
-        file_context_dict = None
-        # Start the per-request token tracker BEFORE process_files runs so
-        # the Vision OCR calls inside file_processor.py accumulate under a
-        # "FileProcessor" bucket. chat_runner.run_chat_pipeline reuses this
-        # tracker via get_tracker() instead of overwriting it.
-        from core.token_tracker import start_request as _start_token_tracking
-        _start_token_tracking()
         try:
-            # First, emit thread_id and file_processing events directly.
-            yield f"data: {json.dumps({'type': 'thread_id', 'data': thread_id})}\n\n"
-
-            if rejected_files:
-                _names = ", ".join(r["name"] for r in rejected_files)
-                yield f"data: {json.dumps({'type': 'file_processing', 'message': f'{len(rejected_files)} file(s) could not be accepted: {_names}', 'rejected': rejected_files, 'files': []})}\n\n"
-
-            if file_tuples:
-                yield f"data: {json.dumps({'type': 'file_processing', 'message': 'Processing uploaded files...'})}\n\n"
-                # Drain in-flight progress events from process_files while it runs.
-                # Before 2026-06-23 the gateway awaited process_files directly,
-                # so when a sub-task (Gemini upload / PDF extract / Chroma write)
-                # stalled, the SSE channel went silent for the duration of the
-                # stall — the user-visible symptom of the V2 file-processing
-                # regression. The queue-drained pattern surfaces per-stage
-                # events to the user as they happen.
-                _fp_events: asyncio.Queue = asyncio.Queue()
-                _FP_SENTINEL = object()
-
-                # Gap #8: one UUID per multipart upload request. All files
-                # in this request share the same batch_id, so memory node's
-                # _restore_file_context can group them deterministically
-                # (instead of the fragile ±10s created_at window that
-                # merged double-clicks and split slow saves).
-                _batch_id = uuid.uuid4().hex
-
-                def _fp_writer(evt: dict) -> None:
-                    # Called from process_files; runs on the same event loop.
-                    # put_nowait is safe because the queue is unbounded.
-                    _fp_events.put_nowait(evt)
-
-                async def _run_fp():
-                    try:
-                        return await process_files(
-                            file_tuples, thread_id, writer=_fp_writer,
-                            force_ocr=bool(force_ocr),
-                            batch_id=_batch_id,
-                            page_counts=page_counts,
-                        )
-                    finally:
-                        _fp_events.put_nowait(_FP_SENTINEL)
-
-                _fp_task = asyncio.create_task(_run_fp())
-                # Wall-clock envelope on the whole file-processing phase.
-                # Per-file inner timeouts (60–180s each) don't bound the
-                # aggregate; 30 files hitting their ceiling serially can
-                # blow past the outer 300s SSE envelope with no user
-                # signal. 240s here leaves 60s for the graph phase.
-                _FILE_PROC_TOTAL_TIMEOUT = 240.0
-                _fp_start = time.time()
-                try:
-                    while True:
-                        elapsed = time.time() - _fp_start
-                        remaining_budget = _FILE_PROC_TOTAL_TIMEOUT - elapsed
-                        if remaining_budget <= 0:
-                            raise asyncio.TimeoutError(
-                                "File processing exceeded 240s envelope"
-                            )
-                        evt = await asyncio.wait_for(
-                            _fp_events.get(),
-                            timeout=remaining_budget,
-                        )
-                        if evt is _FP_SENTINEL:
-                            break
-                        yield f"data: {json.dumps(evt)}\n\n"
-                    fc = await _fp_task
-                    file_context_dict = fc.to_dict()
-                    # Final summary event (kept for frontend back-compat — the
-                    # 'all_files_done' stage event above carries the same data
-                    # but with stage='all_files_done').
-                    yield f"data: {json.dumps({'type': 'file_processing', 'message': fc.summary, 'files': fc.file_names})}\n\n"
-                    log.info("Files processed for chat",
-                             summary=fc.summary, thread_id=thread_id[:12],
-                             new_file_count=len(fc.file_names),
-                             elapsed_s=round(time.time() - _fp_start, 1))
-                except asyncio.TimeoutError:
-                    log.error("File processing exceeded total budget",
-                              budget_s=_FILE_PROC_TOTAL_TIMEOUT,
-                              elapsed_s=round(time.time() - _fp_start, 1),
-                              file_count=len(file_tuples))
-                    yield f"data: {json.dumps({'type': 'file_processing', 'message': 'File processing took too long — proceeding with any files that finished; please retry with fewer/smaller files if the response is thin.', 'files': []})}\n\n"
-                    if not _fp_task.done():
-                        _fp_task.cancel()
-                        try:
-                            await _fp_task
-                        except (asyncio.CancelledError, Exception):
-                            pass
-                except Exception as e:
-                    log.error("File processing failed", error=short_err(e))
-                    from core.redact import redact_brands
-                    _fp_msg = redact_brands(f"File processing failed: {short_err(e)}")
-                    yield f"data: {json.dumps({'type': 'file_processing', 'message': _fp_msg, 'files': []})}\n\n"
-                    # Make sure the background task is cleaned up.
-                    if not _fp_task.done():
-                        _fp_task.cancel()
-                        try:
-                            await _fp_task
-                        except (asyncio.CancelledError, Exception):
-                            pass
-
-            elif force_ocr:
-                # "Use it anyway" with no new attachment — the common shape,
-                # since the user is confirming an image they already sent.
-                # process_files is never reached in this branch (it is gated
-                # on `file_tuples`), so the deferred OCR is driven here.
-                from core.file_processor import ocr_retry_unreadable_files
-                yield f"data: {json.dumps({'type': 'file_processing', 'message': 'Reading the image you confirmed...'})}\n\n"
-                _reocr_events: asyncio.Queue = asyncio.Queue()
-
-                def _reocr_writer(evt: dict) -> None:
-                    _reocr_events.put_nowait(evt)
-
-                try:
-                    _reocr_task = asyncio.create_task(
-                        ocr_retry_unreadable_files(thread_id, writer=_reocr_writer)
-                    )
-                    while not _reocr_task.done() or not _reocr_events.empty():
-                        try:
-                            evt = await asyncio.wait_for(_reocr_events.get(), timeout=0.5)
-                            yield f"data: {json.dumps(evt)}\n\n"
-                        except asyncio.TimeoutError:
-                            continue
-                    collections = await _reocr_task
-                    if collections:
-                        # Surface the newly-readable text to THIS turn rather
-                        # than making the user ask again.
-                        file_context_dict = {
-                            "chromadb_collections": collections,
-                            "file_names": [],
-                            "extracted_texts": [],
-                            "summary": f"Read {len(collections)} previously-skipped image(s)",
-                        }
-                except Exception as e:
-                    log.error("OCR retry failed", error=short_err(e))
-
-            # Delegate the rest (integration + agent graph + persistence) to the
-            # shared pipeline. Note that the pipeline emits its own thread_id event,
-            # which is deduplicated by the frontend (same thread_id value).
-            from core.chat_runner import ChatRunnerInputs, run_chat_pipeline
-            pipeline_inputs = ChatRunnerInputs(
-                agent_graph=agent_graph,
+            async for _chunk in _chat_request_events(
+                agent_graph,
                 query=query,
                 thread_id=thread_id,
                 is_first_turn=not globalThreadId,
-                endpoint_name="/pyapi/chat",
+                file_tuples=file_tuples,
+                page_counts=page_counts,
+                rejected_files=rejected_files,
+                force_ocr=force_ocr,
                 preferred_language=preferred_language,
-                file_context=file_context_dict,
                 integration_token=integration_token,
                 cite_appendix=cite_appendix,
                 regenerate_of=regenerate_of,
-                enable_cache=False,   # uploads / integration context make caching unsafe
-                enable_quality_scoring=True,
-                skip_thread_id_event=True,  # /chat already emitted before file processing
-            )
-            async for sse_chunk in run_chat_pipeline(
-                pipeline_inputs,
-                build_initial_state=_build_initial_state,
-                followup_suggestions_fn=_generate_followup_suggestions,
-                async_timeout_cm=_async_timeout,
-                node_status_map=_NODE_STATUS,
+                user_id=user_id,
             ):
-                yield sse_chunk
+                yield _chunk
         except (asyncio.CancelledError, GeneratorExit):
             # Client closed the SSE connection mid-stream. Log so prod incidents
             # are debuggable; re-raise so Starlette completes the cancellation.
@@ -2230,6 +2644,10 @@ async def prometheus_metrics():
     else:
         content = generate_latest()
 
+    # Background-run queue sizes live in the database, not in any one process.
+    if _run_api.background_runs_enabled():
+        content += (await _run_api.prometheus_lines()).encode()
+
     return Response(content=content, media_type=CONTENT_TYPE_LATEST)
 
 
@@ -2282,6 +2700,73 @@ async def admin_usage_stats(days: int = 7):
         raise HTTPException(status_code=500, detail="Failed to fetch usage stats")
 
 
+# ============================================================
+# Background runs: status, reattach, active run (core/run_api.py)
+# ============================================================
+
+def _run_access_identity(request: Request):
+    """Identity for the run endpoints (no body): Bearer token, else the
+    `user_id` query parameter while USER_AUTH_MODE is not 'required'."""
+    return _request_identity(request, payload_user_id=request.query_params.get("user_id"))
+
+
+def _is_admin(request: Request) -> bool:
+    key = request.headers.get("X-API-Key") or ""
+    return bool(_ADMIN_API_KEY) and key == _ADMIN_API_KEY
+
+
+@app.get("/pyapi/runs/{run_id}", dependencies=[Depends(require_user_key)])
+@limiter.limit(_get_limit_for_request)
+async def get_run_status(run_id: str, request: Request):
+    """Status of a background run: queued, running, done, failed, cancelled."""
+    run = await _run_api.owned_run(run_id, _run_access_identity(request), admin=_is_admin(request))
+    return run.public()
+
+
+@app.get("/pyapi/runs/{run_id}/stream", dependencies=[Depends(require_user_key)])
+@limiter.limit(_get_limit_for_request)
+async def stream_run(run_id: str, request: Request, after: int = 0):
+    """Reattach to a run: replays its stored events with seq > `after`, then
+    streams new ones live until it finishes. Each event carries its `seq`;
+    reconnect with the last one seen and nothing is sent twice."""
+    run = await _run_api.owned_run(run_id, _run_access_identity(request), admin=_is_admin(request))
+    return _run_api.sse_response(_run_api.tail_run(run, after=max(0, after)))
+
+
+@app.get("/pyapi/threads/{thread_id}/active-run", dependencies=[Depends(require_user_key)])
+@limiter.limit(_get_limit_for_request)
+async def thread_active_run(thread_id: str, request: Request):
+    """The thread's run in progress, else its latest run; 404 when it has none."""
+    run = await _run_api.thread_run(thread_id, _run_access_identity(request),
+                                    admin=_is_admin(request))
+    return {"run_id": run.run_id, "status": run.status, "last_seq": run.last_seq,
+            "thread_id": run.thread_id}
+
+
+@app.post("/pyapi/runs/{run_id}/cancel", dependencies=[Depends(require_user_key)])
+@limiter.limit(_get_limit_for_request)
+async def cancel_run(run_id: str, request: Request):
+    """Stop a run now. The thread is free for the next question at once; the
+    partial text is kept on the run, no turn is saved. 409 if it had finished."""
+    return await _run_api.cancel_run(run_id, _run_access_identity(request),
+                                     admin=_is_admin(request))
+
+
+@app.get("/pyapi/health/runs")
+async def health_runs():
+    """Runner liveness and queue sizes (no user data)."""
+    return await _run_api.health()
+
+
+@app.post("/pyapi/admin/runs/outbox/{outbox_id}/retry", dependencies=[Depends(require_admin_key)])
+async def admin_outbox_retry(outbox_id: int):
+    """Put an undeliverable run-complete message back in the queue now."""
+    from .run_store import get_run_store
+    if not await get_run_store().aio.retry_outbox(outbox_id):
+        raise HTTPException(status_code=404, detail="Outbox message not found")
+    return {"outbox_id": outbox_id, "status": "pending"}
+
+
 @app.get("/pyapi/threads", dependencies=[Depends(require_user_key)])
 async def list_threads(limit: int = 50, offset: int = 0):
     """List recent chat sessions for the sidebar history."""
@@ -2314,8 +2799,61 @@ class ExportRequest(BaseModel):
     thread_id: Optional[str] = None
     turn_number: Optional[int] = None
     raw_text: Optional[str] = None
+    # A draft in block format (core/draft_blocks.Artifact, see
+    # docs/draft_panel_frontend_contract.md). Takes precedence over the
+    # other sources; docx keeps the real layout, and pdf is that Word file
+    # converted by LibreOffice (Markdown renderer if it is missing).
+    artifact: Optional[dict] = None
+    # A stored draft by id (latest version unless `version` is given).
+    artifact_id: Optional[str] = None
+    version: Optional[int] = None
     title: Optional[str] = None
     format: str = Field(default="docx", pattern=r"^(docx|pdf)$")
+
+
+def _export_artifact(raw: dict, fmt: str, title: Optional[str]):
+    """Download for a block-format draft. Word is built from the blocks so
+    centring, right-aligned party labels and hanging numbers survive. PDF is
+    that same Word file converted by LibreOffice, so the two downloads look
+    alike. Without LibreOffice, or without a server font for the draft's
+    script, it falls back to the Markdown renderer (PyMuPDF's own Noto fonts
+    cover the Indian scripts).
+
+    Blocking (the conversion takes a few seconds): call it in a thread."""
+    from pydantic import ValidationError
+    from .artifact_edit import renumber
+    from .draft_blocks import Artifact, to_markdown
+    from .draft_fields import RESPONSE_ONLY_KEYS
+    try:
+        raw = {k: v for k, v in raw.items() if k not in RESPONSE_ONLY_KEYS}
+        artifact = renumber(Artifact.model_validate(raw))
+    except ValidationError as e:
+        return _error_response(400, "validation_error",
+                               f"Invalid artifact: {e.error_count()} error(s), first: "
+                               f"{e.errors()[0].get('msg', '')[:120]}")
+    # The panel keeps the lawyer's notes on screen; the filed copy has none.
+    from .lawyer_notes import strip_from_artifact
+    artifact = strip_from_artifact(artifact)
+    from .draft_docx import artifact_to_docx, docx_filename
+    pdf = None
+    if fmt == "docx":
+        buf, filename = artifact_to_docx(artifact), docx_filename(artifact)
+        media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    elif _fonts_cover(to_markdown(artifact)):
+        pdf = _docx_to_pdf(artifact_to_docx(artifact).getvalue())
+    else:
+        log.info("Draft PDF: no server font for this script; Markdown renderer used",
+                 language=artifact.language)
+    if pdf is not None:
+        buf, media_type = io.BytesIO(pdf), "application/pdf"
+        filename = docx_filename(artifact).removesuffix(".docx") + ".pdf"
+    elif fmt != "docx":
+        from .export import export_document
+        buf, filename, media_type = export_document(
+            title=title or artifact.title, md_text=to_markdown(artifact), fmt=fmt)
+    return StreamingResponse(
+        buf, media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 @app.post("/pyapi/export", dependencies=[Depends(require_user_key)])
@@ -2335,6 +2873,17 @@ async def export_document_endpoint(data: ExportRequest, request: Request):
         title = data.title
         sources = None
         created_at = None
+        is_draft = False
+
+        if data.artifact is not None:
+            return await asyncio.to_thread(_export_artifact, data.artifact, data.format, data.title)
+        if data.artifact_id:
+            from .artifact_store import artifact_store
+            stored = await artifact_store.get(data.artifact_id, data.version)
+            if stored is None:
+                return _error_response(404, "not_found", "Draft not found")
+            return await asyncio.to_thread(_export_artifact, stored.model_dump(),
+                                           data.format, data.title)
 
         if data.raw_text:
             md_text = data.raw_text
@@ -2346,6 +2895,7 @@ async def export_document_endpoint(data: ExportRequest, request: Request):
             md_text = msg["ai_response"]
             title = title or msg.get("user_query", "Lawttorney Export")[:100]
             created_at = msg.get("created_at")
+            is_draft = msg.get("primary_artifact_kind") == "draft"
         else:
             return _error_response(
                 400,
@@ -2354,6 +2904,13 @@ async def export_document_endpoint(data: ExportRequest, request: Request):
             )
 
         if not md_text or not md_text.strip():
+            return _error_response(400, "validation_error", "No content to export")
+
+        # Notes for the lawyer (what was taken out, what to check) stay on
+        # screen and are left out of the file. See core/lawyer_notes.py.
+        from .lawyer_notes import has_draft_note, strip_from_markdown
+        md_text = strip_from_markdown(md_text, is_draft=is_draft or has_draft_note(md_text))
+        if not md_text.strip():
             return _error_response(400, "validation_error", "No content to export")
 
         buf, filename, media_type = export_document(
@@ -2375,12 +2932,253 @@ async def export_document_endpoint(data: ExportRequest, request: Request):
         return _error_response(500, "export_error", f"Export failed: {short_err(e)}")
 
 
+# --- Draft artifact endpoints (the draft side panel) ---------------------------
+# Contract: docs/draft_panel_frontend_contract.md. A draft is stored as
+# versions of a block artifact (core/artifact_store.py); nothing here changes
+# a version in place.
+
+class ArtifactSaveRequest(BaseModel):
+    base_version: int = Field(..., ge=1)
+    sections: list[dict] = Field(..., min_length=1, max_length=60)
+
+
+class ArtifactRestoreRequest(BaseModel):
+    version: int = Field(..., ge=1)
+
+
+class ArtifactFillRequest(BaseModel):
+    base_version: int = Field(..., ge=1)
+    # Blanks filled from the form: field key (or label) -> value.
+    values: dict[str, Union[str, int, float]] = Field(..., min_length=1, max_length=300)
+
+
+class ArtifactEditTarget(BaseModel):
+    section_id: Optional[str] = None
+    selected_text: Optional[str] = Field(None, max_length=8000)
+
+
+class ArtifactEditRequest(BaseModel):
+    artifact_id: str = Field(..., min_length=4, max_length=64)
+    base_version: int = Field(..., ge=1)
+    instruction: str = Field(..., min_length=1, max_length=4000)
+    target: Optional[ArtifactEditTarget] = None
+
+
+def _stale(latest: int) -> JSONResponse:
+    return JSONResponse(status_code=409, content={
+        "error": "stale_version", "latest_version": latest,
+        "message": "The draft changed since this version. Load the latest and try again."})
+
+
+@app.get("/pyapi/artifact/{artifact_id}", dependencies=[Depends(require_user_key)])
+async def get_artifact(artifact_id: str, version: Optional[int] = None):
+    """The latest version of a draft artifact, or a specific one, with the
+    blanks as form fields (`fields`, `blanks`; core/draft_fields.py) next to
+    the draft's own keys."""
+    from .artifact_store import artifact_store
+    try:
+        art = await artifact_store.get(artifact_id, version)
+    except Exception as e:
+        log.error("Artifact load failed", error=short_err(e))
+        return _error_response(500, "artifact_error", "Failed to load the draft")
+    if art is None:
+        return _error_response(404, "not_found", "Draft not found")
+    from .draft_fields import fields_payload
+    return JSONResponse({**art.model_dump(), **fields_payload(art)})
+
+
+@app.get("/pyapi/artifact/{artifact_id}/versions", dependencies=[Depends(require_user_key)])
+async def list_artifact_versions(artifact_id: str):
+    """Version history: [{version, source, change_summary, created_at}]."""
+    from .artifact_store import artifact_store
+    try:
+        versions = await artifact_store.versions(artifact_id)
+    except Exception as e:
+        log.error("Artifact versions failed", error=short_err(e))
+        return _error_response(500, "artifact_error", "Failed to load versions")
+    if not versions:
+        return _error_response(404, "not_found", "Draft not found")
+    return JSONResponse({"artifact_id": artifact_id, "versions": versions})
+
+
+@app.put("/pyapi/artifact/{artifact_id}", dependencies=[Depends(require_user_key)])
+@limiter.limit(_get_limit_for_request)
+async def save_artifact(artifact_id: str, data: ArtifactSaveRequest, request: Request):
+    """Save what the advocate typed in the panel as a new version.
+
+    Send the changed sections, complete. The response carries the sections as
+    saved (paragraph numbers are re-assigned), which the panel should render,
+    and the blanks still to fill (`fields`, `blanks`).
+    """
+    from .artifact_edit import EditError, apply_user_sections, changed_sections
+    from .artifact_store import SOURCE_USER, StaleVersion, artifact_store
+    from .draft_fields import fields_payload
+    try:
+        current = await artifact_store.get(artifact_id)
+        if current is None:
+            return _error_response(404, "not_found", "Draft not found")
+        if data.base_version != current.version:
+            return _stale(current.version)
+        new = apply_user_sections(current, data.sections)
+        changed = changed_sections(current, new)
+        if not changed:
+            return JSONResponse({"artifact_id": artifact_id, "version": current.version,
+                                 "sections": [], "unchanged": True})
+        thread_id = await artifact_store.thread_of(artifact_id) or ""
+        new = await artifact_store.save(
+            new, thread_id=thread_id, source=SOURCE_USER,
+            change_summary="Edited by hand: " + ", ".join(s.heading for s in changed[:3]),
+            base_version=data.base_version)
+        return JSONResponse({"artifact_id": artifact_id, "version": new.version,
+                             "sections": [s.model_dump() for s in changed],
+                             **fields_payload(new)})
+    except StaleVersion as e:
+        return _stale(e.latest)
+    except EditError as e:
+        return _error_response(400, "validation_error", str(e))
+    except Exception as e:
+        log.error("Artifact save failed", error=short_err(e), exc_info=True)
+        return _error_response(500, "artifact_error", "Failed to save the draft")
+
+
+@app.post("/pyapi/artifact/{artifact_id}/fill", dependencies=[Depends(require_user_key)])
+@limiter.limit(_get_limit_for_request)
+async def fill_artifact_blanks(artifact_id: str, data: ArtifactFillRequest, request: Request):
+    """Fill blanks from the form as a new version (core/draft_fields.py).
+
+    Each value fills every blank with that key. The response is the whole
+    draft as saved, as GET returns it, plus `filled` and `unknown` (keys that
+    match no blank in this draft).
+    """
+    from .artifact_store import SOURCE_USER, StaleVersion, artifact_store
+    from .draft_fields import fields, fields_payload, fill
+    try:
+        current = await artifact_store.get(artifact_id)
+        if current is None:
+            return _error_response(404, "not_found", "Draft not found")
+        if data.base_version != current.version:
+            return _stale(current.version)
+        new, filled, unknown = fill(current, data.values)
+        if not filled:
+            return JSONResponse({**current.model_dump(), **fields_payload(current),
+                                 "filled": [], "unknown": unknown, "unchanged": True})
+        labels = {f["key"]: f["label"] for f in fields(current)}
+        names = [labels.get(k, k) for k in filled]
+        thread_id = await artifact_store.thread_of(artifact_id) or ""
+        new = await artifact_store.save(
+            new, thread_id=thread_id, source=SOURCE_USER,
+            change_summary="Filled blanks: " + ", ".join(names[:3]) + ("…" if len(names) > 3 else ""),
+            base_version=data.base_version)
+        return JSONResponse({**new.model_dump(), **fields_payload(new),
+                             "filled": filled, "unknown": unknown})
+    except StaleVersion as e:
+        return _stale(e.latest)
+    except Exception as e:
+        log.error("Artifact fill failed", error=short_err(e), exc_info=True)
+        return _error_response(500, "artifact_error", "Failed to fill the blanks")
+
+
+@app.post("/pyapi/artifact/{artifact_id}/restore", dependencies=[Depends(require_user_key)])
+@limiter.limit(_get_limit_for_request)
+async def restore_artifact(artifact_id: str, data: ArtifactRestoreRequest, request: Request):
+    """Bring an earlier version back as a NEW version, so history is kept."""
+    from .artifact_store import SOURCE_RESTORE, artifact_store
+    try:
+        old = await artifact_store.get(artifact_id, data.version)
+        if old is None:
+            return _error_response(404, "not_found", "Version not found")
+        thread_id = await artifact_store.thread_of(artifact_id) or ""
+        new = await artifact_store.save(old, thread_id=thread_id, source=SOURCE_RESTORE,
+                                        change_summary=f"Restored version {data.version}")
+        from .draft_fields import fields_payload
+        return JSONResponse({**new.model_dump(), **fields_payload(new)})
+    except Exception as e:
+        log.error("Artifact restore failed", error=short_err(e), exc_info=True)
+        return _error_response(500, "artifact_error", "Failed to restore the version")
+
+
+@app.post("/pyapi/artifact/edit", dependencies=[Depends(require_user_key)])
+@limiter.limit(_get_limit_for_request)
+async def edit_artifact(data: ArtifactEditRequest, request: Request):
+    """Ask the assistant to change part of a draft (SSE).
+
+    With `target.section_id` only that section is rewritten. Without it the
+    instruction is routed to the sections it touches. Events: `status`, then
+    `artifact_patch` (changed sections, complete) and `done`; or
+    `artifact_edit_declined` when the instruction needs the whole draft
+    redone (send it as a normal chat message instead) or is not an edit.
+    """
+    from .artifact_edit import EditError, apply_instruction, route_instruction
+    from .artifact_store import SOURCE_ASSISTANT, StaleVersion, artifact_store
+    from .chat_runner import _sse
+    from .draft_fields import fields_payload
+
+    try:
+        current = await artifact_store.get(data.artifact_id)
+    except Exception as e:
+        log.error("Artifact load failed", error=short_err(e))
+        return _error_response(500, "artifact_error", "Failed to load the draft")
+    if current is None:
+        return _error_response(404, "not_found", "Draft not found")
+    if data.base_version != current.version:
+        return _stale(current.version)
+    target = data.target or ArtifactEditTarget()
+    if target.section_id and target.section_id not in [s.id for s in current.sections]:
+        return _error_response(400, "validation_error", f"Unknown section id: {target.section_id}")
+
+    async def events():
+        try:
+            if target.section_id:
+                section_ids = [target.section_id]
+            else:
+                yield _sse({"type": "status", "agent": "drafting",
+                            "message": "Finding the part to change..."})
+                route = await route_instruction(current, data.instruction)
+                if route["scope"] != "sections":
+                    yield _sse({"type": "artifact_edit_declined", "scope": route["scope"],
+                                "reason": route["reason"]})
+                    yield _sse({"type": "done"})
+                    return
+                section_ids = route["section_ids"]
+            yield _sse({"type": "status", "agent": "drafting",
+                        "message": "Updating the draft...", "section_ids": section_ids})
+            new, changed = await apply_instruction(
+                current, section_ids, data.instruction,
+                selected_text=target.selected_text or "")
+            edited = [s for s in changed if s.id in section_ids]
+            summary = "Updated " + ", ".join(s.heading for s in edited[:3])
+            thread_id = await artifact_store.thread_of(data.artifact_id) or ""
+            new = await artifact_store.save(
+                new, thread_id=thread_id, source=SOURCE_ASSISTANT,
+                change_summary=f"{summary}: {data.instruction.strip()[:160]}",
+                base_version=data.base_version)
+            yield _sse({"type": "artifact_patch", "artifact_id": new.artifact_id,
+                        "base_version": data.base_version, "version": new.version,
+                        "summary": summary, "edited_section_ids": [s.id for s in edited],
+                        "sections": [s.model_dump() for s in changed],
+                        **fields_payload(new)})
+            yield _sse({"type": "done", "version": new.version})
+        except StaleVersion as e:
+            yield _sse({"type": "error", "error": "stale_version", "latest_version": e.latest,
+                        "data": "The draft changed while it was being edited. Load the latest and try again."})
+        except EditError as e:
+            yield _sse({"type": "error", "error": "edit_failed", "data": str(e)})
+        except Exception as e:
+            log.error("Artifact edit failed", error=short_err(e), exc_info=True)
+            from core.redact import redact_brands
+            yield _sse({"type": "error", "error": "edit_failed", "data": redact_brands(short_err(e))})
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 # --- Save Turn Endpoint (for persisting compliance reports, revised drafts) ---
 
 class SaveTurnRequest(BaseModel):
     thread_id: str
     user_query: str
     ai_response: str
+    user_id: Optional[str] = Field(None, max_length=128)
 
 
 @app.post("/pyapi/save-turn", dependencies=[Depends(require_user_key)])
@@ -2390,7 +3188,10 @@ async def save_turn_endpoint(data: SaveTurnRequest, request: Request):
     from .chat_store import chat_store
 
     try:
-        turn = await chat_store.save_turn(data.thread_id, data.user_query, data.ai_response)
+        turn = await chat_store.save_turn(
+            data.thread_id, data.user_query, data.ai_response,
+            user_id=(data.user_id or "").strip(),
+        )
         return JSONResponse({"turn_number": turn})
     except Exception as e:
         log.error("Save turn failed", error=short_err(e), exc_info=True)

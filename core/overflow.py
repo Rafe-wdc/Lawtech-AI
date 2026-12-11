@@ -36,7 +36,7 @@ def _label_for(url: str) -> str:
     u = url.lower()
     if "api.sci.gov.in" in u:
         return "Supreme Court judgment (PDF)"
-    if "lawttorney.s3" in u:
+    if "lawttorney.s3" in u or "indian-high-court-judgments.s3" in u:
         return "Judgment (PDF)"
     return "Document (PDF)"
 

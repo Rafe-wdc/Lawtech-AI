@@ -1,0 +1,2 @@
+# Real judgment texts used as test fixtures: keep them byte for byte (no CRLF conversion).
+tests/fixtures/judgments/*.txt -text

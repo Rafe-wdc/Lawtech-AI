@@ -30,6 +30,7 @@ from core.clients import (
 )
 from core.logger import get_logger
 from core.settings import ES_INDICES
+from core import judgment_index as _jx
 from tools.inline.section_parser import parse_section_info
 
 log = get_logger("ElasticsearchTools")
@@ -448,8 +449,49 @@ def search_legislation_by_topic(
 
 # --- Legislation Multi-Section Search ---
 
+def named_act_files(names: list[str] | None) -> list[str]:
+    """The index files holding the first act in `names` that resolves by name.
+
+    Uses core.statute_retrieval.resolve_act, the resolver drafting uses: a
+    file qualifies only when its significant words are the asked name's (or
+    the asked name plus one qualifying word), and a different year rules it
+    out. Returns every equally good file, fullest copy first: duplicate
+    copies of the act, and, when the name carried no year, the same name in
+    another jurisdiction (the central Transfer of Property Act, 1882 and the
+    Jammu and Kashmir one of 1977). [] when no name resolves, so callers keep
+    their own ranking.
+
+    Before 2026-11-30 the act was picked by content score or chunk count
+    among files sharing any word with the name: "Maharashtra Rent Control
+    Act" was answered from the Gangtok Rent Control Eviction Act, "Delhi Rent
+    Control Act" from the Goa, Daman and Diu Act, "Kerala Panchayat Raj Act"
+    from the Uttarakhand one (lawyer test report: provisions from other
+    States).
+    """
+    if not names:
+        return []
+    try:
+        from core.statute_retrieval import resolve_act
+    except Exception as e:  # pragma: no cover - import guard
+        log.warning("Act resolver unavailable", error=str(e)[:120])
+        return []
+    for name in names:
+        name = str(name or "").strip()
+        if not name:
+            continue
+        try:
+            resolved = resolve_act(name)
+        except Exception as e:
+            log.warning("Named act resolution failed", act=name[:80], error=str(e)[:120])
+            continue
+        if resolved:
+            return [resolved.source, *resolved.alternates]
+    return []
+
+
 def _search_legislation_multi_section(
     query: str, section_numbers: list[str], act_name: str = "",
+    named_acts: list[str] | None = None,
 ) -> dict:
     """Internal: search for multiple specific sections of an act.
 
@@ -481,7 +523,37 @@ def _search_legislation_multi_section(
     # "Gas Companies Act").
     best_source = None
 
-    if clean_act:
+    # The file the act's name identifies comes first: the acts the intent
+    # extractor named (clean names), then the parser's act name, which can
+    # carry the end of the question ("transfer of property act provide").
+    # When several files match equally (copies, or the same name in another
+    # jurisdiction and no year given), the one whose text best matches the
+    # question wins.
+    named_files = named_act_files([*(named_acts or []), clean_act])
+    if len(named_files) == 1:
+        best_source = named_files[0]
+    elif named_files:
+        best_source = named_files[0]
+        try:
+            pick = _es_search(index=index, body={
+                "size": 30,
+                "query": {"bool": {
+                    "must": [{"match": {"page_content": f"section {section_numbers[0]} {clean_act}"}}],
+                    "filter": [{"terms": {"source.keyword": named_files}}],
+                }},
+            })
+            scores: Counter = Counter()
+            for h in pick["hits"]["hits"]:
+                scores[h["_source"]["source"]] += h["_score"]
+            if scores:
+                best_source = max(named_files, key=lambda s: (scores.get(s, 0.0), -named_files.index(s)))
+        except Exception as e:
+            log.warning("Named act tie-break failed", error=str(e)[:120])
+    if best_source:
+        log.info("Multi-section act resolved by name", act=clean_act[:80],
+                 source=best_source[-90:], candidates=len(named_files))
+
+    if clean_act and not best_source:
         try:
             source_discovery = _es_search(index=index, body={
                 "size": 0,
@@ -550,6 +622,18 @@ def _search_legislation_multi_section(
         filter_clauses = []
         if best_source:
             filter_clauses.append({"term": {"source.keyword": best_source}})
+            # Within the act, the stored section number decides. The phrase
+            # variations above only hit when the act name matches the text
+            # word for word; the lawyer's SARFAESI question ("... Securities
+            # Interest Act 2002 ...", indexed as "Security Interest") asked
+            # for Sections 13 and 14 and got 36, 26D, 37, 1 and 42, and 28
+            # (2026-11-27). Only inside a known act: without the source
+            # filter this would pull Section 13 of every act in the index.
+            should_clauses.append({"match": {"section_number": {
+                "query": sec_num, "boost": 20.0}}})
+            should_clauses.append({"terms": {
+                "section_number.keyword": sorted({sec_num, sec_num.upper()}),
+                "boost": 20.0}})
 
         es_query = {
             "size": 5,
@@ -692,13 +776,13 @@ def search_judgments(
     # TIER 4: Lexical Query
     if lexical_query:
         should_clauses.append(
-            {"match": {"page_content": {"query": lexical_query, "boost": 8, "minimum_should_match": "95%"}}}
+            {"match": {_jx.TEXT_FIELD: {"query": lexical_query, "boost": 8, "minimum_should_match": "95%"}}}
         )
 
     # TIER 5: Full-text fallback
     if query and not lexical_query:
         should_clauses.append(
-            {"match": {"page_content": {"query": query, "boost": 3}}}
+            {"match": {_jx.TEXT_FIELD: {"query": query, "boost": 3}}}
         )
 
     # Filters
@@ -731,11 +815,11 @@ def search_judgments(
     return {
         "hits": [
             {
-                "content": h["_source"]["page_content"],
+                "content": _jx.text(h["_source"]),
                 "source": h["_source"].get("source", "unknown"),
-                "court_name": h["_source"].get("court_name", ""),
-                "petitioner_names": h["_source"].get("petitioner_names", []),
-                "respondent_names": h["_source"].get("respondent_names", []),
+                "court_name": str(h["_source"].get("court_name") or "").lower(),
+                "petitioner_names": _jx.names(h["_source"].get("petitioner_names")),
+                "respondent_names": _jx.names(h["_source"].get("respondent_names")),
                 "score": h["_score"],
             }
             for h in hits
@@ -1220,7 +1304,7 @@ def search_high_court(
     es = get_es_client()
 
     should_clauses = [
-        {"match": {"page_content": {"query": query, "boost": 5}}},
+        {"match": {_jx.TEXT_FIELD: {"query": query, "boost": 5}}},
         {"match": {"keywords": {"query": query, "boost": 10}}},
     ]
 
@@ -1250,11 +1334,11 @@ def search_high_court(
     return {
         "hits": [
             {
-                "content": h["_source"]["page_content"],
+                "content": _jx.text(h["_source"]),
                 "source": h["_source"].get("source", "unknown"),
-                "court_name": h["_source"].get("court_name", ""),
-                "petitioner_names": h["_source"].get("petitioner_names", []),
-                "respondent_names": h["_source"].get("respondent_names", []),
+                "court_name": str(h["_source"].get("court_name") or "").lower(),
+                "petitioner_names": _jx.names(h["_source"].get("petitioner_names")),
+                "respondent_names": _jx.names(h["_source"].get("respondent_names")),
                 "score": h["_score"],
             }
             for h in hits

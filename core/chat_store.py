@@ -71,6 +71,11 @@ class ChatHistoryResult:
     previous_artifact_kind: str = ""
     previous_artifact_content: str = ""
 
+    # Case sheet (core/case_sheet.py): the matter's facts, kept across every
+    # turn of the thread. `case_sheet_turn` is the last turn folded in.
+    case_sheet_json: str = ""
+    case_sheet_turn: int = 0
+
 
 # --- Rolling summary prompt ---
 
@@ -89,6 +94,25 @@ New Conversation Turns:
 {new_turns}
 
 Updated Summary (concise, structured, preserve every legal detail):"""
+
+
+def _warn_user_id_mismatch(thread_id: str, stored: str, incoming: str) -> None:
+    """A thread already owned by one user was addressed with another user_id.
+
+    Logged, not rejected: the app is rolling the field out gradually and a
+    hard failure here would drop a finished answer. The stored owner is kept.
+    """
+    if incoming and stored and stored != incoming:
+        log.warning("thread user_id mismatch; keeping stored owner",
+                    thread_id=thread_id[:12],
+                    stored=stored[:12], incoming=incoming[:12])
+
+
+def _turn_for_run(row) -> int | None:
+    """turn_number from a `SELECT turn_number ... WHERE run_id` row, or None."""
+    if row is None:
+        return None
+    return int(row["turn_number"])
 
 
 # --- Store class ---
@@ -133,7 +157,8 @@ class _SqliteChatHistoryStore:
                     summary_text      TEXT NOT NULL DEFAULT '',
                     summary_turn_count INTEGER NOT NULL DEFAULT 0,
                     total_turns       INTEGER NOT NULL DEFAULT 0,
-                    file_context_json TEXT NOT NULL DEFAULT ''
+                    file_context_json TEXT NOT NULL DEFAULT '',
+                    user_id           TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS messages (
@@ -234,6 +259,24 @@ class _SqliteChatHistoryStore:
                 conn.commit()
                 log.info("Migrated threads table: added file_context_json")
 
+            # Migration: user_id, the thread's owner as sent by the app in
+            # the request payload (2026-11-24). Empty for threads created
+            # before the app started sending it.
+            if "user_id" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+                conn.commit()
+                log.info("Migrated threads table: added user_id")
+
+            # Migration: case sheet (core/case_sheet.py), the facts of the
+            # thread's matter(s), and the last turn folded into it.
+            if "case_sheet_json" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN case_sheet_json TEXT NOT NULL DEFAULT ''")
+                conn.execute("ALTER TABLE threads ADD COLUMN case_sheet_turn INTEGER NOT NULL DEFAULT 0")
+                conn.commit()
+                log.info("Migrated threads table: added case_sheet_json, case_sheet_turn")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_threads_user ON threads(user_id)")
+            conn.commit()
+
             # Migration: create thread_files if not present (executescript cannot use
             # datetime('now') as DEFAULT on all SQLite versions, so we create it here)
             existing_tables = {
@@ -324,6 +367,19 @@ class _SqliteChatHistoryStore:
                     conn.commit()
                     log.info("Migrated messages: added column", column=col_name)
 
+            # Migration: messages.run_id (background runs, 2026-11-26). A run
+            # saves its turn at most once: a retried or recovered run finds its
+            # turn by run_id instead of writing a second one.
+            if "run_id" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
+                conn.commit()
+                log.info("Migrated messages: added column", column="run_id")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_run "
+                "ON messages(run_id) WHERE run_id <> ''"
+            )
+            conn.commit()
+
             self._initialized = True
             log.info("Schema initialized", db_path=self._db_path)
         finally:
@@ -349,7 +405,8 @@ class _SqliteChatHistoryStore:
         conn = self._get_connection()
         try:
             thread_row = conn.execute(
-                "SELECT summary_text, total_turns FROM threads WHERE thread_id = ?",
+                "SELECT summary_text, total_turns, case_sheet_json, case_sheet_turn "
+                "FROM threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
 
@@ -421,9 +478,50 @@ class _SqliteChatHistoryStore:
                 previous_tasks_planned=prev_tasks_planned,
                 previous_artifact_kind=prev_artifact_kind,
                 previous_artifact_content=prev_artifact_content,
+                case_sheet_json=thread_row["case_sheet_json"] or "",
+                case_sheet_turn=thread_row["case_sheet_turn"] or 0,
             )
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------
+    # Case sheet (core/case_sheet.py)
+    # ------------------------------------------------------------------
+
+    def _load_case_sheet_sync(self, thread_id: str) -> tuple[str, int]:
+        self._ensure_schema()
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT case_sheet_json, case_sheet_turn FROM threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            return ((row["case_sheet_json"] or "", row["case_sheet_turn"] or 0) if row else ("", 0))
+        finally:
+            conn.close()
+
+    async def load_case_sheet(self, thread_id: str) -> tuple[str, int]:
+        """(sheet JSON, last turn folded in); ("", 0) when none."""
+        return await asyncio.to_thread(self._load_case_sheet_sync, thread_id)
+
+    def _save_case_sheet_sync(self, thread_id: str, sheet_json: str, turn: int) -> bool:
+        self._ensure_schema()
+        conn = self._get_connection()
+        try:
+            # Only move forward: an update for an older turn finishing late
+            # must not overwrite a newer sheet.
+            cur = conn.execute(
+                "UPDATE threads SET case_sheet_json = ?, case_sheet_turn = ? "
+                "WHERE thread_id = ? AND case_sheet_turn < ?",
+                (sheet_json, turn, thread_id, turn),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    async def save_case_sheet(self, thread_id: str, sheet_json: str, turn: int) -> bool:
+        return await asyncio.to_thread(self._save_case_sheet_sync, thread_id, sheet_json, turn)
 
     async def load_history(
         self,
@@ -449,6 +547,8 @@ class _SqliteChatHistoryStore:
         task: str = "",
         tasks_planned_json: str = "[]",
         primary_artifact_kind: str = "",
+        user_id: str = "",
+        run_id: str = "",
     ) -> int:
         """Save a Q&A turn. Returns the new turn_number.
 
@@ -463,31 +563,44 @@ class _SqliteChatHistoryStore:
         with self._write_lock:
             conn = self._get_connection()
             try:
-                # Upsert thread
+                if run_id:
+                    saved = _turn_for_run(conn.execute(
+                        "SELECT turn_number FROM messages WHERE run_id = ?", (run_id,),
+                    ).fetchone())
+                    if saved is not None:
+                        log.info("save_turn: run already saved, returning its turn",
+                                 thread_id=thread_id[:12], run_id=run_id[:12], turn=saved)
+                        return saved
+                # Upsert thread. user_id is written only while the thread
+                # has no owner yet: the first request that names one wins,
+                # a later request cannot re-home the thread.
                 conn.execute("""
-                    INSERT INTO threads (thread_id, total_turns)
-                    VALUES (?, 0)
-                    ON CONFLICT(thread_id) DO NOTHING
-                """, (thread_id,))
+                    INSERT INTO threads (thread_id, total_turns, user_id)
+                    VALUES (?, 0, ?)
+                    ON CONFLICT(thread_id) DO UPDATE SET
+                        user_id = CASE WHEN threads.user_id = '' THEN excluded.user_id
+                                       ELSE threads.user_id END
+                """, (thread_id, user_id or ""))
 
-                # Get current turn count
+                # Get current turn count and owner
                 row = conn.execute(
-                    "SELECT total_turns FROM threads WHERE thread_id = ?",
+                    "SELECT total_turns, user_id FROM threads WHERE thread_id = ?",
                     (thread_id,),
                 ).fetchone()
                 new_turn = (row["total_turns"] if row else 0) + 1
+                _warn_user_id_mismatch(thread_id, row["user_id"] if row else "", user_id)
 
                 # Insert message
                 conn.execute("""
                     INSERT INTO messages (
                         thread_id, turn_number, user_query, ai_response,
                         user_intent_json, task, tasks_planned_json,
-                        primary_artifact_kind
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        primary_artifact_kind, run_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     thread_id, new_turn, user_query, ai_response,
                     user_intent_json, task, tasks_planned_json,
-                    primary_artifact_kind,
+                    primary_artifact_kind, run_id or "",
                 ))
 
                 # Update thread metadata
@@ -500,6 +613,16 @@ class _SqliteChatHistoryStore:
                 conn.commit()
                 log.debug("Turn saved",
                           thread_id=thread_id[:12], turn=new_turn)
+            except sqlite3.IntegrityError:
+                # Another process saved this run's turn between our check and
+                # our insert (uq_messages_run). Return that turn.
+                conn.rollback()
+                saved = _turn_for_run(conn.execute(
+                    "SELECT turn_number FROM messages WHERE run_id = ?", (run_id,),
+                ).fetchone()) if run_id else None
+                if saved is None:
+                    raise
+                return saved
             except Exception as e:
                 conn.rollback()
                 log.error("save_turn failed; rolled back",
@@ -533,6 +656,8 @@ class _SqliteChatHistoryStore:
         task: str = "",
         tasks_planned_json: str = "[]",
         primary_artifact_kind: str = "",
+        user_id: str = "",
+        run_id: str = "",
     ) -> int:
         """Async wrapper — runs SQLite write in thread pool.
 
@@ -546,7 +671,43 @@ class _SqliteChatHistoryStore:
             task=task,
             tasks_planned_json=tasks_planned_json,
             primary_artifact_kind=primary_artifact_kind,
+            user_id=user_id,
+            run_id=run_id,
         )
+
+    def _get_thread_user_id_sync(self, thread_id: str) -> str:
+        self._ensure_schema()
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT user_id FROM threads WHERE thread_id = ?", (thread_id,)
+            ).fetchone()
+            return (row["user_id"] or "") if row else ""
+        finally:
+            conn.close()
+
+    async def get_thread_user_id(self, thread_id: str) -> str:
+        """Owner of a thread as sent by the app; '' when unknown."""
+        return await asyncio.to_thread(self._get_thread_user_id_sync, thread_id)
+
+    def _get_turn_by_run_id_sync(self, run_id: str) -> dict | None:
+        self._ensure_schema()
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT thread_id, turn_number, user_query, ai_response "
+                "FROM messages WHERE run_id = ?", (run_id,),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    async def get_turn_by_run_id(self, run_id: str) -> dict | None:
+        """The turn a background run saved, or None. Keys: thread_id,
+        turn_number, user_query, ai_response."""
+        if not run_id:
+            return None
+        return await asyncio.to_thread(self._get_turn_by_run_id_sync, run_id)
 
     # ------------------------------------------------------------------
     # Summary management
@@ -1039,13 +1200,15 @@ class _SqliteChatHistoryStore:
     ) -> dict | None:
         """Load a single message by thread_id + turn_number.
 
-        Returns {turn_number, user_query, ai_response, created_at} or None.
+        Returns {turn_number, user_query, ai_response, created_at,
+        primary_artifact_kind} or None.
         """
         self._ensure_schema()
         conn = self._get_connection()
         try:
             row = conn.execute("""
-                SELECT turn_number, user_query, ai_response, created_at
+                SELECT turn_number, user_query, ai_response, created_at,
+                       primary_artifact_kind
                 FROM messages
                 WHERE thread_id = ? AND turn_number = ?
             """, (thread_id, turn_number)).fetchone()
@@ -1056,6 +1219,7 @@ class _SqliteChatHistoryStore:
                 "user_query": row["user_query"],
                 "ai_response": row["ai_response"],
                 "created_at": row["created_at"],
+                "primary_artifact_kind": row["primary_artifact_kind"] or "",
             }
         finally:
             conn.close()
@@ -1727,12 +1891,17 @@ class _PostgresChatHistoryStore:
             with self._pool_init_lock:
                 if self._pool is None:
                     from psycopg_pool import ConnectionPool
+                    # check: test each connection before handing it out.
+                    # Idle connections closed by the server or network were
+                    # handed out dead ("the connection is closed"), failing
+                    # the upload and then the history load (dev 2026-11-02).
                     p = ConnectionPool(
                         conninfo=self._postgres_url,
                         min_size=2,
                         max_size=10,
                         open=True,
                         timeout=10.0,
+                        check=ConnectionPool.check_connection,
                     )
                     self._pool = p
                     log.info("PostgreSQL chat-store pool initialised")
@@ -1755,7 +1924,8 @@ class _PostgresChatHistoryStore:
                         summary_text       TEXT NOT NULL DEFAULT '',
                         summary_turn_count INTEGER NOT NULL DEFAULT 0,
                         total_turns        INTEGER NOT NULL DEFAULT 0,
-                        file_context_json  TEXT NOT NULL DEFAULT ''
+                        file_context_json  TEXT NOT NULL DEFAULT '',
+                        user_id            TEXT NOT NULL DEFAULT ''
                     )""",
                     """CREATE TABLE IF NOT EXISTS messages (
                         id          BIGSERIAL PRIMARY KEY,
@@ -1850,6 +2020,37 @@ class _PostgresChatHistoryStore:
                 for stmt in stmts:
                     conn.execute(stmt)
                 conn.commit()
+                # Migration: thread owner (user_id), sent by the app in the
+                # request payload from 2026-11-24. IF NOT EXISTS makes this
+                # safe to re-run on every start.
+                try:
+                    conn.execute(
+                        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS "
+                        "user_id TEXT NOT NULL DEFAULT ''"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_threads_user ON threads(user_id)"
+                    )
+                    conn.commit()
+                except Exception as e:
+                    conn.rollback()
+                    log.warning("PG migration: threads.user_id failed",
+                                error=str(e)[:200])
+                # Migration: case sheet (core/case_sheet.py). Safe to re-run.
+                try:
+                    conn.execute(
+                        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS "
+                        "case_sheet_json TEXT NOT NULL DEFAULT ''"
+                    )
+                    conn.execute(
+                        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS "
+                        "case_sheet_turn INTEGER NOT NULL DEFAULT 0"
+                    )
+                    conn.commit()
+                except Exception as e:
+                    conn.rollback()
+                    log.warning("PG migration: threads.case_sheet failed",
+                                error=str(e)[:200])
             # Migration: add ocr_status to thread_files if missing
             try:
                 conn.execute(
@@ -1878,6 +2079,22 @@ class _PostgresChatHistoryStore:
                 except Exception:
                     conn.rollback()  # column already exists
 
+            # Migration: messages.run_id (background runs, 2026-11-26). A run
+            # saves its turn at most once; see the SQLite backend.
+            try:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS "
+                    "run_id TEXT NOT NULL DEFAULT ''"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_run "
+                    "ON messages(run_id) WHERE run_id <> ''"
+                )
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                log.warning("PG migration: messages.run_id failed", error=str(e)[:200])
+
             self._schema_ok = True
             log.info("PostgreSQL chat-store schema ensured")
 
@@ -1898,7 +2115,8 @@ class _PostgresChatHistoryStore:
         with self._get_pool().connection() as conn:
             conn.row_factory = dict_row
             thread_row = conn.execute(
-                "SELECT summary_text, total_turns FROM threads WHERE thread_id = %s",
+                "SELECT summary_text, total_turns, case_sheet_json, case_sheet_turn "
+                "FROM threads WHERE thread_id = %s",
                 (thread_id,),
             ).fetchone()
 
@@ -1959,6 +2177,8 @@ class _PostgresChatHistoryStore:
             previous_tasks_planned=prev_tasks_planned,
             previous_artifact_kind=prev_artifact_kind,
             previous_artifact_content=prev_artifact_content,
+            case_sheet_json=thread_row.get("case_sheet_json") or "",
+            case_sheet_turn=thread_row.get("case_sheet_turn") or 0,
         )
 
     async def load_history(
@@ -1969,6 +2189,38 @@ class _PostgresChatHistoryStore:
         return await asyncio.to_thread(
             self._load_history_sync, thread_id, max_recent_turns
         )
+
+    # ------------------------------------------------------------------
+    # Case sheet (core/case_sheet.py) - mirrors the SQLite backend
+    # ------------------------------------------------------------------
+
+    def _load_case_sheet_sync(self, thread_id: str) -> tuple:
+        self._ensure_schema()
+        from psycopg.rows import dict_row
+        with self._get_pool().connection() as conn:
+            conn.row_factory = dict_row
+            row = conn.execute(
+                "SELECT case_sheet_json, case_sheet_turn FROM threads WHERE thread_id = %s",
+                (thread_id,),
+            ).fetchone()
+        return ((row.get("case_sheet_json") or "", row.get("case_sheet_turn") or 0) if row else ("", 0))
+
+    async def load_case_sheet(self, thread_id: str) -> tuple:
+        return await asyncio.to_thread(self._load_case_sheet_sync, thread_id)
+
+    def _save_case_sheet_sync(self, thread_id: str, sheet_json: str, turn: int) -> bool:
+        self._ensure_schema()
+        with self._get_pool().connection() as conn:
+            cur = conn.execute(
+                "UPDATE threads SET case_sheet_json = %s, case_sheet_turn = %s "
+                "WHERE thread_id = %s AND case_sheet_turn < %s",
+                (_pg_safe_str(sheet_json), turn, thread_id, turn),
+            )
+            conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def save_case_sheet(self, thread_id: str, sheet_json: str, turn: int) -> bool:
+        return await asyncio.to_thread(self._save_case_sheet_sync, thread_id, sheet_json, turn)
 
     # ------------------------------------------------------------------
     # Write operations
@@ -1984,6 +2236,8 @@ class _PostgresChatHistoryStore:
         task: str = "",
         tasks_planned_json: str = "[]",
         primary_artifact_kind: str = "",
+        user_id: str = "",
+        run_id: str = "",
     ) -> int:
         """Save a Q&A turn atomically. Returns the new turn_number.
 
@@ -1991,33 +2245,30 @@ class _PostgresChatHistoryStore:
         `_SqliteChatHistoryStore._save_turn_sync` for the contract.
         """
         self._ensure_schema()
-        from psycopg.rows import dict_row
-        with self._get_pool().connection() as conn:
-            conn.row_factory = dict_row
-            # Atomic upsert: increment total_turns, get new value in one statement
-            row = conn.execute("""
-                INSERT INTO threads (thread_id, total_turns)
-                VALUES (%s, 1)
-                ON CONFLICT(thread_id) DO UPDATE SET
-                    total_turns = threads.total_turns + 1,
-                    updated_at  = NOW()
-                RETURNING total_turns
-            """, (thread_id,)).fetchone()
-            new_turn = row["total_turns"]
-
-            conn.execute("""
-                INSERT INTO messages (
-                    thread_id, turn_number, user_query, ai_response,
-                    user_intent_json, task, tasks_planned_json,
-                    primary_artifact_kind
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            """, (
-                thread_id, new_turn, user_query, ai_response,
-                user_intent_json, task, tasks_planned_json,
-                primary_artifact_kind,
-            ))
-            conn.commit()
-            log.debug("Turn saved", thread_id=thread_id[:12], turn=new_turn)
+        if run_id:
+            saved = self._turn_for_run_sync(run_id)
+            if saved is not None:
+                log.info("save_turn: run already saved, returning its turn",
+                         thread_id=thread_id[:12], run_id=run_id[:12], turn=saved)
+                return saved
+        try:
+            new_turn = self._insert_turn_pg(
+                thread_id, user_query, ai_response,
+                user_intent_json=user_intent_json, task=task,
+                tasks_planned_json=tasks_planned_json,
+                primary_artifact_kind=primary_artifact_kind,
+                user_id=user_id, run_id=run_id,
+            )
+        except Exception as e:
+            # uq_messages_run: another process saved this run's turn between
+            # our check and our insert. The transaction (turn counter included)
+            # was rolled back; return the turn that won.
+            from psycopg.errors import UniqueViolation
+            saved = (self._turn_for_run_sync(run_id)
+                     if (run_id and isinstance(e, UniqueViolation)) else None)
+            if saved is None:
+                raise
+            return saved
 
         # Summary regeneration outside the write transaction (LLM call ~1-3s)
         try:
@@ -2026,6 +2277,54 @@ class _PostgresChatHistoryStore:
             log.error("Post-save summary regeneration failed",
                       thread_id=thread_id[:12], error=str(e))
 
+        return new_turn
+
+    def _turn_for_run_sync(self, run_id: str) -> int | None:
+        from psycopg.rows import dict_row
+        with self._get_pool().connection() as conn:
+            conn.row_factory = dict_row
+            row = conn.execute(
+                "SELECT turn_number FROM messages WHERE run_id = %s", (run_id,),
+            ).fetchone()
+        return _turn_for_run(row)
+
+    def _insert_turn_pg(
+        self, thread_id: str, user_query: str, ai_response: str, *,
+        user_intent_json: str, task: str, tasks_planned_json: str,
+        primary_artifact_kind: str, user_id: str, run_id: str,
+    ) -> int:
+        from psycopg.rows import dict_row
+        with self._get_pool().connection() as conn:
+            conn.row_factory = dict_row
+            # Atomic upsert: increment total_turns, get new value in one statement
+            # user_id is written only while the thread has no owner yet:
+            # the first request that names one wins (see the SQLite backend).
+            row = conn.execute("""
+                INSERT INTO threads (thread_id, total_turns, user_id)
+                VALUES (%s, 1, %s)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    total_turns = threads.total_turns + 1,
+                    updated_at  = NOW(),
+                    user_id     = CASE WHEN threads.user_id = '' THEN EXCLUDED.user_id
+                                       ELSE threads.user_id END
+                RETURNING total_turns, user_id
+            """, (thread_id, user_id or "")).fetchone()
+            new_turn = row["total_turns"]
+            _warn_user_id_mismatch(thread_id, row["user_id"] or "", user_id)
+
+            conn.execute("""
+                INSERT INTO messages (
+                    thread_id, turn_number, user_query, ai_response,
+                    user_intent_json, task, tasks_planned_json,
+                    primary_artifact_kind, run_id
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """, (
+                thread_id, new_turn, user_query, ai_response,
+                user_intent_json, task, tasks_planned_json,
+                primary_artifact_kind, run_id or "",
+            ))
+            conn.commit()
+            log.debug("Turn saved", thread_id=thread_id[:12], turn=new_turn)
         return new_turn
 
     async def save_turn(
@@ -2038,6 +2337,8 @@ class _PostgresChatHistoryStore:
         task: str = "",
         tasks_planned_json: str = "[]",
         primary_artifact_kind: str = "",
+        user_id: str = "",
+        run_id: str = "",
     ) -> int:
         return await asyncio.to_thread(
             self._save_turn_sync, thread_id, user_query, ai_response,
@@ -2045,7 +2346,40 @@ class _PostgresChatHistoryStore:
             task=task,
             tasks_planned_json=tasks_planned_json,
             primary_artifact_kind=primary_artifact_kind,
+            user_id=user_id,
+            run_id=run_id,
         )
+
+    def _get_thread_user_id_sync(self, thread_id: str) -> str:
+        self._ensure_schema()
+        from psycopg.rows import dict_row
+        with self._get_pool().connection() as conn:
+            conn.row_factory = dict_row
+            row = conn.execute(
+                "SELECT user_id FROM threads WHERE thread_id = %s", (thread_id,)
+            ).fetchone()
+            return (row["user_id"] or "") if row else ""
+
+    async def get_thread_user_id(self, thread_id: str) -> str:
+        """Owner of a thread as sent by the app; '' when unknown."""
+        return await asyncio.to_thread(self._get_thread_user_id_sync, thread_id)
+
+    def _get_turn_by_run_id_sync(self, run_id: str) -> dict | None:
+        self._ensure_schema()
+        from psycopg.rows import dict_row
+        with self._get_pool().connection() as conn:
+            conn.row_factory = dict_row
+            row = conn.execute(
+                "SELECT thread_id, turn_number, user_query, ai_response "
+                "FROM messages WHERE run_id = %s", (run_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    async def get_turn_by_run_id(self, run_id: str) -> dict | None:
+        """The turn a background run saved, or None (see the SQLite backend)."""
+        if not run_id:
+            return None
+        return await asyncio.to_thread(self._get_turn_by_run_id_sync, run_id)
 
     # ------------------------------------------------------------------
     # Summary management
@@ -2426,7 +2760,8 @@ class _PostgresChatHistoryStore:
             conn.row_factory = dict_row
             row = conn.execute("""
                 SELECT turn_number, user_query, ai_response,
-                       TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at
+                       TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at,
+                       primary_artifact_kind
                 FROM messages
                 WHERE thread_id = %s AND turn_number = %s
             """, (thread_id, turn_number)).fetchone()

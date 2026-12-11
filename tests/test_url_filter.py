@@ -73,6 +73,15 @@ class TestIsWhitelistedUrl:
         assert is_whitelisted_url("http://api.sci.gov.in/x") is True
         assert is_whitelisted_url("http://lawttorney.s3.ap-south-1.amazonaws.com/x") is True
 
+    def test_open_data_judgment_pdfs_only(self):
+        # The Bombay 2025-26 PDFs are linked from the AWS Open Data copy
+        # (core.judgment_index._open_data_copy); only its PDF folder is allowed.
+        base = "https://indian-high-court-judgments.s3.ap-south-1.amazonaws.com"
+        assert is_whitelisted_url(
+            f"{base}/data/pdf/year=2026/court=27_1/bench=newos/orders_2026_261000003782026_1.pdf") is True
+        assert is_whitelisted_url(f"{base}/metadata/parquet/year=2026/court=27_1/metadata.parquet") is False
+        assert is_whitelisted_url("https://indian-high-court-judgments.s3.amazonaws.com.evil.com/data/pdf/x.pdf") is False
+
 
 # ---------------------------------------------------------------------------
 # sanitize_source_records

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import re
 import time
@@ -53,9 +54,36 @@ class ChatRunnerInputs:
     integration_token: str | None = None        # FSD JWT for Google/Notion
     cite_appendix: bool | None = None           # Drafting: include REFERENCES & CITATIONS block
     regenerate_of: str | None = None            # Sagar bug #5: refine previous response
+    user_id: str | None = None                  # app user id from the payload -> threads.user_id
+    run_id: str | None = None                   # background run: makes the turn save idempotent
     enable_cache: bool = True                   # /chat disables for uploads
     enable_quality_scoring: bool = True         # 10% sampling
     skip_thread_id_event: bool = False          # caller already emitted it
+
+
+async def _draft_artifact_event(i: "ChatRunnerInputs", draft_md: str, language: str) -> dict | None:
+    """`artifact_done` for a finished draft, stored as the thread's next draft
+    version (core.artifact_followup.record_draft). Never fails a request."""
+    try:
+        from core.artifact_followup import record_draft
+        return await record_draft(i.thread_id, draft_md, language)
+    except Exception as e:
+        log.warning("Draft artifact skipped", endpoint=i.endpoint_name, error=str(e)[:200])
+        return None
+
+
+async def _partial_draft_edit(i: "ChatRunnerInputs") -> dict | None:
+    """A follow-up that changes part of the thread's draft, handled without
+    the agent graph (core.artifact_followup.try_partial_edit). None when the
+    message is anything else, and on any failure — the normal pipeline runs."""
+    if i.is_first_turn or i.file_context or i.regenerate_of or i.integration_token:
+        return None
+    try:
+        from core.artifact_followup import try_partial_edit
+        return await try_partial_edit(i.thread_id, i.query)
+    except Exception as e:
+        log.warning("Partial draft edit skipped", endpoint=i.endpoint_name, error=str(e)[:200])
+        return None
 
 
 def _fire_and_forget(coro) -> asyncio.Task:
@@ -63,6 +91,27 @@ def _fire_and_forget(coro) -> asyncio.Task:
     task = asyncio.create_task(coro)
     task.add_done_callback(lambda t: t.exception())
     return task
+
+
+def _queue_case_sheet_update(i: "ChatRunnerInputs", turn: int, response: str) -> None:
+    """Fold this turn's facts into the thread's case sheet (core/case_sheet.py).
+
+    Fire-and-forget - the answer is already delivered and the next turn reads
+    whatever has been saved by then. The user's OWN words go in (i.query), not
+    the rewritten query that save_turn stores. Called at every place this
+    pipeline saves a turn: a turn saved without it (the partial-edit path did,
+    eval 2026-12-08) is only caught up at the next turn's update, so a
+    correction made in a draft edit ("Correction: received on 2 July, not
+    30 June") was missing from the sheet one turn later.
+    """
+    if not (turn and response):
+        return
+    from core.case_sheet import file_text_for_sheet, sheet_updates_enabled, update_case_sheet
+    if sheet_updates_enabled():
+        _fire_and_forget(update_case_sheet(
+            i.thread_id, turn, i.query, response,
+            file_text=file_text_for_sheet(i.file_context),
+        ))
 
 
 def _sse(event: dict) -> str:
@@ -409,10 +458,13 @@ async def run_chat_pipeline(
                     task="",
                     tasks_planned_json=json.dumps(cached.agents_used or []),
                     primary_artifact_kind="",
+                    user_id=i.user_id or "",
+                    run_id=i.run_id or "",
                 )
             except Exception as e:
                 log.error("Failed to save cached turn to chat history",
                           endpoint=i.endpoint_name, error=str(e))
+            _queue_case_sheet_update(i, cached_turn, cached.response)
 
             # Observability: record request in the same log as live paths,
             # tagged with fallback_used=False so operators can distinguish
@@ -477,6 +529,61 @@ async def run_chat_pipeline(
                      agents=cached.agents_used, turn=cached_turn)
             return
 
+    # --- Partial edit of the thread's draft ---------------------------------
+    # "Make ground B stronger" changes one section; rewriting the whole draft
+    # for it is slow and risks changing what the advocate did not ask about.
+    # Only when DRAFT_ARTIFACT_EVENTS=1 and the thread already has a draft;
+    # a question, a whole-draft request or any failure returns None here and
+    # the pipeline below runs exactly as before.
+    from core.artifact_followup import enabled as _artifact_enabled
+    if _artifact_enabled() and not i.is_first_turn:
+        yield _sse({"type": "status", "agent": "drafting", "message": "Checking your draft..."})
+        # Start the request's token tracker now so the routing and edit calls
+        # are counted; the pipeline below reuses it if the edit does not apply.
+        from core.token_tracker import get_tracker as _edit_tracker, start_request as _edit_start
+        _tk = _edit_tracker() or _edit_start()
+        _edit = await _partial_draft_edit(i)
+        if _edit is not None:
+            yield _sse(_edit["patch"])
+            yield _sse({"type": "response", "content": _edit["markdown"]})
+            _edit_turn = 0
+            try:
+                _edit_turn = await chat_store.save_turn(
+                    i.thread_id, i.query, _edit["markdown"],
+                    task="Drafting", tasks_planned_json=json.dumps(["Drafting"]),
+                    primary_artifact_kind="draft",
+                    user_id=i.user_id or "",
+                    run_id=i.run_id or "",
+                )
+            except Exception as e:
+                log.error("Failed to save chat history (partial edit)",
+                          endpoint=i.endpoint_name, error=str(e))
+            _queue_case_sheet_update(i, _edit_turn, _edit["markdown"])
+            _edit_ms = (time.perf_counter() - start) * 1000
+            _edit_usage = _tk.to_dict(include_calls=True) if _tk else {}
+            _fire_and_forget(chat_store.log_request(
+                thread_id=i.thread_id, endpoint=i.endpoint_name,
+                query_preview=i.query[:200],
+                user_language=(i.preferred_language or "en"),
+                tasks_planned=["Drafting"], agents_used=["Drafting"],
+                total_latency_ms=int(_edit_ms),
+                total_tokens=int(_edit_usage.get("total_tokens") or 0),
+                fallback_used=False, is_blocked=False,
+            ))
+            yield _sse({
+                "type": "done",
+                "agents_used": ["Drafting"],
+                "token_usage": _edit_usage,
+                "thread_id": i.thread_id,
+                "conversation_turn": _edit_turn,
+                "query_rewritten": False,
+                "effective_query": None,
+                "partial_edit": True,
+            })
+            log.info("Partial draft edit served", endpoint=i.endpoint_name,
+                     sections=_edit["sections"], latency_ms=round(_edit_ms))
+            return
+
     # --- Integration URL handling ------------------------------------------
     integration_context_dict: dict | None = None
     if i.integration_token:
@@ -536,6 +643,7 @@ async def run_chat_pipeline(
     all_source_metadata: list[dict] = []
     effective_query = i.query
     query_rewritten = False
+    followup_kind_stream = ""
 
     # Bug 3 fix (2026-09-09): the token stream and the terminal `response`
     # event MUST render to the same text. `StreamingHtmlFilter` applies the
@@ -634,6 +742,19 @@ async def run_chat_pipeline(
                                 if optional in chunk:
                                     dp_event[optional] = chunk[optional]
                             yield _sse(dp_event)
+                        elif kind == "draft_plan":
+                            # Draft side panel: open with the section plan.
+                            from core.artifact_followup import preview_start as _pv_start
+                            _ev = await _pv_start(i.thread_id, chunk.get("sections") or [])
+                            if _ev:
+                                yield _sse(_ev)
+                        elif kind == "draft_section":
+                            # ...and fill each pair in as it is written.
+                            from core.artifact_followup import preview_section as _pv_section
+                            _ev = _pv_section(i.thread_id, chunk.get("index", 0),
+                                              chunk.get("headings") or [], chunk.get("text", ""))
+                            if _ev:
+                                yield _sse(_ev)
                         elif kind == "draft_incomplete":
                             yield _sse({
                                 "type": "draft_incomplete",
@@ -680,6 +801,9 @@ async def run_chat_pipeline(
 
                     if node_name == "memory" and "user_language" in update:
                         user_language_stream = update.get("user_language", "en") or "en"
+
+                    if node_name == "memory" and "followup_kind" in update:
+                        followup_kind_stream = update.get("followup_kind") or ""
 
                     if "final_response" in update and update["final_response"]:
                         final_response = update["final_response"]
@@ -780,6 +904,16 @@ async def run_chat_pipeline(
         reset_emitted=reset_emitted,
     )
 
+    # Draft side panel: the same draft as layout blocks (see
+    # docs/draft_panel_frontend_contract.md). Sent before `response` so a
+    # panel-aware client can open the panel first; clients without the panel
+    # ignore the event and render `response` as today. Off unless
+    # DRAFT_ARTIFACT_EVENTS=1.
+    if final_response and turn_primary_artifact_kind == "draft":
+        _artifact_ev = await _draft_artifact_event(i, final_response, user_language_stream)
+        if _artifact_ev:
+            yield _sse(_artifact_ev)
+
     if final_response:
         yield _sse({"type": "response", "content": final_response})
 
@@ -858,10 +992,15 @@ async def run_chat_pipeline(
                 task=turn_task,
                 tasks_planned_json=json.dumps(tasks_planned_stream or []),
                 primary_artifact_kind=turn_primary_artifact_kind,
+                user_id=i.user_id or "",
+                run_id=i.run_id or "",
             )
         except Exception as e:
             log.error("Failed to save chat history",
                       endpoint=i.endpoint_name, error=str(e))
+
+    if not turn_is_blocked:
+        _queue_case_sheet_update(i, conversation_turn, final_response)
 
     # Compute token usage NOW so it's available for both the cache write
     # and the done event below. Previously this assignment lived AFTER the
@@ -928,6 +1067,10 @@ async def run_chat_pipeline(
         "conversation_turn": conversation_turn,
         "query_rewritten": query_rewritten,
         "effective_query": effective_query if query_rewritten else None,
+        # The rewriter's label for a follow-up (recall, legal, judgment,
+        # draft, draft_edit, document, new_matter, chat); "" on a first turn
+        # or when not labelled. Additive - for logs and eval scripts.
+        "followup_kind": followup_kind_stream,
     }
     _audit_status = get_audit_status()
     if _audit_status:

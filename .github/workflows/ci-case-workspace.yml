@@ -22,7 +22,7 @@ on:
       - "requirements-ci-case.txt"
       - ".github/workflows/ci-case-workspace.yml"
   push:
-    branches: ["dev", "feat/case-workspace", "feat/case-workspace-s2", "feat/case-workspace-s3"]
+    branches: ["dev", "feat/case-workspace-slice3"]
 
 jobs:
   case-tests:
@@ -43,6 +43,11 @@ jobs:
       TEST_POSTGRES_URL: postgresql://postgres:ci@localhost:5432/lawtech_test
       EMBEDDING_SERVICE_URL: http://127.0.0.1:9
       LOG_LEVEL: WARNING
+      # core/settings.py refuses to import unless both keys are set, which
+      # made every run die during pytest collection. The case suites never
+      # call either API, so placeholders are enough.
+      OPENAI_API_KEY: ci-placeholder
+      GOOGLE_API_KEY: ci-placeholder
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

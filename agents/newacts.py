@@ -25,6 +25,7 @@ from datetime import date
 from typing import Optional, List
 
 from pydantic import BaseModel, Field
+from langchain_core.messages import SystemMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
 from core.state import LegalAgentState, AgentResult, SourceMetadata
@@ -403,6 +404,11 @@ async def newacts_node(state: LegalAgentState) -> dict:
     _file_prefix = _fmt_files(_FileContextData.from_state(state))
     if _file_prefix:
         _system_prompt = _system_prompt + "\n\n" + _file_prefix
+    # Case sheet: the user's matter facts from earlier turns (core/case_sheet.py).
+    from core.case_sheet import conversation_context_block as _conv_block
+    _conv = _conv_block(state)
+    if _conv:
+        _system_prompt = _system_prompt + "\n\n" + _conv
     chat_history = state.get("chat_history", [])
     log.info("Agent started", query=query[:100],
              has_file_context=bool(_file_prefix),
@@ -884,7 +890,8 @@ async def newacts_node(state: LegalAgentState) -> dict:
                                 budget_remaining=f"{remaining:.1f}s")
                     fallback_result = await web_search_fallback(
                         query, "Newacts", NEWACTS_SYSTEM_PROMPT,
-                        user_language=_user_language, intent=_intent)
+                        user_language=_user_language, intent=_intent,
+                        file_context_prefix=_file_prefix)
                     fallback_result.retry_attempted = True
                     return {
                         "agent_results": {"Newacts": fallback_result},
@@ -973,7 +980,8 @@ async def newacts_node(state: LegalAgentState) -> dict:
                 from core.agent_fallback import web_search_fallback
                 fallback_result = await web_search_fallback(
                     query, "Newacts", NEWACTS_SYSTEM_PROMPT,
-                    user_language=_user_language, intent=_intent)
+                    user_language=_user_language, intent=_intent,
+                    file_context_prefix=_file_prefix)
                 fallback_result.retry_attempted = True
                 return {"agent_results": {"Newacts": fallback_result}}
 
@@ -1004,7 +1012,7 @@ async def newacts_node(state: LegalAgentState) -> dict:
         with log_time(log, "LLM generation"):
             llm = get_gemini_flash_full(temperature=0.1, max_output_tokens=8192)
             prompt = ChatPromptTemplate.from_messages([
-                ("system", _system_prompt),
+                SystemMessage(content=_system_prompt),
                 MessagesPlaceholder(variable_name="chat_history", optional=True),
                 ("user", "Act Provisions:\n{docs}"),
                 ("user", "Current Date: {date}"),
@@ -1047,7 +1055,8 @@ async def newacts_node(state: LegalAgentState) -> dict:
             from core.agent_fallback import web_search_fallback
             fallback_result = await web_search_fallback(
                 query, "Newacts", NEWACTS_SYSTEM_PROMPT,
-                user_language=_user_language, intent=_intent)
+                user_language=_user_language, intent=_intent,
+                file_context_prefix=_file_prefix)
             fallback_result.tokens_consumed += tokens
             return {
                 "agent_results": {"Newacts": fallback_result},
@@ -1083,7 +1092,8 @@ async def newacts_node(state: LegalAgentState) -> dict:
                 from core.agent_fallback import web_search_fallback
                 fallback_result = await web_search_fallback(
                     query, "Newacts", NEWACTS_SYSTEM_PROMPT,
-                    user_language=_user_language, intent=_intent)
+                    user_language=_user_language, intent=_intent,
+                    file_context_prefix=_file_prefix)
                 fallback_result.tokens_consumed += tokens
                 return {
                     "agent_results": {"Newacts": fallback_result},

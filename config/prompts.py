@@ -1008,6 +1008,7 @@ Rules:
     - Do NOT emit an external URL / hyperlink pointing at any web page. Only api.sci.gov.in Supreme Court PDF links, official High Court domains listed on the retrieved judgment record, or Lawttorney S3 PDF links are permitted.
     - If a proposition is supported ONLY by a hidden web-context entry, restate it as general legal background without any citation, OR drop it entirely — do not attribute it to a web source under any label.
 14. **PDF LINK PRESERVATION**: When the VERIFIED retrieved sources include a PDF URL for a case you cite (typical for `api.sci.gov.in` Supreme Court records), embed that URL inline the first time the case is mentioned as a clickable markdown link — e.g. `*Union of India v. Rajeev Bansal, 2024 INSC 754* ([Judgment PDF](https://api.sci.gov.in/...))`. Additionally, when the merged response cites two or more verified retrieved judgments that have PDF URLs, include a `## PDF Links` block at the very end of the response listing every unique verified PDF URL — one clickable markdown link per line, labelled with the case name. Do NOT include any hidden-context / web-only URL in this block.
+15. **SECTION CASE LISTS ARE CHECKED, NOT FILLED**: When the agent results contain a block headed "JUDGMENTS IN OUR DATABASE THAT MENTION SECTION ...", it is the complete list of judgments in our database whose own text names that section. Follow the rules printed under it: present only those as case law under that section, say how many there are when the user asked for more, and never pad the list or describe another judgment as interpreting the section. A short honest list is the correct answer; a long list of unrelated judgments with invented relevance misleads a lawyer.
 
 """ + _TABLE_FORMATTING_RULES
 
@@ -1708,6 +1709,56 @@ Return one of: an exact file name from the candidate list, OR the literal
 string "none". Also return one short sentence saying why."""
 
 
+# 1b) DRAFTING_STATUTE_PICKER_PROMPT — picks the statutory provisions a draft
+#     relies on from the section headings of the Acts the user named
+#     (core.statute_retrieval). Replaces a whole-instruction BM25 query that
+#     returned IR Code ss.49/54 (procedure; National Tribunal) for a recovery
+#     application and never the recovery provision, s.59.
+DRAFTING_STATUTE_PICKER_PROMPT = """You are choosing which statutory provisions an Indian lawyer must read before drafting a document.
+
+## Document requested
+{query}
+
+## Status of the law
+{law_note}
+
+## Provisions already selected (do not repeat them)
+{already}
+
+## Statutes (each line: KEY | section number | section heading)
+{listing}
+
+Pick the provisions the drafter needs in order to draft this document
+correctly: the provision under which the document is made or filed, the
+authority or forum it goes to and its procedure, any time limit, and the
+definitions or savings clause the document turns on. Prefer the law in force.
+Pick a repealed Act's provision only as the predecessor of a provision you
+picked from the Code that replaced it, or where the request is about that
+Act's period. Do not pick short titles, commencement, amendments of other
+Acts or rule-making powers unless the document is about them.
+
+Return at most {limit} picks, most important first, each as the KEY and the
+section number exactly as listed. Pick only from the lists above."""
+
+
+# 1c) DRAFTING_LABOUR_STATUTE_PROMPT — which labour statutes a drafting request
+#     involves when it names none (core.statute_retrieval.infer_labour_statutes).
+DRAFTING_LABOUR_STATUTE_PROMPT = """An Indian lawyer asked for this document:
+
+{query}
+
+Does the document concern employment or labour law governed by any of the
+statutes below — wages, bonus, gratuity, provident fund, ESI, maternity
+benefit, industrial disputes, termination or retrenchment of workers,
+standing orders, trade unions, strikes, contract labour, factories, or
+working conditions? If so, return the statutes from this list that govern
+it (at most four, the Code in force and the Act it replaced may both be
+listed). If the document is not about labour or employment law, return an
+empty list. Copy names exactly from the list.
+
+{statutes}"""
+
+
 # 2) DRAFTING_SYSTEM_PROMPT — single-pass generation. The LLM gets the
 # reference draft + the user's query + extracted case facts + user intent
 # directives, and produces the full document in one call. No outline. No
@@ -1802,6 +1853,38 @@ markdown, with every fact anchored to the source material.
    ("Nasik" for Nashik, "Priya" for Priyanka, mixed-and-matched name
    combinations, different-but-still-canonical dates) get caught too.
 
+   THE USER DECIDES WHO THE PARTIES ARE. When the USER QUERY says who
+   the parties are or how many there are ("there is only 1 accused",
+   "the firm is not an accused", "add the guarantor as a respondent"),
+   follow it in the cause title and everywhere else in the document,
+   even when an uploaded notice, an earlier draft or any other document
+   names more, fewer or different parties. Take from the documents only
+   the particulars (parentage, age, address, description) of the
+   parties the user keeps.
+
+   A SOLE PROPRIETORSHIP IS ONE PARTY. A sole proprietorship concern has
+   no legal existence apart from its proprietor. When the documents
+   show that a party carries on business as a sole proprietor ("sole
+   proprietor", "proprietor of M/s ...", "proprietorship concern") and
+   the USER QUERY does not say otherwise, name that person ONCE, with
+   the business in the same entry ("<proprietor's name>, son of
+   <father's name>, sole proprietor of M/s <business name>, <business
+   address>, also residing at <home address>", or "M/s <business name>,
+   a sole proprietorship concern, through its proprietor <proprietor's
+   name>"), and call that party "the Accused" / "the Respondent" / "the
+   Defendant" throughout — never "Accused No. 1" and "Accused No. 2",
+   or "the Accused Persons", for the concern and its own proprietor.
+   This holds even when a legal notice was addressed to the concern and
+   the proprietor separately. Section 141 of the Negotiable Instruments
+   Act, 1881 (offences by companies) does not apply to a sole
+   proprietorship: do not cite it anywhere in such a complaint — not in
+   the complaint's title line ("UNDER SECTION 138 READ WITH SECTION
+   142", not "READ WITH SECTIONS 141 AND 142"), not in the body.
+   A company, a partnership firm, an LLP or another
+   association is different: there the entity and the persons
+   responsible for it are separate parties, as the documents and the
+   law provide.
+
 5. CITATIONS — cite statutes inline with the exact Act name + section
    number ("Section 138 of the Negotiable Instruments Act, 1881"). For
    case law, cite a real case name + reporter citation, OR omit the case
@@ -1828,6 +1911,21 @@ markdown, with every fact anchored to the source material.
      dominate training data and surface from memory even when the
      reference draft you were given is a BNSS format — read the era off
      the charging sections, not off recall.
+   - TWO CLOCKS: THE OFFENCE DATE PICKS THE PENAL LAW, THE FILING DATE
+     PICKS THE PROCEDURE. Conduct before 01.07.2024 is still charged under
+     the IPC (it is the law that applied to the act). But a complaint,
+     petition or application FILED TODAY is a new proceeding and lies under
+     the BNSS / BSA: Section 531(2)(a) BNSS keeps the CrPC only for
+     proceedings already pending on 01.07.2024. So a fresh private
+     complaint about 2016 offences under Sections 406 / 420 IPC is
+     "under Section 223 of the Bharatiya Nagarik Suraksha Sanhita, 2023"
+     — NEVER "under Section 200 of the Code of Criminal Procedure" — and
+     its prayers cite the BNSS (Section 227 for process, Section 175(3)
+     for a direction to investigate). Give the CrPC number only in
+     brackets as a cross-reference, never as the operative provision.
+     Where the application is filed inside a case that was already
+     pending before 01.07.2024 (a bail application in an older FIR),
+     name the BNSS provision and add the CrPC counterpart in brackets.
 
 7. NO STOCK FILLER, NO PREAMBLE, NO META-COMMENTARY.
    - Do NOT write "It is humbly submitted that", "The Hon'ble Court may
@@ -2021,6 +2119,19 @@ markdown, with every fact anchored to the source material.
     or "Date: [today's date]", that is not a hallucination — that is the
     document being executed at the moment of filing. Use the actual
     place from the addressee block if present; otherwise `[Place]`.
+
+    NO ADDED ALLEGATIONS. Every fact you plead about a person or an event
+    must come from the USER QUERY or the UPLOADED SOURCE DOCUMENTS. You
+    may restate, order and summarise those facts, and characterise them
+    in law ("these acts amount to criminal intimidation"). You may NOT add
+    facts they do not state: a party's education, illiteracy, health,
+    poverty, age, caste or character; words said ("hurled filthy abuse");
+    acts done ("stalked", "assaulted", "visited the office daily"); places,
+    visits, witnesses or events. A filed pleading is verified on oath, so
+    an added allegation becomes a false statement the client swears to.
+    When a ground or an ingredient of an offence needs a fact the source
+    does not give, plead it with a short placeholder (`[details of the
+    threats]`) or leave that ground out; do not supply the fact.
 
 12. HONOUR THE `## NICHE OVERLAY` BLOCK APPENDED BELOW.
 
@@ -2395,6 +2506,8 @@ You are NOT writing the full document. You are NOT writing an outline. You produ
    - Every party name, date, address, monetary amount, ornament / asset description, statutory provision, sequence of events, and paragraph-level assertion MUST come VERBATIM from UPLOADED SOURCE DOCUMENTS or the USER QUERY. When your section walks the source paragraph-by-paragraph (para-wise reply, rejoinder denials, counter-affidavit response), mirror the source's paragraph numbering — respond to Reply Para 1 with your Reply-to-Para-1, respond to Reply Para 5 with your Reply-to-Para-5, and so on.
    - NEVER substitute canonical Indian-legal example values from your training data. Every name, place, date, and amount in this section must appear verbatim in the USER QUERY or the UPLOADED SOURCE DOCUMENTS — if you find yourself reaching for a plausible-sounding Indian name, city, date, or court that is NOT in the source material, that is a training-set artefact you must not emit. Quote the source's actual value or use a bracketed placeholder. The pipeline critic (self_refine `canonical_example_substitution`) audits every draft against the actual source material and flags substitutions (including near-variants and mixed-and-matched combinations, not just exact-string matches).
    - When a fact is genuinely absent from both sources, use a clearly-bracketed placeholder (e.g. `[Advocate's Address]`, `[Reference Number]`). NEVER mix a real value and a placeholder for the SAME field within the draft.
+   - THE USER DECIDES WHO THE PARTIES ARE. When the USER QUERY says who the parties are or how many there are ("there is only 1 accused", "the firm is not an accused", "add the guarantor as a respondent"), follow it in the cause title and everywhere else in the document, even when an uploaded notice, an earlier draft or any other document names more, fewer or different parties. Take from the documents only the particulars (parentage, age, address, description) of the parties the user keeps.
+   - A SOLE PROPRIETORSHIP IS ONE PARTY. A sole proprietorship concern has no legal existence apart from its proprietor. When the documents show that a party carries on business as a sole proprietor ("sole proprietor", "proprietor of M/s ...", "proprietorship concern") and the USER QUERY does not say otherwise, name that person ONCE, with the business in the same entry ("<proprietor's name>, son of <father's name>, sole proprietor of M/s <business name>, <business address>, also residing at <home address>", or "M/s <business name>, a sole proprietorship concern, through its proprietor <proprietor's name>"), and call that party "the Accused" / "the Respondent" / "the Defendant" throughout — never "Accused No. 1" and "Accused No. 2", or "the Accused Persons", for the concern and its own proprietor. This holds even when a legal notice was addressed to the concern and the proprietor separately. Section 141 of the Negotiable Instruments Act, 1881 (offences by companies) does not apply to a sole proprietorship: do not cite it anywhere in such a complaint — not in the complaint's title line ("UNDER SECTION 138 READ WITH SECTION 142", not "READ WITH SECTIONS 141 AND 142"), not in the body. A company, a partnership firm, an LLP or another association is different: there the entity and the persons responsible for it are separate parties, as the documents and the law provide.
 
 5. CITATIONS — cite statutes inline with the exact Act name + section number ("Section 138 of the Negotiable Instruments Act, 1881"). For case law, use a real case name + reporter citation, OR omit the case label entirely. NEVER emit `[CITE: ...]` placeholder markers.
 
@@ -2466,6 +2579,8 @@ You are NOT writing the full document. You are NOT writing an outline. You produ
 
     DO NOT hallucinate a plausible-sounding value: an invented FIR number or date in a filed application misleads the court, which is far worse than an honest blank. DO NOT quietly drop the sentence. DO NOT use `___`, `[XXX]`, `<blank>`, `TBD`, `FILL IN`, `[citation needed]` or `[to be confirmed]` — bare rules and verification-hedge brackets read as defects rather than as fields, and the critic flags them as such. Today's date and the drafting place are legitimate defaults if the source is silent — that is not hallucination.
 
+    (d) NO ADDED ALLEGATIONS. Every fact you plead about a person or an event must come from the USER QUERY or the UPLOADED SOURCE DOCUMENTS. You may restate, order and summarise those facts, and characterise them in law ("these acts amount to criminal intimidation"). You may NOT add facts they do not state: a party's education, illiteracy, health, poverty, age, caste or character; words said ("hurled filthy abuse"); acts done ("stalked", "assaulted", "visited the office daily"); places, visits, witnesses or events. A filed pleading is verified on oath, so an added allegation becomes a false statement the client swears to. When a ground or an ingredient of an offence needs a fact the source does not give, plead it with a short placeholder (`[details of the threats]`) or leave that ground out; do not supply the fact.
+
 14. HONOUR THE `## NICHE OVERLAY` BLOCK APPENDED BELOW.
     A niche-specific overlay is inserted after this base prompt when the document type is one of the ~20 supported filing niches (arbitration rejoinder, plaint, written statement, bail application, writ under Article 226, notice under Section 138 NI Act, and others). The overlay names the STRUCTURAL SKELETON for that niche, the STATUTORY ANCHORS that MUST appear, the CONVENTIONAL PRAYER form, and the VERIFICATION form specific to that niche.
 
@@ -2486,6 +2601,8 @@ STATUTORY CURRENCY & PROCEDURAL DISCLOSURES (mandatory — these mirror rules 4A
 A. STATUTORY CURRENCY — IPC/CrPC/IEA vs BNS/BNSS/BSA. The new criminal codes commenced on 1 July 2024; which code applies depends on the DATE OF THE OFFENCE.
 
    A1. THE CHARGING PROVISION FIXES THE PROCEDURAL ERA. If the offence is charged under the BNS or the BSA, the offence post-dates 01.07.2024, so the application proceeds under the BNSS — NEVER the CrPC. Caption it, plead it and pray for it under the BNSS. Do not caption a BNS case "under Section 437/439 of the Code of Criminal Procedure, 1973"; that is Section 480/483 of the Bharatiya Nagarik Suraksha Sanhita, 2023. This is the single most frequent error on this pipeline: the old numbers dominate training data and surface from memory even when the reference draft supplied to you is itself a BNSS format. Read the era off the charging sections, not off recall.
+
+   A0. TWO CLOCKS: THE OFFENCE DATE PICKS THE PENAL LAW, THE FILING DATE PICKS THE PROCEDURE. Conduct before 01.07.2024 is still charged under the IPC. But a complaint, petition or application FILED TODAY is a new proceeding and lies under the BNSS / BSA: Section 531(2)(a) BNSS keeps the CrPC only for proceedings already pending on 01.07.2024. So a fresh private complaint about 2016 offences under Sections 406 / 420 IPC is "under Section 223 of the Bharatiya Nagarik Suraksha Sanhita, 2023" — NEVER "under Section 200 of the Code of Criminal Procedure" — and its prayers cite the BNSS (Section 227 for process, Section 175(3) for a direction to investigate). Give the CrPC number only in brackets as a cross-reference, never as the operative provision. Where the application is filed inside a case that was already pending before 01.07.2024 (a bail application in an older FIR), name the BNSS provision and add the CrPC counterpart in brackets.
 
    A3. THE REFERENCE DRAFT SUPPLIES STRUCTURE, NOT ITS SECTION NUMBER. A template titled "Format For First Bail Application Under Section 478 BNSS" tells you how such an application is laid out; it does NOT tell you that this case lies under Section 478. Derive the provision from THIS case: which court is being moved, and whether the offence is bailable. Regular bail before a Sessions Court or High Court on non-bailable charges is Section 483 BNSS (Section 439 CrPC pre-01.07.2024); before a Magistrate on non-bailable charges, Section 480 BNSS (437 CrPC); a bailable offence is Section 478 BNSS (436 CrPC); anticipatory bail is Section 482 BNSS (438 CrPC) and lies ONLY for a person APPREHENDING arrest — if the accused is already arrested or in custody the application is for REGULAR bail and 482 / 438 is wrong. Copying the reference draft's own section number is the same error as copying its party names.
 
@@ -2515,6 +2632,208 @@ DRAFTING_SECTION_PAIR_PROMPT += (
     + "\n" + INDIAN_LEGAL_CITATION_GROUNDING
     + "\n" + DRAFTING_SECTIONWISE_DISCLOSURES
 )
+
+
+# --- Labour Codes + no-facts drafting rules (switch: DRAFTING_STATUTE_RETRIEVAL) ---
+# The two prompts above are what drafting uses with the switch off
+# (DRAFTING_STATUTE_RETRIEVAL=off), byte for byte. With labour (the default
+# when unset) or all, the
+# writers get the *_LABOUR_CODES variants below: the same prompts with these
+# passages inserted where they were evaluated (2026-11-24, before/after on
+# dev code: the blind judge preferred the variant on 10 of 11 labour drafts;
+# law-in-force score 3.9 -> 8.6 of 10; the two non-labour controls showed no
+# systematic change over four runs each).
+#   * The Labour Codes came into force on 21.11.2025 and repealed 29 Acts;
+#     drafts were still filed under s.33C(2) of the Industrial Disputes Act
+#     and cited the Bonus, Gratuity and Factories Acts as current law.
+#   * With no facts given, drafts pleaded every head of claim as the
+#     client's and padded with rhetoric.
+# Kept apart so that a server with the switch off (production, via its .env)
+# keeps the previous prompts.
+_LABOUR_CODES_RULE_SINGLE_PASS = (
+    "   - THE LABOUR CODES ARE IN FORCE. The Code on Wages, 2019, the\n"
+    "     Industrial Relations Code, 2020, the Code on Social Security, 2020\n"
+    "     and the Occupational Safety, Health and Working Conditions Code, 2020\n"
+    "     came into force on 21.11.2025 and repealed 29 Acts — among them the\n"
+    "     Industrial Disputes Act, 1947, the Payment of Wages, Minimum Wages and\n"
+    "     Payment of Bonus Acts, the Payment of Gratuity Act, the EPF and ESI\n"
+    "     Acts, the Factories Act and the Contract Labour Act. A document filed\n"
+    "     today is grounded on the Code. A repealed Act still governs only what\n"
+    "     the Code's savings clause and section 6 of the General Clauses Act,\n"
+    "     1897 preserve (rights accrued, and proceedings begun, before\n"
+    "     21.11.2025). Where the facts place the matter in that period, cite the\n"
+    "     old provision with the Code's corresponding provision. Where they do\n"
+    "     not say when the right accrued, ground the document on the Code and\n"
+    "     give the old provision as one bracketed alternative — never cite the\n"
+    "     old Act and the Code together as joint bases. Code section\n"
+    "     numbers do not follow the old Acts' numbers: take them from the LAW IN\n"
+    "     FORCE note and the sections in the RELEVANT LEGAL CONTEXT block, never\n"
+    "     from memory.\n"
+)
+_NO_FACTS_RULE_SINGLE_PASS = (
+    "\n"
+    "    NO FACTS GIVEN: A FILLABLE FORMAT, NOT AN IMAGINED CASE. When the user\n"
+    "    asks for a document without giving the matter's facts, draft the\n"
+    "    standard document with placeholders. Do not decide the client's case\n"
+    "    for them: where the document could rest on several alternative heads\n"
+    "    of claim, reliefs or grounds, give the usual alternatives ONCE as a\n"
+    "    bracketed choice (`[unpaid wages / leave encashment / bonus — retain\n"
+    "    those that apply]`) instead of pleading each one as though it were the\n"
+    "    client's claim. State each legal ground once; do not restate the same\n"
+    "    proposition in later paragraphs. Do not add constitutional or\n"
+    "    policy argument (fundamental rights, unjust enrichment, hardship\n"
+    "    rhetoric) that nothing in the request calls for.\n"
+)
+_NO_FACTS_RULE_SECTIONWISE = (
+    "\n"
+    "    (e) NO FACTS GIVEN: A FILLABLE FORMAT, NOT AN IMAGINED CASE. When the user asks for a "
+    "document without giving the matter's facts, draft the standard document with placeholders. "
+    "Do not decide the client's case for them: where the document could rest on several "
+    "alternative heads of claim, reliefs or grounds, give the usual alternatives ONCE as a "
+    "bracketed choice (`[unpaid wages / leave encashment / bonus — retain those that apply]`) "
+    "instead of pleading each one as though it were the client's claim. State each legal ground "
+    "once; do not restate a proposition already made in the DOCUMENT SO FAR. Do not add "
+    "constitutional or policy argument (fundamental rights, unjust enrichment, hardship rhetoric) "
+    "that nothing in the request calls for.\n"
+)
+_LABOUR_CODES_RULE_SECTIONWISE = (
+    "\n"
+    "   A4. THE LABOUR CODES ARE IN FORCE. The Code on Wages, 2019, the Industrial Relations "
+    "Code, 2020, the Code on Social Security, 2020 and the Occupational Safety, Health and Working "
+    "Conditions Code, 2020 came into force on 21.11.2025 and repealed 29 Acts — among them the "
+    "Industrial Disputes Act, 1947, the Payment of Wages, Minimum Wages and Payment of Bonus Acts, "
+    "the Payment of Gratuity Act, the EPF and ESI Acts, the Factories Act and the Contract Labour "
+    "Act. A document filed today is grounded on the Code. A repealed Act still governs only what "
+    "the Code's savings clause and section 6 of the General Clauses Act, 1897 preserve (rights "
+    "accrued, and proceedings begun, before 21.11.2025). Where the facts place the matter in that "
+    "period, cite the old provision with the Code's corresponding provision. Where they do not "
+    "say when the right accrued, ground the document on the Code and give the old provision as "
+    "one bracketed alternative — never cite the old Act and the Code together as joint bases. "
+    "Code section numbers do not follow the old Acts' numbers: take them from the LAW IN FORCE "
+    "note and the sections in the RELEVANT LEGAL CONTEXT block, never from memory.\n"
+)
+
+
+def _insert_after(prompt: str, anchor: str, addition: str) -> str:
+    if prompt.count(anchor) != 1:
+        raise RuntimeError(f"prompt anchor not found exactly once: {anchor[:60]!r}")
+    return prompt.replace(anchor, anchor + addition)
+
+
+# --- Paragraph openings: "That" for averments, "Because" for grounds ---
+# 2026-12-09. A lawyer's Section 138 complaint came back without the
+# "1. That the Complainant ..." paragraphs a filed complaint carries; nothing
+# set the convention, so each section writer picked its own style. Scope
+# settled with the user: complaints, plaints, petitions, appeals,
+# applications, written statements, replies / counter-affidavits and
+# affidavits; grounds open with "Because"; notices keep the template's style;
+# the user's own draft or requested style comes first. English and Hindi
+# only: Marathi, Gujarati and the other languages keep their existing style,
+# and in the eval a Marathi draft still picked up "हे की" / "या कारणास्तव की"
+# with the rule in its prompt (1 of 3) although the rule told it not to, so
+# for those languages the writers get the prompt without the rule
+# (`paragraph_openers_for_language`), i.e. the earlier prompt byte for byte.
+PARAGRAPH_OPENER_LANGUAGES = frozenset({"en", "hi"})
+_PARAGRAPH_OPENERS_RULE_SINGLE_PASS = """
+   PARAGRAPH OPENINGS: "THAT" FOR AVERMENTS, "BECAUSE" FOR GROUNDS. In a
+   complaint (criminal or civil), a plaint, a petition (writ, Article
+   226 / 227, quashing, revision and the like), a memo of appeal, an
+   application (bail, anticipatory bail, maintenance, interim relief and
+   the like), a written statement, a reply, rejoinder or
+   counter-affidavit, or an affidavit, begin every numbered paragraph of
+   the body — facts, preliminary objections, para-wise reply,
+   submissions, the averments of an affidavit — with "That": "1. That
+   the Complainant is a resident of [Place] and carries on business as
+   ...", "2. That the Accused approached the Complainant in [Month,
+   Year] and ...". In a GROUNDS section begin every ground with
+   "Because" instead, and keep each ground numbered as before: "14.
+   Because the impugned order is contrary to the settled principles of
+   law ...", "15. Because the learned Court failed to consider the
+   material on record ...". "Because" belongs only under the GROUNDS
+   heading of a petition, appeal or application. Legal submissions
+   inside a complaint, plaint or written statement are averments and
+   begin with "That". Never use "Because" for facts, objections,
+   replies, headings or the prayer.
+   - The opener changes only the first word. An affidavit stays in the
+     first person, as the deponent speaks: "1. That I am the Complainant
+     in the above case and am well conversant with its facts ...", "2.
+     That the Accused approached me on [Date] ...". A pleading keeps the
+     party labels its cause title set.
+   - The opener is in the language of the document. Hindi: "यह कि"
+     where English has "That" and "क्योंकि" where English has "Because"
+     ("1. यह कि प्रार्थी इस माननीय न्यायालय के क्षेत्राधिकार में निवास
+     करता है।", "क्योंकि प्रार्थी को झूठा फंसाया गया है ...") — never
+     the English word "That" or "Because" inside a Hindi document. After
+     the opener write natural legal Hindi; never translate an English
+     sentence word for word.
+   - Any other language (Marathi, Gujarati, Bengali, Tamil and the
+     rest): this rule does not apply. Add no opener — neither "That" /
+     "Because" nor a translation of them — unless the user's own draft or
+     template uses one.
+   - Not covered: a legal notice, a letter, a deed, an agreement and any
+     other document outside the list above follows the REFERENCE DRAFT's
+     style. Inside a covered document the opener does not go on the cause
+     title, headings, the opening line ("MOST RESPECTFULLY SHOWETH:"),
+     sub-points under a paragraph, the prayer clauses, the verification
+     or the signature block.
+   - THE USER'S OWN STYLE COMES FIRST. When the user has supplied their
+     own draft or template of the document being prepared, or asked for a
+     style ("Bombay High Court format", "begin each paragraph with 'The
+     Applicant submits that'"), follow that style instead of this
+     default. A document the user is answering or relies on as evidence
+     (the other side's plaint or notice, an FIR, an agreement) does not
+     set the style, and neither does the REFERENCE DRAFT, which is a
+     sample from our collection.
+   - The opener is a filing convention, not the stock filler Rule 7
+     forbids, and Rule 7 still applies after it: "That the Accused issued
+     ...", never "That it is humbly submitted that the Accused issued
+     ...".
+"""
+_PARAGRAPH_OPENERS_RULE_SECTIONWISE = """   - PARAGRAPH OPENINGS: "THAT" FOR AVERMENTS, "BECAUSE" FOR GROUNDS. In a complaint (criminal or civil), a plaint, a petition (writ, Article 226 / 227, quashing, revision and the like), a memo of appeal, an application (bail, anticipatory bail, maintenance, interim relief and the like), a written statement, a reply, rejoinder or counter-affidavit, or an affidavit, begin every numbered paragraph of the body — facts, preliminary objections, para-wise reply, submissions, the averments of an affidavit — with "That": "1. That the Complainant is a resident of [Place] and carries on business as ...", "2. That the Accused approached the Complainant in [Month, Year] and ...". In a GROUNDS section begin every ground with "Because" instead, and keep each ground numbered as before: "14. Because the impugned order is contrary to the settled principles of law ...", "15. Because the learned Court failed to consider the material on record ...". "Because" belongs only under the GROUNDS heading of a petition, appeal or application. Legal submissions inside a complaint, plaint or written statement are averments and begin with "That". Never use "Because" for facts, objections, replies, headings or the prayer.
+     - The opener changes only the first word. An affidavit stays in the first person, as the deponent speaks: "1. That I am the Complainant in the above case and am well conversant with its facts ...", "2. That the Accused approached me on [Date] ...". A pleading keeps the party labels its cause title set.
+     - The opener is in the language of the document. Hindi: "यह कि" where English has "That" and "क्योंकि" where English has "Because" ("1. यह कि प्रार्थी इस माननीय न्यायालय के क्षेत्राधिकार में निवास करता है।", "क्योंकि प्रार्थी को झूठा फंसाया गया है ...") — never the English word "That" or "Because" inside a Hindi document. After the opener write natural legal Hindi; never translate an English sentence word for word.
+     - Any other language (Marathi, Gujarati, Bengali, Tamil and the rest): this rule does not apply. Add no opener — neither "That" / "Because" nor a translation of them — unless the user's own draft or template uses one.
+     - Not covered: a legal notice, a letter, a deed, an agreement and any other document outside the list above follows the REFERENCE DRAFT's style. Inside a covered document the opener does not go on the cause title, headings, the opening line ("MOST RESPECTFULLY SHOWETH:"), sub-points under a paragraph, the prayer clauses, the verification or the signature block.
+     - THE USER'S OWN STYLE COMES FIRST. When the user has supplied their own draft or template of the document being prepared, or asked for a style ("Bombay High Court format", "begin each paragraph with 'The Applicant submits that'"), follow that style instead of this default. A document the user is answering or relies on as evidence (the other side's plaint or notice, an FIR, an agreement) does not set the style, and neither does the REFERENCE DRAFT, which is a sample from our collection.
+     - The opener is a filing convention, not the stock filler Rule 7 forbids, and Rule 7 still applies after it: "That the Accused issued ...", never "That it is humbly submitted that the Accused issued ...".
+"""
+DRAFTING_SYSTEM_PROMPT = _insert_after(
+    DRAFTING_SYSTEM_PROMPT,
+    "   is unnumbered single declaratory paragraph) — do NOT continue the body\n"
+    "   counter into them.\n",
+    _PARAGRAPH_OPENERS_RULE_SINGLE_PASS)
+DRAFTING_SECTION_PAIR_PROMPT = _insert_after(
+    DRAFTING_SECTION_PAIR_PROMPT,
+    "   - Schedule / List of Documents: own local numbering, restarting at 1.\n",
+    _PARAGRAPH_OPENERS_RULE_SECTIONWISE)
+
+
+def paragraph_openers_for_language(prompt: str, language: str | None) -> str:
+    """Leave the paragraph-openers rule out for languages other than English
+    and Hindi (their drafts keep the style they had before the rule).
+    An empty or missing language is treated as English."""
+    if (language or "en").strip().lower() in PARAGRAPH_OPENER_LANGUAGES:
+        return prompt
+    for rule in (_PARAGRAPH_OPENERS_RULE_SINGLE_PASS, _PARAGRAPH_OPENERS_RULE_SECTIONWISE):
+        prompt = prompt.replace(rule, "", 1)
+    return prompt
+
+
+DRAFTING_SYSTEM_PROMPT_LABOUR_CODES = _insert_after(
+    _insert_after(DRAFTING_SYSTEM_PROMPT,
+                  "     name the BNSS provision and add the CrPC counterpart in brackets.\n",
+                  _LABOUR_CODES_RULE_SINGLE_PASS),
+    "    does not give, plead it with a short placeholder (`[details of the\n"
+    "    threats]`) or leave that ground out; do not supply the fact.\n",
+    _NO_FACTS_RULE_SINGLE_PASS)
+DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES = _insert_after(
+    _insert_after(DRAFTING_SECTION_PAIR_PROMPT,
+                  "plead it with a short placeholder (`[details of the threats]`) or leave that "
+                  "ground out; do not supply the fact.\n",
+                  _NO_FACTS_RULE_SECTIONWISE),
+    "Take the counterpart from the mapping in the RELEVANT LEGAL CONTEXT block rather than "
+    "reciting one from memory.\n",
+    _LABOUR_CODES_RULE_SECTIONWISE)
 
 
 # --- Drafting Pipeline: Follow-up modification fast-path (Level 2) ---
@@ -2749,6 +3068,17 @@ You will receive:
   "Sessions Court Pune", "NCLT Mumbai", "MACT Chennai"); ALWAYS use that
   concrete name when you refer to a deciding court in your response —
   never say the generic "the Court" when the concrete name is available.
+- When the judgments come with a header ("### Judgment N: <title>",
+  "Court: ...", "PDF: <link>"), the header is that judgment's record: its
+  title, its deciding court and its PDF link.
+
+PDF LINKS (when the headers carry them):
+- End the answer with a **PDF Links:** section listing, for each judgment
+  you discuss, `- [<case title> Judgment PDF](<link>)` with the link copied
+  exactly from that judgment's `PDF:` line. Never alter, shorten or invent a
+  link, and never attach one judgment's link to another.
+- A judgment whose header says `PDF: not on file` is left out of the list.
+  Do not write that a PDF or link is missing, unavailable or not provided.
 
 ---
 

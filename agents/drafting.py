@@ -573,6 +573,13 @@ def _rejoin_blankline_fragments(text: str) -> tuple[str, int]:
                 and not _LABEL_LINE_RE.match(first_line)
                 and not (first_line.upper() == first_line and any(c.isalpha() for c in first_line))
                 and not _INDIC_RE.search(last_line + first_line)
+                # A short Title Case line is a new cause-title line (a party's
+                # name), not the tail of a sentence: dev box 2026-10-06 joined
+                # "... Bharatiya Nyaya Sanhita, 2023" / blank / "Mr. Rahul
+                # Deshpande". Same exemption _unwrap_hard_wrapped_lines has.
+                # An open "[..." on the previous line still joins.
+                and not (len(first_line) < 40 and _is_title_case(first_line)
+                         and not open_bracket)
             ):
                 out[-1] = ps + " " + cs
                 joins += 1
@@ -1805,6 +1812,59 @@ that this these those is are was were be been being to from into it its
 _SCI_QUERY_MAX_WORDS = 14
 
 
+# "Cite Supreme Court case laws on false affidavits and polluting the stream
+# of justice" — the clause that says WHAT case law the user wants. The first
+# fourteen words of a drafting instruction are the document, the court and
+# the parties, so the search used to ask the Supreme Court index about
+# "reply behalf defendant plaintiff temporary injunction Order 39" and the
+# writer, handed injunction cases under a heading promising authority on
+# false affidavits, cited the false-affidavit case from memory and got the
+# respondent and the reporter citation wrong (lawyer report, 2026-11-06).
+_CASE_LAW_ASK_RE = re.compile(
+    r"\b(?:case[- ]?laws?|judg?e?ments?|precedents?|rulings?|authorities|"
+    r"decisions?|citations?|judicial pronouncements?)\b"
+    r"(?:\s+(?:of|from)\s+(?:the\s+)?(?:hon'?ble\s+)?(?:supreme\s+court|sc|high\s+court|hc|apex\s+court)"
+    r"(?:\s+of\s+india)?)?"
+    r"\s+(?:on|regarding|about|relating\s+to|concerning|pertaining\s+to|"
+    r"in\s+support\s+of|with\s+respect\s+to|w\.?r\.?t\.?|as\s+to|for)\s+"
+    r"(?P<topic>[^.;\n]{6,220})",
+    re.IGNORECASE,
+)
+
+
+# A special Act named in the instruction is almost always what the case law
+# is about ("notice under Section 138 of the Negotiable Instruments Act ...
+# judgments regarding deemed service" wants NI Act service cases). The
+# general codes are not: the offence section in a bail application says what
+# the client is charged with, not what the bail precedents should be about.
+# Measured: "deemed service statutory notice" alone returned Air India
+# Statutory Corporation and Bharati Vidyapeeth (Deemed University); with
+# "Section 138 Negotiable Instruments Act" appended it returned the NI Act
+# notice cases. "bail ... custody long period" with "Section 318(4) BNS"
+# appended returned cheating cases instead of bail cases.
+_STATUTE_MENTION_RE = re.compile(
+    r"\b(?:[Ss]ections?|[Ss]\.|[Ss]s\.|[Uu]/[Ss]\.?)\s*(?P<sec>\d+[A-Z]?(?:\(\w+\))*)"
+    r"(?:\s*(?:,|and|&)\s*\d+[A-Z]?(?:\(\w+\))*)*"
+    r"\s*(?:of\s+)?(?:the\s+)?"
+    r"(?P<act>(?:[A-Z][\w'.]*\s+){0,5}Act\b(?:,?\s*\d{4})?)",
+)
+_GENERAL_CODES_RE = re.compile(
+    r"\b(?:BNS|BNSS|BSA|IPC|CrPC|Cr\.P\.C|CPC|C\.P\.C|IEA|Nyaya\s+Sanhita|"
+    r"Nagarik\s+Suraksha|Sakshya|Penal\s+Code|Criminal\s+Procedure|"
+    r"Civil\s+Procedure|Evidence\s+Act)\b", re.IGNORECASE)
+
+
+def _statute_anchor(query: str) -> str:
+    """"Section 138 Negotiable Instruments Act" when the instruction names a
+    special Act; "" for the general codes or no statute."""
+    for m in _STATUTE_MENTION_RE.finditer(query or ""):
+        act = re.sub(r",?\s*\d{4}$", "", m.group("act")).strip()
+        if _GENERAL_CODES_RE.search(act):
+            continue
+        return f"Section {m.group('sec')} {act}"
+    return ""
+
+
 def _topical_query(query: str) -> str:
     """Shorten a drafting instruction into a topical query for SCI search.
 
@@ -1812,9 +1872,23 @@ def _topical_query(query: str) -> str:
     hits or a clean empty. Keeps ordering so the phrase still reads naturally
     to a semantic search, and falls back to a plain truncation when filtering
     removes too much.
+
+    When the instruction says what case law it wants ("cite case laws on X"),
+    X is the query (plus the special Act the instruction is under, when the
+    ask itself names none); the document, court and party words are not.
     """
     if not query:
         return query
+    ask = _CASE_LAW_ASK_RE.search(query)
+    if ask:
+        topic = re.findall(r"[\w()\-/.]+", ask.group("topic"))
+        topic = [w for w in topic if w.lower() not in _DRAFTING_STOPWORDS]
+        if len(topic) >= 2:
+            anchor = ("" if re.search(r"\b(?:Act|Section|Article|Order|Rule)\b",
+                                      ask.group("topic"), re.IGNORECASE)
+                      else _statute_anchor(query))
+            words = topic[:_SCI_QUERY_MAX_WORDS]
+            return " ".join(words + ([anchor] if anchor else []))
     words = re.findall(r"[\w()\-/.]+", query)
     kept = [w for w in words if w.lower() not in _DRAFTING_STOPWORDS]
     if len(kept) < 4:
@@ -1952,11 +2026,16 @@ def _registry_from_hits(newacts_t, legis_t, judg_t):
     return registry
 
 
-async def _gather_relevant_context(query: str) -> dict[str, str]:
+async def _gather_relevant_context(query: str,
+                                   named_acts: list[str] | None = None) -> dict[str, str]:
     """Run the domain retrievers in parallel; return labelled blocks.
 
     Each block is a string ready to drop into the generation prompt.
     Returns {} when ES is down — generation still proceeds (degraded).
+
+    `named_acts` (UserIntent.named_acts) drives the per-Act statute retrieval
+    in core.statute_retrieval; when it does not apply, the legislation block
+    is built exactly as before.
     """
     def _safe_invoke(tool, kwargs):
         try:
@@ -2004,8 +2083,10 @@ async def _gather_relevant_context(query: str) -> dict[str, str]:
         log.info("Statute retrieval filters parsed from query",
                  sections=_sec_nums, act=_act_name)
 
+    from core import statute_retrieval as _sr
+
     # Run all retrievers in parallel.
-    newacts_t, legis_t, judg_t, sci_t = await asyncio.gather(
+    newacts_t, legis_t, judg_t, sci_t, statute_ctx = await asyncio.gather(
         _run(search_newacts, _newacts_args),
         _run(search_legislation, {"query": query}),
         _run(search_judgments, {"query": query}),
@@ -2017,8 +2098,17 @@ async def _gather_relevant_context(query: str) -> dict[str, str]:
         # on precisely the requests that ask for case law.
         _run(sci_judgment_tools.search_by_topic,
              {"query": _topical_query(query), "top_k": 3}),
+        _sr.gather_statutes(query, named_acts),
         return_exceptions=False,
     )
+    # No statute named, but the old retrieval landed on a labour Act ("a
+    # claim for unpaid gratuity" -> Payment of Gratuity Act, repealed): run
+    # the statute retrieval from that Act so the Code that replaced it, and
+    # the law-in-force note, still reach the writer.
+    if statute_ctx is None:
+        _implicit = _sr.labour_acts_in(legis_t)
+        if _implicit:
+            statute_ctx = await _sr.gather_statutes(query, _implicit)
 
     def _format_es_hits(result, label: str, max_hits: int = 3,
                        max_chars_per_hit: int = 800) -> str:
@@ -2092,7 +2182,15 @@ async def _gather_relevant_context(query: str) -> dict[str, str]:
     blocks = _ContextBlocks()
     n = _format_es_hits(newacts_t, "RELEVANT BNS / BNSS / BSA SECTIONS")
     if n: blocks["newacts"] = n
-    l = _format_es_hits(legis_t, "RELEVANT LEGISLATION SECTIONS")
+    if statute_ctx is not None and statute_ctx.hits:
+        # Sections picked per named Act, in full, behind the law-in-force
+        # note. The registry is built from the same hits.
+        legis_t = {"hits": statute_ctx.hits, "source": statute_ctx.hits[0]["source"]}
+        l = _sr.format_block(statute_ctx)
+    else:
+        l = _format_es_hits(legis_t, "RELEVANT LEGISLATION SECTIONS")
+        if statute_ctx is not None and statute_ctx.note:
+            l = statute_ctx.note + "\n" + l
     if l: blocks["legislation"] = l
     j = _format_es_hits(judg_t, "RELEVANT HIGH COURT JUDGMENTS")
     if j: blocks["judgments"] = j
@@ -2166,10 +2264,21 @@ async def _generate_single_pass(
     English legal terms of art). Empty string is a no-op — the base
     prompt handles the matter on its own.
     """
-    from config.prompts import DRAFTING_SYSTEM_PROMPT
+    from config.prompts import (
+        DRAFTING_SYSTEM_PROMPT, DRAFTING_SYSTEM_PROMPT_LABOUR_CODES,
+        paragraph_openers_for_language,
+    )
+    from core.statute_retrieval import mode as _statute_mode
     from langchain_core.messages import SystemMessage, HumanMessage
 
-    system_prompt = localize_prompt(DRAFTING_SYSTEM_PROMPT, user_language, user_intent)
+    # The Labour Codes / no-facts rules ride the same switch as the statute
+    # retrieval, so "off" is the previous prompt byte for byte.
+    _base_prompt = (DRAFTING_SYSTEM_PROMPT_LABOUR_CODES if _statute_mode() != "off"
+                    else DRAFTING_SYSTEM_PROMPT)
+    # The "That" / "Because" paragraph-openers rule is for English and Hindi
+    # drafts; other languages keep their earlier style (config/prompts.py).
+    _base_prompt = paragraph_openers_for_language(_base_prompt, user_language)
+    system_prompt = localize_prompt(_base_prompt, user_language, user_intent)
     if niche_overlay:
         system_prompt = system_prompt + "\n\n" + niche_overlay
     if review_and_redraft_mode:
@@ -2920,7 +3029,11 @@ async def _generate_section_pair(
     pair system prompt AFTER localisation so overlay statutory anchors
     and section headings survive the localiser.
     """
-    from config.prompts import DRAFTING_SECTION_PAIR_PROMPT
+    from config.prompts import (
+        DRAFTING_SECTION_PAIR_PROMPT, DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES,
+        paragraph_openers_for_language,
+    )
+    from core.statute_retrieval import mode as _statute_mode
     from langchain_core.messages import SystemMessage, HumanMessage
 
     # In review-and-redraft mode, `reference_draft` is the entire uploaded
@@ -2964,7 +3077,12 @@ async def _generate_section_pair(
             )
 
     system_prompt = localize_prompt(
-        DRAFTING_SECTION_PAIR_PROMPT, user_language, user_intent,
+        paragraph_openers_for_language(
+            DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES if _statute_mode() != "off"
+            else DRAFTING_SECTION_PAIR_PROMPT,
+            user_language,
+        ),
+        user_language, user_intent,
     )
     if niche_overlay:
         system_prompt = system_prompt + "\n\n" + niche_overlay
@@ -3751,6 +3869,56 @@ def _unresolved_review_banner(history) -> str:
     )
 
 
+# The added-facts check needs one find call and two confirm calls (5-20 s
+# measured). Below this much request budget it is skipped, and the request
+# is marked unverified, rather than racing the outer timeout.
+ADDED_FACTS_MIN_BUDGET_S = 30.0
+
+
+def _split_review_banner(draft: str) -> tuple[str, str]:
+    """(draft body, the closing self-refine review note or "")."""
+    i = draft.find(f"\n\n---\n\n> ⚠ {_UNRESOLVED_REVIEW_BANNER_MARKER}")
+    return (draft, "") if i < 0 else (draft[:i], draft[i:])
+
+
+async def _take_out_added_facts(draft: str, user_facts: str, user_query: str,
+                                state) -> str:
+    """Take out details the client's account does not state; see
+    core/added_facts.py. The review note, when there is one, stays last.
+    Never raises: on any failure the draft is returned unchanged and the
+    request is marked unverified."""
+    from core.added_facts import build_source, check_added_facts, mode
+    from core.added_facts import LOCAL_TIMEOUT_S as _AF_TIMEOUT
+    if mode() == "off" or not (draft or "").strip():
+        return draft
+    from core.audit_status import mark_unverified
+    try:
+        from core.deadline import remaining as _remaining
+        rem = _remaining()
+        if rem is not None and rem < ADDED_FACTS_MIN_BUDGET_S:
+            mark_unverified()
+            log.warning("added_facts_check_unavailable", reason="budget",
+                        remaining_s=round(rem, 1))
+            return draft
+        body, banner = _split_review_banner(draft)
+        source = build_source(user_facts, user_query,
+                              (state or {}).get("chat_history"),
+                              (state or {}).get("summary_text") or "")
+        progress("drafting", "Checking the draft's facts against your documents...",
+                 step="fact_check")
+        timeout = _AF_TIMEOUT if rem is None else max(10.0, min(_AF_TIMEOUT, rem - 15.0))
+        res = await check_added_facts(body, source, local_timeout=timeout)
+        if res.status == "edited":
+            progress("drafting",
+                     f"Took out {len(res.removed)} detail(s) your documents do not state",
+                     substep=True, step="fact_check")
+        return res.draft + banner
+    except Exception as e:
+        mark_unverified()
+        log.warning("added_facts_check_unavailable", reason="error", error=short_err(e))
+        return draft
+
+
 def _make_pair_clock(budget_s: float = PAIR_TOTAL_BUDGET_S):
     """Return a `remaining()` closure counting down `budget_s` from NOW.
 
@@ -4140,6 +4308,16 @@ def _missing_planned_sections(draft: str, sections: list["_Section"]) -> list["_
     return missing
 
 
+def _emit_draft_stream(event: dict) -> None:
+    """Send a raw drafting event on the request stream. A no-op outside a
+    streaming context (batch endpoint, tests) and on any error."""
+    try:
+        from langgraph.config import get_stream_writer
+        get_stream_writer()(event)
+    except Exception:
+        pass
+
+
 def _parallel_sections_enabled() -> bool:
     """Sections after the opening pair are drafted concurrently unless
     DRAFTING_PARALLEL_SECTIONS=0 (switch back without a deploy)."""
@@ -4255,7 +4433,18 @@ async def _generate_sectionwise(
                 _pair_budget = _PAIR_USER_FACTS_BUDGET_INDIC
                 break
 
-    def _assemble(position_start: int, pair: list, pair_text: str, failure) -> None:
+    def _preview(position_start: int, pair: list, pair_text: str) -> None:
+        # Draft side panel: one batch's text as soon as it is written. A raw
+        # event; core.chat_runner turns it into artifact_section only when
+        # DRAFT_ARTIFACT_EVENTS=1. The finished draft replaces it.
+        if pair_text.strip():
+            _emit_draft_stream({
+                "type": "draft_section", "index": position_start,
+                "headings": [s.heading for s in pair], "text": pair_text.strip(),
+            })
+
+    def _assemble(position_start: int, pair: list, pair_text: str, failure,
+                  preview: bool = True) -> None:
         """Append one finished batch in document order: drop sections it
         re-emitted that already exist (rule 1 of the pair prompt does not
         hold on its own; see _drop_reemitted_sections), else record it as
@@ -4272,6 +4461,8 @@ async def _generate_sectionwise(
                 )
         if pair_text.strip():
             completed.append(pair_text.strip())
+            if preview:
+                _preview(position_start, pair, pair_text)
         else:
             failed_pairs.append(failure or {
                 "position_start": position_start,
@@ -4524,6 +4715,17 @@ async def _generate_sectionwise(
     # numbers restart in each parallel section and are continued by
     # validate_draft's renumbering pass.
     parallel = _parallel_sections_enabled() and total > 2
+    # Draft side panel: announce the batches about to be written, so the
+    # panel can lay out placeholders. Indexes are each batch's first section
+    # position and match the draft_section events below.
+    if parallel:
+        _batches = [(1, sections[:2])] + [(p, [s]) for p, s in enumerate(sections[2:], start=3)]
+    else:
+        _batches = [(k + 1, sections[k:k + 2]) for k in range(0, total, 2)]
+    _emit_draft_stream({
+        "type": "draft_plan",
+        "sections": [{"index": p, "headings": [s.heading for s in b]} for p, b in _batches],
+    })
     if not parallel:
         i = 0
         while i < total:
@@ -4558,11 +4760,14 @@ async def _generate_sectionwise(
                                 section=sec.heading[:40], error=short_err(e))
                     t, f = "", {"position_start": pos, "headings": [sec.heading],
                                 "reason": short_err(e)}
+                # Preview as each section finishes (out of order) rather
+                # than all at once after the slowest one.
+                _preview(pos, [sec], t)
                 return pos, sec, t, f
 
         results = await asyncio.gather(*[_one(p, sec) for p, sec in rest])
         for pos, sec, t, f in sorted(results, key=lambda r: r[0]):
-            _assemble(pos, [sec], t, f)
+            _assemble(pos, [sec], t, f, preview=False)
 
     draft = "\n\n".join(completed)
 
@@ -5295,6 +5500,20 @@ async def drafting_node(state: LegalAgentState) -> dict:
     user_context = state.get("user_context", "")
     user_language = state.get("user_language", "en")
     intent_obj = state.get("user_intent")
+    # The draft is written in `user_language` (the orchestrator's resolved
+    # language). The intent extractor's own `language` field is only its
+    # guess and can differ — e.g. "en" for a Hinglish prompt that is answered
+    # in Hindi. self_refine audits against `intent.language`, so a mismatch
+    # made the critic flag a correct Hindi draft as "written in Hindi instead
+    # of English" (live, 2026-12-03) and could make the refiner translate it
+    # into English. Every consumer here must see the one language the draft
+    # is actually being written in.
+    if (intent_obj is not None and user_language
+            and getattr(intent_obj, "language", user_language) != user_language):
+        try:
+            intent_obj = intent_obj.model_copy(update={"language": user_language})
+        except Exception:
+            pass
     integration_ctx = IntegrationContextData.from_state(state)
     fc = FileContextData.from_state(state)
     # Last few chat turns feed the fan-out judge so it can detect
@@ -5638,7 +5857,8 @@ async def drafting_node(state: LegalAgentState) -> dict:
             # No corpus lookup happened on this path, so there is no English
             # translation to plan against; the judge falls back to `query`.
             english_query = ""
-            gathered_ctx = await _gather_relevant_context(query)
+            gathered_ctx = await _gather_relevant_context(
+                query, getattr(intent_obj, "named_acts", None))
         elif _INLINED_PRIOR_DRAFT_MARKER in query:
             # (c) Directive follow-up whose query already carries the full
             #     prior draft (inlined by agents/memory.py). The prior draft
@@ -5660,7 +5880,8 @@ async def drafting_node(state: LegalAgentState) -> dict:
             reference_source = "<prior_turn:inlined>"
             reference_kind = "prior_turn"
             english_query = ""
-            gathered_ctx = await _gather_relevant_context(query)
+            gathered_ctx = await _gather_relevant_context(
+                query, getattr(intent_obj, "named_acts", None))
         else:
             # Resolve the niche BEFORE the reference lookup so it can pin the
             # canonical template and skip the LLM tie-break. Memoised in
@@ -5687,7 +5908,8 @@ async def drafting_node(state: LegalAgentState) -> dict:
                         niche_key=_early_niche_key,
                         user_facts=user_facts,
                     ),
-                    _gather_relevant_context(query),
+                    _gather_relevant_context(
+                        query, getattr(intent_obj, "named_acts", None)),
                 )
         if gathered_ctx:
             progress(
@@ -5974,6 +6196,14 @@ async def drafting_node(state: LegalAgentState) -> dict:
                 "Review-and-redraft mode: self_refine skipped "
                 "(critic reliably rewrites correct redrafts into generic templates)"
             )
+
+        # --- 8. Details the client never gave -------------------------------
+        # An "illiterate" complainant, accused "accompanied by musclemen", a
+        # litigant called "the Complainant's wife": once the client verifies
+        # the complaint, each is a false statement on oath. Found and confirmed
+        # by LLM passes against the client's own account, taken out word by
+        # word in code. Why the critic cannot carry it: core/added_facts.py.
+        draft = await _take_out_added_facts(draft, user_facts, original_query, state)
 
         # --- 9. Build AgentResult with source attribution ---
         if reference_kind == "es":

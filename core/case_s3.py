@@ -83,9 +83,14 @@ class CaseS3:
     """Thin boto3 wrapper. ``client`` may be injected (tests use a stubbed one)."""
 
     def __init__(self, bucket: str, region: str, sse: str = "AES256", client=None,
-                 connect_timeout: float = 5.0, read_timeout: float = 15.0):
+                 connect_timeout: float = 5.0, read_timeout: float = 15.0,
+                 access_key_id: str = "", secret_access_key: str = ""):
         if not bucket:
             raise RuntimeError("CASE_S3_BUCKET is not set: the case workspace needs its private bucket")
+        if bool(access_key_id) != bool(secret_access_key):
+            raise RuntimeError("Set both CASE_AWS_ACCESS_KEY_ID and CASE_AWS_SECRET_ACCESS_KEY, or neither")
+        # Dedicated key pair for the case bucket, or None for the default chain.
+        self._keys = (str(access_key_id), str(secret_access_key)) if access_key_id else None
         self.bucket = bucket
         self.region = region
         self.sse = sse or "AES256"
@@ -99,9 +104,12 @@ class CaseS3:
                 if self._client is None:
                     import boto3
                     from botocore.config import Config
+                    keys = ({"aws_access_key_id": self._keys[0], "aws_secret_access_key": self._keys[1]}
+                            if self._keys else {})
                     self._client = boto3.client(
                         "s3",
                         region_name=self.region or None,
+                        **keys,
                         config=Config(
                             signature_version="s3v4",
                             s3={"addressing_style": "virtual"},
@@ -285,5 +293,7 @@ def get_case_s3() -> CaseS3:
                     bucket=(getattr(_settings, "CASE_S3_BUCKET", "") or "").strip(),
                     region=(getattr(_settings, "CASE_S3_REGION", "") or "").strip(),
                     sse=(getattr(_settings, "CASE_S3_SSE", "AES256") or "AES256").strip(),
+                    access_key_id=(getattr(_settings, "CASE_AWS_ACCESS_KEY_ID", "") or "").strip(),
+                    secret_access_key=str(getattr(_settings, "CASE_AWS_SECRET_ACCESS_KEY", "") or "").strip(),
                 )
     return _s3

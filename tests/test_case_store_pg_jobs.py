@@ -204,9 +204,14 @@ def test_expire_stale_uploads_worker_rows_and_queue_summary(store):
     summary = store.queue_summary_sync(stale_after_s=180)
     assert summary["workers_live"] == 1 and summary["last_seen_age_s"] < 5
     before = summary["queued"]                                                # the schema is shared by the module
-    _, _, _ = _queued_doc(store, cid=cid)
+    _, _, jid = _queued_doc(store, cid=cid)
     summary = store.queue_summary_sync(180)
     assert summary["queued"] == before + 1 and summary["running"] == 0 and summary["oldest_queued_s"] is not None
+    # a job due later (a purge after its grace period, a retry in backoff) is scheduled, not queued
+    sched_before = summary["scheduled"]
+    _sql(store, "UPDATE case_jobs SET run_after = now() + interval '7 days' WHERE job_id = %s", (jid,))
+    summary = store.queue_summary_sync(180)
+    assert summary["queued"] == before and summary["scheduled"] == sched_before + 1
     _sql(store, "UPDATE case_workers SET last_seen_at = now() - interval '10 minutes'")
     summary = store.queue_summary_sync(180)
     assert summary["workers_live"] == 0 and summary["last_seen_age_s"] >= 600

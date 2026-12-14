@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from typing import Annotated, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ARTIFACT_SCHEMA_VERSION = 1
 
@@ -120,14 +120,26 @@ class Section(BaseModel):
     blocks: list[Block] = Field(default_factory=list)
 
 
+# Side margins from the advocates' own Word files (2026-12-04): 5.08 cm
+# left, 2.29 cm right. Until then every draft was saved with 4 cm left and
+# 2.5 cm right; nothing lets a user choose margins yet, so that old default is
+# read as the new one.
+DEFAULT_MARGINS_CM = {"top": 2.5, "bottom": 2.5, "left": 5.08, "right": 2.29}
+_OLD_DEFAULT_MARGINS_CM = {"top": 2.5, "bottom": 2.5, "left": 4.0, "right": 2.5}
+
+
 class Page(BaseModel):
     model_config = ConfigDict(extra="forbid")
     size: Literal["A4", "Legal"] = "A4"
-    margins_cm: dict[str, float] = Field(
-        default_factory=lambda: {"top": 2.5, "bottom": 2.5, "left": 4.0, "right": 2.5})
+    margins_cm: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_MARGINS_CM))
     font: str = "Times New Roman"
     font_size_pt: float = 14
     line_spacing: float = 1.5
+
+    @field_validator("margins_cm")
+    @classmethod
+    def _old_default_to_equal_sides(cls, v: dict[str, float]) -> dict[str, float]:
+        return dict(DEFAULT_MARGINS_CM) if v == _OLD_DEFAULT_MARGINS_CM else v
 
 
 class Artifact(BaseModel):

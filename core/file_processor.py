@@ -199,7 +199,7 @@ _CHROMA_WRITE_SEMAPHORE = threading.BoundedSemaphore(CHROMA_WRITE_CONCURRENCY)
 
 ALLOWED_EXTENSIONS = {
     ".pdf", ".jpg", ".jpeg", ".png", ".webp",
-    ".docx", ".txt", ".md", ".csv", ".xlsx",
+    ".docx", ".doc", ".txt", ".md", ".csv", ".xlsx",
 }
 
 
@@ -302,12 +302,64 @@ def validate_upload(filename: str, size_bytes: int) -> str | None:
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
         return f"Unsupported file type: {ext}. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
-    if ext == ".doc":
-        return "Old .doc format is not supported. Please convert to .docx"
     size_mb = size_bytes / (1024 * 1024)
     if size_mb > MAX_FILE_SIZE_MB:
         return f"File too large ({size_mb:.1f} MB). Max: {MAX_FILE_SIZE_MB} MB"
     return None
+
+
+# Seconds to allow LibreOffice to turn one .doc into .docx. A legacy Word
+# file is small; the ceiling only guards against a hung soffice process.
+DOC_CONVERT_TIMEOUT_S = 90
+
+
+def _convert_doc_to_docx_sync(src_path: str, out_dir: str) -> str | None:
+    """Convert a legacy binary ``.doc`` to ``.docx`` with LibreOffice.
+
+    Returns the output path, or ``None`` when LibreOffice is unavailable or
+    the conversion fails for any reason (so the caller treats the attachment
+    as unreadable rather than drafting from an empty source).
+
+    Each call uses a private, throwaway LibreOffice user profile so parallel
+    conversions — and the PDF-export path, which also drives ``soffice`` —
+    cannot collide on the shared default profile lock.
+    """
+    import subprocess
+    import tempfile
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        log.warning("Cannot convert .doc: LibreOffice (soffice) not on PATH")
+        return None
+    profile = tempfile.mkdtemp(prefix="lo_doc_")
+    try:
+        proc = subprocess.run(
+            [soffice, f"-env:UserInstallation=file://{profile}",
+             "--headless", "--convert-to", "docx",
+             "--outdir", out_dir, src_path],
+            capture_output=True, timeout=DOC_CONVERT_TIMEOUT_S, check=False,
+        )
+        out_path = os.path.join(out_dir, Path(src_path).stem + ".docx")
+        if (proc.returncode == 0 and os.path.exists(out_path)
+                and os.path.getsize(out_path) > 0):
+            return out_path
+        log.warning(".doc -> .docx conversion produced no output",
+                    returncode=proc.returncode,
+                    stderr=(proc.stderr or b"")[:200])
+        return None
+    except subprocess.TimeoutExpired:
+        log.warning(".doc -> .docx conversion timed out",
+                    timeout_s=DOC_CONVERT_TIMEOUT_S)
+        return None
+    except Exception as e:
+        log.warning(".doc -> .docx conversion failed", error=str(e)[:200])
+        return None
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+async def convert_doc_to_docx(src_path: str, out_dir: str) -> str | None:
+    """Async wrapper: run the blocking LibreOffice conversion off the loop."""
+    return await asyncio.to_thread(_convert_doc_to_docx_sync, src_path, out_dir)
 
 
 # --- PDF helpers ---
@@ -2965,6 +3017,34 @@ async def process_files(
             ctx.files.append(pf)
             continue
 
+        # Legacy binary .doc: convert to .docx with LibreOffice, then let the
+        # .docx extraction path below handle it. On any failure (LibreOffice
+        # missing, timeout, unreadable file) mark the attachment unreadable so
+        # the caller warns the user instead of drafting from nothing — prod
+        # run 73ae700e (2026-12-02) rejected a .doc and produced a blank
+        # placeholder complaint anyway.
+        if ext == ".doc":
+            _converted = await convert_doc_to_docx(local_path, thread_upload_dir)
+            if _converted:
+                try:
+                    os.unlink(local_path)
+                except OSError:
+                    pass
+                local_path = _converted
+                ext = ".docx"
+                mime = get_mime_type(ext)
+                gemini_ok = is_gemini_supported(ext)
+            else:
+                pf = ProcessedFile(
+                    original_name=filename, file_type="doc",
+                    mime_type=mime, size_bytes=size_bytes,
+                    error=("Could not read this .doc file. Please save it as "
+                           ".docx or PDF and upload again."),
+                )
+                ctx.files.append(pf)
+                log.warning("Legacy .doc could not be converted", file=filename)
+                continue
+
         pf = ProcessedFile(
             original_name=filename,
             file_type=ext.lstrip("."),
@@ -4067,3 +4147,114 @@ async def process_files(
              chromadb=len(ctx.chromadb_collections))
 
     return ctx
+
+
+# ---------------------------------------------------------------------------
+# Public wrappers for the case workspace worker (docs/case_workspace_foundation.md,
+# decision 12). Additive only: the worker imports these three names and never
+# an underscored helper. They take a `log_name` (the caller passes a document
+# id) so no filename reaches a log line, and they touch nothing but the file
+# they are given: no uploads/, thread_files, Gemini Files or Chroma.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PageText:
+    """One page of a PDF or image. `source` is "layer" (embedded text) or "ocr"."""
+    page: int                       # 1-based
+    text: str
+    source: str = "layer"
+    confidence: float | None = None
+
+
+class OCRUnavailable(RuntimeError):
+    """Vision OCR was required and came back empty for every page it was asked
+    to read: the call failed (credentials, quota, network) rather than the
+    pages being blank. The caller treats it as transient and retries."""
+
+
+def extract_pdf_pages(path: str, log_name: str = "") -> tuple[list[PageText], str]:
+    """Per-page text of a PDF with the chat upload path's layer-vs-OCR policy,
+    minus the thread plumbing.
+
+    1. PyMuPDF text layer and raster coverage per page (`_extract_pdf_layer_profile`).
+    2. Pages whose layer is a scanner app's junk OCR (`_detect_junk_ocr_layer`)
+       and image-backed pages with no layer at all are re-read with Vision OCR
+       one page at a time (`_vision_ocr_pdf_pages`, cached per file hash + page).
+    3. A garbled non-Latin layer (broken CMaps) or junk on most pages sends the
+       whole file to OCR.
+
+    Returns (pages, extractor), extractor in pdf_text | pdf_text+ocr_pages |
+    pdf_ocr. Empty pages are returned with text "" so numbering is complete.
+    Raises ValueError for an encrypted or empty PDF (callers map the message
+    to encrypted_pdf / empty_pdf) and OCRUnavailable when OCR was needed for
+    the whole file, or for three or more pages, and nothing came back.
+    """
+    label = log_name or os.path.basename(path)
+    layer, coverage, page_count = _extract_pdf_layer_profile(path)
+    joined = "\n".join(t for t in layer if t.strip())
+    whole = not joined.strip()
+    targets: set[int] = set()
+    if not whole:
+        profile = _script_profile(joined)
+        garbled, reason = _is_garbled_by_script(profile)
+        if garbled and profile.get("nonlatin_letters", 0) >= 50:
+            log.warning("Garbled non-Latin text layer: whole-document OCR", file=label, reason=reason)
+            whole = True
+    if not whole:
+        junk = _detect_junk_ocr_layer(layer, coverage)
+        if junk["junk"] and junk["whole_doc"]:
+            log.warning("Junk OCR layer on most pages: whole-document OCR", file=label,
+                        junk_pages=len(junk["junk_pages"]), page_count=page_count)
+            whole = True
+        else:
+            targets.update(junk["junk_pages"])
+            targets.update(i for i, (t, c) in enumerate(zip(layer, coverage))
+                           if not (t or "").strip() and c >= _SCANNER_LAYER_MIN_COVERAGE)
+    if whole:
+        targets = set(range(page_count))
+    ocr: dict[int, str] = {}
+    if targets:
+        ocr = _vision_ocr_pdf_pages(path, sorted(targets), emit=None, file_name=label)
+        if (whole or len(targets) >= 3) and not any((ocr.get(i) or "").strip() for i in targets):
+            raise OCRUnavailable(f"OCR returned nothing for {len(targets)} page(s)")
+    pages = [
+        PageText(i + 1, (ocr.get(i) or "").strip(), "ocr") if i in targets
+        else PageText(i + 1, (layer[i] or "").strip(), "layer")
+        for i in range(page_count)
+    ]
+    extractor = "pdf_ocr" if whole else ("pdf_text+ocr_pages" if targets else "pdf_text")
+    log.info("PDF extracted", file=label, pages=page_count, ocr_pages=len(targets), extractor=extractor)
+    return pages, extractor
+
+
+def extract_image_page(path: str, log_name: str = "") -> PageText:
+    """Vision OCR of one image as page 1. Raises when the OCR call itself
+    fails; returns empty text when the model read nothing (`_vision_ocr_image`
+    contract of 2026-08-10)."""
+    text = _vision_ocr_image(path, filename=log_name or os.path.basename(path))
+    return PageText(1, (text or "").strip(), "ocr")
+
+
+def extract_office_text(path: str, ext: str, log_name: str = "") -> str:
+    """Plain text of a DOCX (Krutidev-aware), XLSX (one `### Sheet:` block per
+    worksheet), CSV, TXT or MD file. Row caps and truncation markers are the
+    chat path's (`XLSX_CSV_MAX_ROWS`)."""
+    ext = (ext or "").lower().lstrip(".")
+    if ext == "docx":
+        return _extract_docx_text(path)
+    if ext == "xlsx":
+        return _extract_xlsx_text(path)
+    if ext == "csv":
+        return _extract_csv_text(path)
+    if ext in ("txt", "md"):
+        return _read_text_file(path)
+    raise ValueError(f"extract_office_text: unsupported extension {ext!r}")
+
+
+def _read_text_file(path: str) -> str:
+    raw = Path(path).read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    return raw.decode("utf-8", errors="replace")

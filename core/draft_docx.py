@@ -27,7 +27,7 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 
 from core.draft_blocks import (
-    Artifact, HeadingBlock, PageBreakBlock, ParaBlock, RowBlock,
+    DEFAULT_MARGINS_CM, Artifact, HeadingBlock, PageBreakBlock, ParaBlock, RowBlock,
     SignatureBlock, TableBlock, TextBlock, TitleBlock,
 )
 
@@ -49,6 +49,9 @@ _SUB_GUTTER = 1.0
 
 # **bold**  *italic*  __underline__  [[blank]] — longest markers first.
 _INLINE_RE = re.compile(r"(\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|\[\[[^\[\]\n]{1,80}\]\])")
+# A blank inside bold, underline or italic text ("**[[Name of First Partner]]**",
+# a party name in bold) is still a blank.
+_BLANK_SPLIT_RE = re.compile(r"(\[\[[^\[\]\n]{1,80}\]\])")
 
 
 def _add_runs(p, text: str, *, bold: bool = False, underline: bool = False) -> None:
@@ -68,12 +71,16 @@ def _add_runs(p, text: str, *, bold: bool = False, underline: bool = False) -> N
                 part, hl = f"[{part[2:-2]}]", True
             elif part.startswith("*") and part.endswith("*") and len(part) > 2:
                 part, r_ital = part[1:-1], True
-            run = p.add_run(part)
-            run.bold = r_bold or None
-            run.italic = r_ital or None
-            run.underline = r_under or None
-            if hl:
-                run.font.highlight_color = WD_COLOR_INDEX.YELLOW
+            pieces = [(part, True)] if hl else [
+                (f"[{x[2:-2]}]", True) if _BLANK_SPLIT_RE.fullmatch(x) else (x, False)
+                for x in _BLANK_SPLIT_RE.split(part) if x]
+            for piece, blank in pieces:
+                run = p.add_run(piece)
+                run.bold = r_bold or None
+                run.italic = r_ital or None
+                run.underline = r_under or None
+                if blank:
+                    run.font.highlight_color = WD_COLOR_INDEX.YELLOW
 
 
 def _para(doc, align: str = "justify", *, before: float = 0, after: float = 6):
@@ -88,7 +95,7 @@ def _setup(doc, artifact: Artifact) -> float:
     """Page, margins and base font. Returns the text width in cm."""
     page = artifact.page
     w, h = _PAGE_CM.get(page.size, _PAGE_CM["A4"])
-    m = {"top": 2.5, "bottom": 2.5, "left": 4.0, "right": 2.5, **(page.margins_cm or {})}
+    m = {**DEFAULT_MARGINS_CM, **(page.margins_cm or {})}
     sec = doc.sections[0]
     sec.start_type = WD_SECTION.NEW_PAGE
     sec.page_width, sec.page_height = Cm(w), Cm(h)

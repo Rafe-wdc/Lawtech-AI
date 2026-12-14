@@ -2264,7 +2264,10 @@ async def _generate_single_pass(
     English legal terms of art). Empty string is a no-op — the base
     prompt handles the matter on its own.
     """
-    from config.prompts import DRAFTING_SYSTEM_PROMPT, DRAFTING_SYSTEM_PROMPT_LABOUR_CODES
+    from config.prompts import (
+        DRAFTING_SYSTEM_PROMPT, DRAFTING_SYSTEM_PROMPT_LABOUR_CODES,
+        paragraph_openers_for_language,
+    )
     from core.statute_retrieval import mode as _statute_mode
     from langchain_core.messages import SystemMessage, HumanMessage
 
@@ -2272,6 +2275,9 @@ async def _generate_single_pass(
     # retrieval, so "off" is the previous prompt byte for byte.
     _base_prompt = (DRAFTING_SYSTEM_PROMPT_LABOUR_CODES if _statute_mode() != "off"
                     else DRAFTING_SYSTEM_PROMPT)
+    # The "That" / "Because" paragraph-openers rule is for English and Hindi
+    # drafts; other languages keep their earlier style (config/prompts.py).
+    _base_prompt = paragraph_openers_for_language(_base_prompt, user_language)
     system_prompt = localize_prompt(_base_prompt, user_language, user_intent)
     if niche_overlay:
         system_prompt = system_prompt + "\n\n" + niche_overlay
@@ -3023,7 +3029,10 @@ async def _generate_section_pair(
     pair system prompt AFTER localisation so overlay statutory anchors
     and section headings survive the localiser.
     """
-    from config.prompts import DRAFTING_SECTION_PAIR_PROMPT, DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES
+    from config.prompts import (
+        DRAFTING_SECTION_PAIR_PROMPT, DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES,
+        paragraph_openers_for_language,
+    )
     from core.statute_retrieval import mode as _statute_mode
     from langchain_core.messages import SystemMessage, HumanMessage
 
@@ -3068,8 +3077,11 @@ async def _generate_section_pair(
             )
 
     system_prompt = localize_prompt(
-        DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES if _statute_mode() != "off"
-        else DRAFTING_SECTION_PAIR_PROMPT,
+        paragraph_openers_for_language(
+            DRAFTING_SECTION_PAIR_PROMPT_LABOUR_CODES if _statute_mode() != "off"
+            else DRAFTING_SECTION_PAIR_PROMPT,
+            user_language,
+        ),
         user_language, user_intent,
     )
     if niche_overlay:
@@ -5488,6 +5500,20 @@ async def drafting_node(state: LegalAgentState) -> dict:
     user_context = state.get("user_context", "")
     user_language = state.get("user_language", "en")
     intent_obj = state.get("user_intent")
+    # The draft is written in `user_language` (the orchestrator's resolved
+    # language). The intent extractor's own `language` field is only its
+    # guess and can differ — e.g. "en" for a Hinglish prompt that is answered
+    # in Hindi. self_refine audits against `intent.language`, so a mismatch
+    # made the critic flag a correct Hindi draft as "written in Hindi instead
+    # of English" (live, 2026-12-03) and could make the refiner translate it
+    # into English. Every consumer here must see the one language the draft
+    # is actually being written in.
+    if (intent_obj is not None and user_language
+            and getattr(intent_obj, "language", user_language) != user_language):
+        try:
+            intent_obj = intent_obj.model_copy(update={"language": user_language})
+        except Exception:
+            pass
     integration_ctx = IntegrationContextData.from_state(state)
     fc = FileContextData.from_state(state)
     # Last few chat turns feed the fan-out judge so it can detect

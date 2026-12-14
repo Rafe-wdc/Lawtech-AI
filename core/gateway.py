@@ -1402,6 +1402,77 @@ def _docx_page_count(path: str) -> int | None:
     return None
 
 
+# fontconfig answers per Unicode block of 128 code points (one Indian script
+# each); cached for the life of the worker.
+_script_font_cache: dict[int, bool] = {}
+
+
+def _fonts_cover(text: str) -> bool:
+    """Whether the server's fonts have glyphs for every non-Latin script in
+    `text`, so a LibreOffice PDF will not print empty boxes. The dev box had
+    no font for any Indian script (2026-11-13). A host without fontconfig
+    (Windows) is taken to have them."""
+    import shutil
+    import subprocess
+    import unicodedata
+
+    fc_list = shutil.which("fc-list")
+    if not fc_list:
+        return True
+    samples: dict[int, str] = {}
+    for ch in text:
+        if ord(ch) >= 0x0590 and unicodedata.category(ch)[0] in "LM":
+            samples.setdefault(ord(ch) >> 7, ch)
+    for block, ch in samples.items():
+        if block not in _script_font_cache:
+            try:
+                out = subprocess.run([fc_list, f":charset={ord(ch):04x}", "family"],
+                                     capture_output=True, text=True, timeout=10).stdout
+                _script_font_cache[block] = bool(out.strip())
+            except (subprocess.TimeoutExpired, OSError):
+                _script_font_cache[block] = False
+        if not _script_font_cache[block]:
+            return False
+    return True
+
+
+def _docx_to_pdf(data: bytes) -> bytes | None:
+    """A .docx as PDF, converted by LibreOffice (headless) on a warm profile
+    from the same pool as the page count, so the PDF lays out exactly as the
+    Word file. None when LibreOffice is missing or the conversion fails; the
+    caller then falls back."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    soffice = _find_soffice()
+    if not soffice:
+        log.warning("DOCX to PDF: LibreOffice not installed")
+        return None
+    pool = _soffice_profile_pool()
+    profile_dir = pool.get()
+    try:
+        with tempfile.TemporaryDirectory(prefix="docx_pdf_") as work:
+            src = Path(work, "draft.docx")
+            src.write_bytes(data)
+            subprocess.run(
+                [soffice, "--headless", "--norestore",
+                 f"-env:UserInstallation={profile_dir.as_uri()}",
+                 "--convert-to", "pdf", "--outdir", work, str(src)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=_DOCX_CONVERT_TIMEOUT_S, check=False,
+            )
+            pdf = Path(work, "draft.pdf")
+            if pdf.is_file() and pdf.stat().st_size > 0:
+                return pdf.read_bytes()
+            log.warning("DOCX to PDF: conversion produced no PDF")
+    except (subprocess.TimeoutExpired, OSError) as e:
+        log.warning("DOCX to PDF: conversion failed", error=str(e)[:120])
+    finally:
+        pool.put(profile_dir)
+    return None
+
+
 def _document_page_count(path: str, ext: str) -> int | None:
     """Pages for the per-plan page budget. PDF and Word count their pages
     (None when a Word count is unavailable); any other file counts as 1."""
@@ -1436,6 +1507,37 @@ UPLOAD_FAILED_MESSAGE = (
     "an answer without your document would not be about your case. "
     "Please upload the file again and resend your question."
 )
+
+
+def _attachment_failure_message(
+    rejected_files: list[dict] | None,
+    processed_errors: list[dict] | None,
+) -> str:
+    """User-facing message for when every attachment this turn was unusable.
+
+    ``rejected_files`` are gate-level rejections (bad type, oversized);
+    ``processed_errors`` are files that reached ``process_files`` but failed
+    (e.g. an unreadable .doc LibreOffice could not convert). Each entry is a
+    ``{"name", "reason"}`` dict. De-duplicates so a file rejected twice is
+    listed once. Kept pure so it is unit-testable without the SSE plumbing.
+    """
+    lines: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for item in list(rejected_files or []) + list(processed_errors or []):
+        name = (item.get("name") or "attachment").strip()
+        reason = (item.get("reason") or "could not be read").strip()
+        key = (name, reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"• {name} — {reason}")
+    body = "\n".join(lines)
+    return (
+        "I couldn't read the file(s) you attached, so I haven't drafted or "
+        "answered anything from them:\n" + body +
+        "\n\nPlease upload the file(s) in a supported format "
+        "(PDF, DOCX, JPG, PNG, TXT, CSV, XLSX) and send your request again."
+    )
 
 
 async def _batch_has_saved_files(thread_id: str, batch_id: str) -> bool:
@@ -1481,6 +1583,12 @@ async def _chat_request_events(
     # into ChromaDB + Gemini Files API, which is /chat-specific).
     file_context_dict = None
     _upload_failed = False
+    # Did any attachment this turn yield usable content? Stays False when
+    # every file was rejected at the gate or failed to process — the signal
+    # the stop-and-warn guard below reads so a draft is never fabricated from
+    # nothing.
+    _any_usable_file = False
+    _processed_file_errors: list[dict] = []
     # Start the per-request token tracker BEFORE process_files runs so
     # the Vision OCR calls inside file_processor.py accumulate under a
     # "FileProcessor" bucket. chat_runner.run_chat_pipeline reuses this
@@ -1559,6 +1667,11 @@ async def _chat_request_events(
                 yield f"data: {json.dumps(evt)}\n\n"
             fc = await _fp_task
             file_context_dict = fc.to_dict()
+            _any_usable_file = any(pf.error is None for pf in fc.files)
+            _processed_file_errors = [
+                {"name": pf.original_name, "reason": pf.error}
+                for pf in fc.files if pf.error
+            ]
             # Final summary event (kept for frontend back-compat — the
             # 'all_files_done' stage event above carries the same data
             # but with stage='all_files_done').
@@ -1651,8 +1764,62 @@ async def _chat_request_events(
                     "extracted_texts": [],
                     "summary": f"Read {len(collections)} previously-skipped image(s)",
                 }
+                _any_usable_file = True
         except Exception as e:
             log.error("OCR retry failed", error=short_err(e))
+
+    # Attachments were sent this turn but nothing usable came through — every
+    # file was rejected at the gate or failed to process. Do NOT run the
+    # graph: a drafting request would otherwise fabricate a blank placeholder
+    # (prod run 73ae700e, 2026-12-02 — a .doc was rejected and a boilerplate
+    # complaint was drafted anyway). Mirror the upload-failed guard above:
+    # name the files that failed and stop. A processing failure that still
+    # saved some files sets _upload_failed (handled above) and leaves
+    # _any_usable_file reflecting the saved file, so partial successes and
+    # follow-up turns that reuse earlier files are unaffected.
+    if ((rejected_files or file_tuples)
+            and not _any_usable_file
+            and not force_ocr
+            and not _upload_failed):
+        _msg = _attachment_failure_message(rejected_files, _processed_file_errors)
+        log.info("All attachments unusable; not running graph",
+                 thread_id=thread_id[:12],
+                 rejected=len(rejected_files or []),
+                 processed_errors=len(_processed_file_errors))
+        from core.token_tracker import get_tracker as _get_tracker
+        _tracker = _get_tracker()
+        yield f"data: {json.dumps({'type': 'error', 'data': _msg})}\n\n"
+        yield f"data: {json.dumps({'type': 'done', 'agents_used': [], 'token_usage': _tracker.to_dict() if _tracker else {}, 'thread_id': thread_id, 'conversation_turn': 0, 'query_rewritten': False, 'effective_query': None, 'upload_failed': True})}\n\n"
+        return
+
+    # Translate branch: when the turn asks to translate AND a document with
+    # text came through this turn, run the map-reduce translator instead of the
+    # agent graph (core/translate_runner.py). Deterministic detection, no model
+    # call. Runs inline or as a background run (the runner calls this same
+    # generator), and persists via chat_store so export/delivery are unchanged.
+    # Falls through to the normal pipeline when no attached document has text.
+    from core.translate_runner import (
+        detect_translate_request, pick_document, translate_events,
+    )
+    _target_lang = detect_translate_request(query)
+    if _target_lang and file_context_dict:
+        _doc = pick_document(file_context_dict)
+        if _doc is not None:
+            log.info("Routing turn to document translation",
+                     thread_id=thread_id[:12], target=_target_lang,
+                     doc=_doc[0][:60])
+            async for _tev in translate_events(
+                query=query,
+                thread_id=thread_id,
+                doc_name=_doc[0],
+                source_text=_doc[1],
+                target_language=_target_lang,
+                user_id=(user_id or "").strip() or None,
+                run_id=run_id,
+                preferred_language=preferred_language,
+            ):
+                yield _tev
+            return
 
     # Delegate the rest (integration + agent graph + persistence) to the
     # shared pipeline. Note that the pipeline emits its own thread_id event,
@@ -1871,13 +2038,6 @@ async def chat_with_files(
                     "name": original_name,
                     "reason": f"Unsupported file type: {_ext}. Allowed: "
                               f"{', '.join(sorted(_ALLOWED_EXTENSIONS))}",
-                })
-                continue
-            if _ext == ".doc":
-                rejected_files.append({
-                    "name": original_name,
-                    "reason": "Old .doc format is not supported. "
-                              "Please convert to .docx",
                 })
                 continue
 
@@ -2405,6 +2565,12 @@ async def health(request: Request):
     # --- 8. Response cache ---
     checks["response_cache"] = response_cache.stats
 
+    # --- 9. Case workspace (feature-flagged; "off" when CASE_WORKSPACE_ENABLED is unset) ---
+    from .case_health import case_workspace_check
+    checks["case_workspace"] = await case_workspace_check(probe_timeout_s)
+    if checks["case_workspace"]["status"] in ("error", "warn") and overall == "healthy":
+        overall = "degraded"
+
     uptime_seconds = int(time.time() - _APP_START_TIME)
     body = {
         "status": overall,
@@ -2639,7 +2805,8 @@ class ExportRequest(BaseModel):
     raw_text: Optional[str] = None
     # A draft in block format (core/draft_blocks.Artifact, see
     # docs/draft_panel_frontend_contract.md). Takes precedence over the
-    # other sources; docx keeps the real layout, pdf goes via Markdown.
+    # other sources; docx keeps the real layout, and pdf is that Word file
+    # converted by LibreOffice (Markdown renderer if it is missing).
     artifact: Optional[dict] = None
     # A stored draft by id (latest version unless `version` is given).
     artifact_id: Optional[str] = None
@@ -2650,8 +2817,13 @@ class ExportRequest(BaseModel):
 
 def _export_artifact(raw: dict, fmt: str, title: Optional[str]):
     """Download for a block-format draft. Word is built from the blocks so
-    centring, right-aligned party labels and hanging numbers survive; PDF
-    uses the existing Markdown renderer until a block PDF exists."""
+    centring, right-aligned party labels and hanging numbers survive. PDF is
+    that same Word file converted by LibreOffice, so the two downloads look
+    alike. Without LibreOffice, or without a server font for the draft's
+    script, it falls back to the Markdown renderer (PyMuPDF's own Noto fonts
+    cover the Indian scripts).
+
+    Blocking (the conversion takes a few seconds): call it in a thread."""
     from pydantic import ValidationError
     from .artifact_edit import renumber
     from .draft_blocks import Artifact, to_markdown
@@ -2666,11 +2838,20 @@ def _export_artifact(raw: dict, fmt: str, title: Optional[str]):
     # The panel keeps the lawyer's notes on screen; the filed copy has none.
     from .lawyer_notes import strip_from_artifact
     artifact = strip_from_artifact(artifact)
+    from .draft_docx import artifact_to_docx, docx_filename
+    pdf = None
     if fmt == "docx":
-        from .draft_docx import artifact_to_docx, docx_filename
         buf, filename = artifact_to_docx(artifact), docx_filename(artifact)
         media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    elif _fonts_cover(to_markdown(artifact)):
+        pdf = _docx_to_pdf(artifact_to_docx(artifact).getvalue())
     else:
+        log.info("Draft PDF: no server font for this script; Markdown renderer used",
+                 language=artifact.language)
+    if pdf is not None:
+        buf, media_type = io.BytesIO(pdf), "application/pdf"
+        filename = docx_filename(artifact).removesuffix(".docx") + ".pdf"
+    elif fmt != "docx":
         from .export import export_document
         buf, filename, media_type = export_document(
             title=title or artifact.title, md_text=to_markdown(artifact), fmt=fmt)
@@ -2699,13 +2880,14 @@ async def export_document_endpoint(data: ExportRequest, request: Request):
         is_draft = False
 
         if data.artifact is not None:
-            return _export_artifact(data.artifact, data.format, data.title)
+            return await asyncio.to_thread(_export_artifact, data.artifact, data.format, data.title)
         if data.artifact_id:
             from .artifact_store import artifact_store
             stored = await artifact_store.get(data.artifact_id, data.version)
             if stored is None:
                 return _error_response(404, "not_found", "Draft not found")
-            return _export_artifact(stored.model_dump(), data.format, data.title)
+            return await asyncio.to_thread(_export_artifact, stored.model_dump(),
+                                           data.format, data.title)
 
         if data.raw_text:
             md_text = data.raw_text
@@ -3366,3 +3548,15 @@ async def submit_feedback(data: FeedbackRequest, request: Request):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host=HOST, port=PORT)
+
+# --- Case workspace (feature-flagged; docs/case_workspace_foundation.md) ---
+# Mounted only when CASE_WORKSPACE_ENABLED=1 so that, with the flag off, every
+# /pyapi/cases path is a plain 404. The router takes the gateway's limiter so
+# case routes share the same per-key rate limit as the rest of the API.
+from .settings import CASE_WORKSPACE_ENABLED as _CASE_WORKSPACE_ENABLED  # noqa: E402
+
+if _CASE_WORKSPACE_ENABLED:
+    from .case_routes import build_case_router  # noqa: E402
+    app.include_router(build_case_router(limiter=limiter, limit_value=_get_limit_for_request))
+    log.info("Case workspace router mounted", prefix="/pyapi/cases")
+

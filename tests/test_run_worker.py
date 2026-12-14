@@ -418,3 +418,162 @@ class TestStagingCleanup:
     def test_missing_root_is_fine(self, store, tmp_path):
         w = worker(store, Script([]), staging_root=str(tmp_path / "nope"))
         assert w._clean_staging() == 0
+
+
+# ---------------------------------------------------------------------------
+
+def _gated_second(gate: asyncio.Event):
+    """Executor: the first run answers at once, the second waits for `gate`."""
+    calls = {"n": 0}
+
+    async def ex(claim):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            await gate.wait()
+        for ev in answer_events(["a"]):
+            yield sse(ev)
+    return ex
+
+
+class TestRecycleAndWatchdog:
+    """Prod, 4 Dec 2026: the runner grew 0.7 -> 5.4 GB, was throttled at the
+    unit's MemoryHigh and froze for 17 h with its runs stuck. It now drains
+    and asks to be replaced above a memory limit, and pings the systemd
+    watchdog from its event loop, also while draining."""
+
+    def test_over_limit_finishes_in_flight_runs_then_asks_for_recycle(self, store):
+        async def body():
+            gate = asyncio.Event()
+            mem = {"v": 100}
+            w = worker(store, _gated_second(gate), concurrency=2, memory_reader=lambda: mem["v"],
+                       recycle_bytes=1000, recycle_min_uptime_s=0, memory_check_every_s=0.05)
+            task = asyncio.create_task(w.run_forever())
+            first = queue(store, "t1")
+            await until(lambda: store.get_run(first.run_id).status == "done")
+            second = queue(store, "t2")
+            await until(lambda: store.get_run(second.run_id).status == "running")
+            mem["v"] = 5000
+            await until(lambda: w.recycle_requested)
+            await until(lambda: store.live_workers() == [])   # web answers inline meanwhile
+            third = queue(store, "t3")
+            await asyncio.sleep(0.2)
+            assert not task.done()                            # still finishing the second run
+            gate.set()
+            await asyncio.wait_for(task, 5)
+            return second, third
+        second, third = go(body())
+        assert store.get_run(second.run_id).status == "done"
+        assert store.get_run(third.run_id).status == "queued"   # left for the fresh process
+
+    @pytest.mark.parametrize("used,min_uptime", [(500, 0), (5000, 3600)])
+    def test_below_limit_or_too_soon_after_start_keeps_running(self, store, used, min_uptime):
+        async def body():
+            w = worker(store, Script(answer_events(["a"])), memory_reader=lambda: used,
+                       recycle_bytes=1000, recycle_min_uptime_s=min_uptime,
+                       memory_check_every_s=0.05)
+            task = asyncio.create_task(w.run_forever())
+            r = queue(store)
+            await until(lambda: store.get_run(r.run_id).status == "done")
+            await asyncio.sleep(0.3)
+            assert not w.recycle_requested and not task.done()
+            w.request_stop()
+            await asyncio.wait_for(task, 5)
+        go(body())
+
+    def test_no_recycle_before_the_first_answer(self, store):
+        """A fresh process already over the limit must not restart in a loop."""
+        async def body():
+            w = worker(store, Script(answer_events(["a"])), memory_reader=lambda: 5000,
+                       recycle_bytes=1000, recycle_min_uptime_s=0, memory_check_every_s=0.05)
+            task = asyncio.create_task(w.run_forever())
+            await asyncio.sleep(0.3)
+            assert not w.recycle_requested
+            w.request_stop()
+            await asyncio.wait_for(task, 5)
+        go(body())
+
+    def test_watchdog_is_pinged_while_draining_and_stops_after(self, store):
+        async def body():
+            gate = asyncio.Event()
+            pings = []
+            w = worker(store, Script(answer_events(["a"]), gate=gate, gate_after=1),
+                       watchdog=lambda: pings.append(time.monotonic()), watchdog_every_s=0.05)
+            task = asyncio.create_task(w.run_forever())
+            r = queue(store)
+            await until(lambda: store.get_run(r.run_id).status == "running")
+            w.request_stop()
+            n = len(pings)
+            await asyncio.sleep(0.3)
+            assert len(pings) >= n + 3                    # a long drain is not a freeze
+            gate.set()
+            await asyncio.wait_for(task, 5)
+            n = len(pings)
+            await asyncio.sleep(0.2)
+            assert len(pings) == n
+        go(body())
+
+
+class TestSystemdHelpers:
+    def test_watchdog_interval_from_systemd_env(self, monkeypatch):
+        import os
+        from workers.run_worker import watchdog_interval_s
+        monkeypatch.setenv("NOTIFY_SOCKET", "/run/systemd/notify")
+        monkeypatch.setenv("WATCHDOG_PID", str(os.getpid()))
+        monkeypatch.setenv("WATCHDOG_USEC", "300000000")
+        assert watchdog_interval_s() == 30.0              # capped
+        monkeypatch.setenv("WATCHDOG_USEC", "20000000")
+        assert watchdog_interval_s() == 5.0               # a quarter of WatchdogSec
+        monkeypatch.setenv("WATCHDOG_PID", "1")
+        assert watchdog_interval_s() == 0.0               # meant for another process
+        monkeypatch.delenv("WATCHDOG_PID")
+        monkeypatch.delenv("NOTIFY_SOCKET")
+        assert watchdog_interval_s() == 0.0
+        monkeypatch.setenv("NOTIFY_SOCKET", "/run/systemd/notify")
+        monkeypatch.delenv("WATCHDOG_USEC")
+        assert watchdog_interval_s() == 0.0
+
+    def test_notify_without_systemd_does_nothing(self, monkeypatch):
+        from workers.run_worker import sd_notify
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+        assert sd_notify(b"WATCHDOG=1") is False
+
+    def test_notify_sends_the_datagram(self, monkeypatch, tmp_path):
+        import socket
+        import sys
+        if sys.platform == "win32" or not hasattr(socket, "AF_UNIX"):
+            pytest.skip("unix datagram sockets only")
+        from workers.run_worker import sd_notify
+        path = str(tmp_path / "notify.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as srv:
+            srv.bind(path)
+            monkeypatch.setenv("NOTIFY_SOCKET", path)
+            assert sd_notify(b"WATCHDOG=1") is True
+            srv.settimeout(2)
+            assert srv.recv(64) == b"WATCHDOG=1"
+
+    def test_process_memory_is_measured(self):
+        from workers.run_worker import process_memory_bytes
+        used = process_memory_bytes()
+        assert isinstance(used, int) and used > 10 * 2**20
+
+    def test_replace_process_execs_the_same_command_line(self, monkeypatch):
+        import os
+        import sys
+        import workers.run_worker as rw
+        seen = {}
+        monkeypatch.setenv("RUNNER_GENERATION", "1")
+        monkeypatch.setattr(rw.os, "execv", lambda exe, argv: seen.update(exe=exe, argv=argv))
+        rw._replace_process()
+        assert seen["exe"] == sys.executable
+        assert seen["argv"] == list(getattr(sys, "orig_argv", None) or seen["argv"])
+        assert os.environ["RUNNER_GENERATION"] == "2"
+
+    def test_replace_process_falls_back_to_a_failing_exit(self, monkeypatch):
+        import workers.run_worker as rw
+
+        def fail(exe, argv):
+            raise OSError("exec format error")
+        monkeypatch.setattr(rw.os, "execv", fail)
+        with pytest.raises(SystemExit) as ei:
+            rw._replace_process()
+        assert ei.value.code == 75                       # non-zero: systemd restarts it

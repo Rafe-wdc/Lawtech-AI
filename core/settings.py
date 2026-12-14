@@ -112,6 +112,22 @@ GEMINI_MODELS = {
 # 2.5-era `thinking_budget=0` this codebase used, so we pin "low".
 GEMINI_THINKING_DEFAULT = os.getenv("GEMINI_THINKING_LEVEL", "low")
 
+# --- Bench Research (judge persona: the bail form extractor) ---
+# Its own model, separate from the tiers above: the chat's tiers change for
+# the chat's reasons, and every judgment facts row must say exactly which
+# model read the judgment. This is the ONLY place it is set.
+#   BENCH_RESEARCH_MODEL           gemini-3.5-flash-lite (default) or
+#                                  gemini-3.8-flash; the two are compared on
+#                                  the lawyers' 100 labelled orders.
+#   BENCH_RESEARCH_THINKING_LEVEL  low (default): the lowest level BOTH models
+#                                  take (3.8 Flash rejects "minimal"), so the
+#                                  comparison runs at the same level.
+# core/bench_research_llm.py checks both before any call. There is no
+# fallback: a model it does not know, a model Google does not serve, or a
+# response from any other model is an error.
+BENCH_RESEARCH_MODEL = os.getenv("BENCH_RESEARCH_MODEL", "gemini-3.5-flash-lite").strip()
+BENCH_RESEARCH_THINKING_LEVEL = os.getenv("BENCH_RESEARCH_THINKING_LEVEL", "low").strip()
+
 # --- Model IDs (per-stage; resolved from the tiers above) ---
 # OpenAI entries are retained for the stages that may move to GPT later.
 # NOTE: nothing in the runtime currently calls an OpenAI model — get_gpt4o /
@@ -296,6 +312,11 @@ CHAT_HISTORY_DB_PATH = os.getenv(
     "CHAT_HISTORY_DB_PATH",
     str(_PROJECT_ROOT / "data" / "chat_history.db"),
 )
+# --- Judgment facts table (judge persona), when POSTGRES_URL is not set ---
+JUDGMENT_FACTS_DB_PATH = os.getenv(
+    "JUDGMENT_FACTS_DB_PATH",
+    str(_PROJECT_ROOT / "data" / "judgment_facts.db"),
+)
 # --- AWS S3 ---
 S3_BUCKET = os.getenv("S3_BUCKET", "lawttorney")
 S3_REGION = os.getenv("S3_REGION", "ap-south-1")
@@ -396,6 +417,21 @@ RUNNER_WARMUP = os.getenv("RUNNER_WARMUP", "on").strip().lower() in ("1", "true"
 RUN_LEASE_S = max(10, int(os.getenv("RUN_LEASE_S", "60")))           # heartbeat every quarter
 RUN_WORKER_STALE_S = int(os.getenv("RUN_WORKER_STALE_S", "45"))      # no runner seen -> inline
 RUN_QUEUE_MAX_WAIT_S = int(os.getenv("RUN_QUEUE_MAX_WAIT_S", "900"))  # queued longer -> failed
+# With no runner alive, the web ends a watched run nobody will finish (lease
+# expired -> "interrupted", queued longer than this -> "could not be started")
+# instead of leaving the page on "Thinking..." (prod 4-5 Dec 2026).
+RUN_STRANDED_QUEUED_S = int(os.getenv("RUN_STRANDED_QUEUED_S", "180"))
+RUN_STRANDED_CHECK_S = float(os.getenv("RUN_STRANDED_CHECK_S", "30"))
+# The runner's memory grows with every answer and it never restarts on its
+# own (gunicorn recycles web workers every 300 requests). On prod, 4 Dec 2026,
+# it went from 0.7 GB to 5.4 GB in ~8 h / ~640 answers; past the unit's
+# MemoryHigh the kernel throttled it (97% of its time stalled, never killed)
+# and it froze for 17 h. Above this much private (anonymous) memory it stops
+# claiming, finishes its runs and replaces itself with a fresh process.
+# 0 turns it off. Not before RUNNER_RECYCLE_MIN_UPTIME_S, so a too-low
+# setting cannot make it restart in a loop.
+RUNNER_RECYCLE_MB = int(os.getenv("RUNNER_RECYCLE_MB", "3072"))
+RUNNER_RECYCLE_MIN_UPTIME_S = int(os.getenv("RUNNER_RECYCLE_MIN_UPTIME_S", "600"))
 RUN_MAX_ATTEMPTS = max(1, int(os.getenv("RUN_MAX_ATTEMPTS", "2")))   # retry only before output
 RUN_TOKEN_FLUSH_MS = int(os.getenv("RUN_TOKEN_FLUSH_MS", "250"))
 RUN_TOKEN_FLUSH_BYTES = int(os.getenv("RUN_TOKEN_FLUSH_BYTES", "2048"))
@@ -435,3 +471,62 @@ LOG_DIR = str(_PROJECT_ROOT / "logs")
 # Default INFO to keep prod log volume manageable — dev workstations
 # that want verbose output should set LOG_LEVEL=DEBUG in .env explicitly.
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
+# --- Case workspace (docs/case_workspace_foundation.md) ---
+# Feature-flagged router + worker. Off by default: with the flag off the
+# /pyapi/cases router is not mounted at all.
+def _truthy_env(name: str, default: str = "0") -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+CASE_WORKSPACE_ENABLED = _truthy_env("CASE_WORKSPACE_ENABLED", "0")
+# Owner identity = Node's HS256 access token (claim userId). No unsigned mode.
+# Falls back to the user-memory secret so one secret serves both features.
+CASE_JWT_SECRET = os.getenv("CASE_JWT_SECRET", "").strip() or os.getenv("USER_MEMORY_JWT_SECRET", "").strip()
+CASE_JWT_CLAIM = os.getenv("CASE_JWT_CLAIM", "userId").strip() or "userId"
+CASE_JWT_LEEWAY_S = float(os.getenv("CASE_JWT_LEEWAY_S", "30") or 30)
+# case_view audit rows are written at most once per user per case per window,
+# so frontend status polling cannot flood case_audit.
+CASE_AUDIT_VIEW_WINDOW_SEC = int(os.getenv("CASE_AUDIT_VIEW_WINDOW_SEC", "900") or 900)
+# Object storage for case files: a SEPARATE private bucket (decision 4, 30 Oct
+# 2026). Block Public Access, versioning and default SSE-S3 are bucket-wide,
+# and the judgment pipelines' credentials must not be able to write or delete
+# client files, so case files never share the public `lawttorney` bucket.
+# Keys are always `cases/{case_id}/...` inside this bucket (no prefix setting).
+CASE_S3_BUCKET = os.getenv("CASE_S3_BUCKET", "lawttorney-cases").strip()
+CASE_S3_REGION = os.getenv("CASE_S3_REGION", "").strip() or S3_REGION
+
+# Slice 2: uploads (presign / complete / download / soft delete)
+CASE_S3_SSE = os.getenv("CASE_S3_SSE", "AES256").strip() or "AES256"          # expected ServerSideEncryption at complete
+CASE_MAX_FILE_MB = float(os.getenv("CASE_MAX_FILE_MB", "1024") or 1024)       # per file (matches the chat upload cap)
+CASE_MAX_DOCS_PER_CASE = int(os.getenv("CASE_MAX_DOCS_PER_CASE", "500") or 500)
+CASE_MAX_BYTES_PER_CASE_GB = float(os.getenv("CASE_MAX_BYTES_PER_CASE_GB", "5") or 5)
+CASE_PRESIGN_TTL_SEC = int(os.getenv("CASE_PRESIGN_TTL_SEC", "900") or 900)
+CASE_DOWNLOAD_TTL_SEC = int(os.getenv("CASE_DOWNLOAD_TTL_SEC", "300") or 300)
+CASE_PURGE_GRACE_DAYS = int(os.getenv("CASE_PURGE_GRACE_DAYS", "7") or 7)     # soft delete -> purge job delay
+CASE_JOB_MAX_ATTEMPTS = int(os.getenv("CASE_JOB_MAX_ATTEMPTS", "4") or 4)     # ingest jobs created at complete
+
+# Slice 3: the queue worker (workers/case_worker.py), ingestion and purge.
+CASE_TMP_ROOT = os.getenv("CASE_TMP_ROOT", "").strip() or str(_PROJECT_ROOT / "case_tmp")   # scratch, per job id
+CASE_JOB_LOCK_TTL_SEC = int(os.getenv("CASE_JOB_LOCK_TTL_SEC", "120") or 120)      # heartbeat every third of it
+CASE_INGEST_TIMEOUT_SEC = int(os.getenv("CASE_INGEST_TIMEOUT_SEC", "900") or 900)  # child process killed after this
+CASE_WORKER_POLL_SEC = float(os.getenv("CASE_WORKER_POLL_SEC", "2") or 2)          # idle sleep between claims
+CASE_WORKER_SHUTDOWN_GRACE_SEC = int(os.getenv("CASE_WORKER_SHUTDOWN_GRACE_SEC", "30") or 30)
+CASE_HOUSEKEEPING_INTERVAL_SEC = int(os.getenv("CASE_HOUSEKEEPING_INTERVAL_SEC", "600") or 600)
+CASE_UPLOAD_EXPIRE_HOURS = int(os.getenv("CASE_UPLOAD_EXPIRE_HOURS", "24") or 24)  # uploading -> expired
+CASE_TMP_SWEEP_AGE_SEC = int(os.getenv("CASE_TMP_SWEEP_AGE_SEC", "3600") or 3600)  # leftover case_tmp dirs
+CASE_RETRY_BACKOFF_SEC = os.getenv("CASE_RETRY_BACKOFF_SEC", "30,120,600").strip() or "30,120,600"
+CASE_CLASSIFY_ON_INGEST = _truthy_env("CASE_CLASSIFY_ON_INGEST", "0")             # Gemini kind classification
+CASE_WORKER_METRICS_PORT = int(os.getenv("CASE_WORKER_METRICS_PORT", "0") or 0)    # 0 = no metrics listener
+CASE_WORKER_STALE_SEC = int(os.getenv("CASE_WORKER_STALE_SEC", "180") or 180)      # health: worker considered gone
+
+# --- Case workspace, slice 4: the case brief -----------------------------------
+# One model, set here, no fallback: the brief records the model that answered and
+# refuses an answer served by another model (Google routes retired names).
+CASE_BRIEF_MODEL = os.getenv("CASE_BRIEF_MODEL", "").strip() or GEMINI_MODELS["flash"]
+CASE_BRIEF_THINKING_LEVEL = os.getenv("CASE_BRIEF_THINKING_LEVEL", "medium").strip().lower() or "medium"
+CASE_BRIEF_TIMEOUT_SEC = int(os.getenv("CASE_BRIEF_TIMEOUT_SEC", "900") or 900)          # whole job, model call included
+CASE_BRIEF_MAX_INPUT_CHARS = int(os.getenv("CASE_BRIEF_MAX_INPUT_CHARS", "600000") or 600000)  # evidence pack cap; the rest is "unread"
+CASE_BRIEF_MAX_OUTPUT_TOKENS = int(os.getenv("CASE_BRIEF_MAX_OUTPUT_TOKENS", "65535") or 65535)
+CASE_BRIEF_MAX_ATTEMPTS = int(os.getenv("CASE_BRIEF_MAX_ATTEMPTS", "3") or 3)
+# Role claim in the same JWT as userId ("advocate" | "associate"); approvals need it (E1).
+CASE_JWT_ROLE_CLAIM = os.getenv("CASE_JWT_ROLE_CLAIM", "role").strip() or "role"

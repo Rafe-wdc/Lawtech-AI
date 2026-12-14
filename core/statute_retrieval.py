@@ -133,13 +133,6 @@ def _match_score(asked: str, source: str) -> int:
     return 0
 
 
-def _count(source: str) -> int:
-    try:
-        return _es().count(index=_index(), body={"query": {"term": {"source.keyword": source}}})["count"]
-    except Exception:
-        return 0
-
-
 @lru_cache(maxsize=256)
 def resolve_act(asked: str) -> ResolvedAct | None:
     """The corpus file holding `asked`, or None. Cached: the corpus is static."""
@@ -148,25 +141,32 @@ def resolve_act(asked: str) -> ResolvedAct | None:
                      if w.lower() not in {"the", "of", "and", "act", "on", "in", "for"})
     if not words:
         return None
+    # Every file whose name holds the words, not the first 40 hits: an Act
+    # with many amending Acts was crowded out of the top 40 by them, so
+    # "Code of Criminal Procedure, 1973" (dozens of State amendment files)
+    # and "Limitation Act, 1963" did not resolve, and a yearless "Code of
+    # Criminal Procedure" resolved to the Jammu and Kashmir Code alone
+    # (2026-11-30). Each bucket's count is the file's chunk count, which
+    # orders equally good files fullest first (it was one count call each).
     body = {
-        "size": 40,
-        "_source": ["source"],
+        "size": 0,
         "query": {"match": {"source": {"query": words, "operator": "and", "fuzziness": "AUTO"}}},
-        "collapse": {"field": "source.keyword"},
+        "aggs": {"files": {"terms": {"field": "source.keyword", "size": 1000}}},
     }
     try:
-        hits = _es().search(index=_index(), body=body, request_timeout=10)["hits"]["hits"]
+        res = _es().search(index=_index(), body=body, request_timeout=10)
+        buckets = res["aggregations"]["files"]["buckets"]
     except Exception as e:
         log.warning("Act resolution search failed", act=asked, error=short_err(e))
         return None
-    scored = [(s, h["_source"]["source"]) for h in hits
-              if (s := _match_score(asked, h["_source"]["source"]))]
+    chunks = {b["key"]: b["doc_count"] for b in buckets}
+    scored = [(s, src) for src in chunks if (s := _match_score(asked, src))]
     if not scored:
         log.info("Named act not found in the legislation index", act=asked)
         return None
     best = max(s for s, _ in scored)
     tied = [src for s, src in scored if s == best]
-    tied.sort(key=_count, reverse=True)          # the fuller copy first
+    tied.sort(key=lambda src: chunks[src], reverse=True)   # the fuller copy first
     return ResolvedAct(asked=asked, source=tied[0], alternates=tied[1:])
 
 

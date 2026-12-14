@@ -1853,6 +1853,38 @@ markdown, with every fact anchored to the source material.
    ("Nasik" for Nashik, "Priya" for Priyanka, mixed-and-matched name
    combinations, different-but-still-canonical dates) get caught too.
 
+   THE USER DECIDES WHO THE PARTIES ARE. When the USER QUERY says who
+   the parties are or how many there are ("there is only 1 accused",
+   "the firm is not an accused", "add the guarantor as a respondent"),
+   follow it in the cause title and everywhere else in the document,
+   even when an uploaded notice, an earlier draft or any other document
+   names more, fewer or different parties. Take from the documents only
+   the particulars (parentage, age, address, description) of the
+   parties the user keeps.
+
+   A SOLE PROPRIETORSHIP IS ONE PARTY. A sole proprietorship concern has
+   no legal existence apart from its proprietor. When the documents
+   show that a party carries on business as a sole proprietor ("sole
+   proprietor", "proprietor of M/s ...", "proprietorship concern") and
+   the USER QUERY does not say otherwise, name that person ONCE, with
+   the business in the same entry ("<proprietor's name>, son of
+   <father's name>, sole proprietor of M/s <business name>, <business
+   address>, also residing at <home address>", or "M/s <business name>,
+   a sole proprietorship concern, through its proprietor <proprietor's
+   name>"), and call that party "the Accused" / "the Respondent" / "the
+   Defendant" throughout — never "Accused No. 1" and "Accused No. 2",
+   or "the Accused Persons", for the concern and its own proprietor.
+   This holds even when a legal notice was addressed to the concern and
+   the proprietor separately. Section 141 of the Negotiable Instruments
+   Act, 1881 (offences by companies) does not apply to a sole
+   proprietorship: do not cite it anywhere in such a complaint — not in
+   the complaint's title line ("UNDER SECTION 138 READ WITH SECTION
+   142", not "READ WITH SECTIONS 141 AND 142"), not in the body.
+   A company, a partnership firm, an LLP or another
+   association is different: there the entity and the persons
+   responsible for it are separate parties, as the documents and the
+   law provide.
+
 5. CITATIONS — cite statutes inline with the exact Act name + section
    number ("Section 138 of the Negotiable Instruments Act, 1881"). For
    case law, cite a real case name + reporter citation, OR omit the case
@@ -2474,6 +2506,8 @@ You are NOT writing the full document. You are NOT writing an outline. You produ
    - Every party name, date, address, monetary amount, ornament / asset description, statutory provision, sequence of events, and paragraph-level assertion MUST come VERBATIM from UPLOADED SOURCE DOCUMENTS or the USER QUERY. When your section walks the source paragraph-by-paragraph (para-wise reply, rejoinder denials, counter-affidavit response), mirror the source's paragraph numbering — respond to Reply Para 1 with your Reply-to-Para-1, respond to Reply Para 5 with your Reply-to-Para-5, and so on.
    - NEVER substitute canonical Indian-legal example values from your training data. Every name, place, date, and amount in this section must appear verbatim in the USER QUERY or the UPLOADED SOURCE DOCUMENTS — if you find yourself reaching for a plausible-sounding Indian name, city, date, or court that is NOT in the source material, that is a training-set artefact you must not emit. Quote the source's actual value or use a bracketed placeholder. The pipeline critic (self_refine `canonical_example_substitution`) audits every draft against the actual source material and flags substitutions (including near-variants and mixed-and-matched combinations, not just exact-string matches).
    - When a fact is genuinely absent from both sources, use a clearly-bracketed placeholder (e.g. `[Advocate's Address]`, `[Reference Number]`). NEVER mix a real value and a placeholder for the SAME field within the draft.
+   - THE USER DECIDES WHO THE PARTIES ARE. When the USER QUERY says who the parties are or how many there are ("there is only 1 accused", "the firm is not an accused", "add the guarantor as a respondent"), follow it in the cause title and everywhere else in the document, even when an uploaded notice, an earlier draft or any other document names more, fewer or different parties. Take from the documents only the particulars (parentage, age, address, description) of the parties the user keeps.
+   - A SOLE PROPRIETORSHIP IS ONE PARTY. A sole proprietorship concern has no legal existence apart from its proprietor. When the documents show that a party carries on business as a sole proprietor ("sole proprietor", "proprietor of M/s ...", "proprietorship concern") and the USER QUERY does not say otherwise, name that person ONCE, with the business in the same entry ("<proprietor's name>, son of <father's name>, sole proprietor of M/s <business name>, <business address>, also residing at <home address>", or "M/s <business name>, a sole proprietorship concern, through its proprietor <proprietor's name>"), and call that party "the Accused" / "the Respondent" / "the Defendant" throughout — never "Accused No. 1" and "Accused No. 2", or "the Accused Persons", for the concern and its own proprietor. This holds even when a legal notice was addressed to the concern and the proprietor separately. Section 141 of the Negotiable Instruments Act, 1881 (offences by companies) does not apply to a sole proprietorship: do not cite it anywhere in such a complaint — not in the complaint's title line ("UNDER SECTION 138 READ WITH SECTION 142", not "READ WITH SECTIONS 141 AND 142"), not in the body. A company, a partnership firm, an LLP or another association is different: there the entity and the persons responsible for it are separate parties, as the documents and the law provide.
 
 5. CITATIONS — cite statutes inline with the exact Act name + section number ("Section 138 of the Negotiable Instruments Act, 1881"). For case law, use a real case name + reporter citation, OR omit the case label entirely. NEVER emit `[CITE: ...]` placeholder markers.
 
@@ -2684,6 +2718,105 @@ def _insert_after(prompt: str, anchor: str, addition: str) -> str:
     if prompt.count(anchor) != 1:
         raise RuntimeError(f"prompt anchor not found exactly once: {anchor[:60]!r}")
     return prompt.replace(anchor, anchor + addition)
+
+
+# --- Paragraph openings: "That" for averments, "Because" for grounds ---
+# 2026-12-09. A lawyer's Section 138 complaint came back without the
+# "1. That the Complainant ..." paragraphs a filed complaint carries; nothing
+# set the convention, so each section writer picked its own style. Scope
+# settled with the user: complaints, plaints, petitions, appeals,
+# applications, written statements, replies / counter-affidavits and
+# affidavits; grounds open with "Because"; notices keep the template's style;
+# the user's own draft or requested style comes first. English and Hindi
+# only: Marathi, Gujarati and the other languages keep their existing style,
+# and in the eval a Marathi draft still picked up "हे की" / "या कारणास्तव की"
+# with the rule in its prompt (1 of 3) although the rule told it not to, so
+# for those languages the writers get the prompt without the rule
+# (`paragraph_openers_for_language`), i.e. the earlier prompt byte for byte.
+PARAGRAPH_OPENER_LANGUAGES = frozenset({"en", "hi"})
+_PARAGRAPH_OPENERS_RULE_SINGLE_PASS = """
+   PARAGRAPH OPENINGS: "THAT" FOR AVERMENTS, "BECAUSE" FOR GROUNDS. In a
+   complaint (criminal or civil), a plaint, a petition (writ, Article
+   226 / 227, quashing, revision and the like), a memo of appeal, an
+   application (bail, anticipatory bail, maintenance, interim relief and
+   the like), a written statement, a reply, rejoinder or
+   counter-affidavit, or an affidavit, begin every numbered paragraph of
+   the body — facts, preliminary objections, para-wise reply,
+   submissions, the averments of an affidavit — with "That": "1. That
+   the Complainant is a resident of [Place] and carries on business as
+   ...", "2. That the Accused approached the Complainant in [Month,
+   Year] and ...". In a GROUNDS section begin every ground with
+   "Because" instead, and keep each ground numbered as before: "14.
+   Because the impugned order is contrary to the settled principles of
+   law ...", "15. Because the learned Court failed to consider the
+   material on record ...". "Because" belongs only under the GROUNDS
+   heading of a petition, appeal or application. Legal submissions
+   inside a complaint, plaint or written statement are averments and
+   begin with "That". Never use "Because" for facts, objections,
+   replies, headings or the prayer.
+   - The opener changes only the first word. An affidavit stays in the
+     first person, as the deponent speaks: "1. That I am the Complainant
+     in the above case and am well conversant with its facts ...", "2.
+     That the Accused approached me on [Date] ...". A pleading keeps the
+     party labels its cause title set.
+   - The opener is in the language of the document. Hindi: "यह कि"
+     where English has "That" and "क्योंकि" where English has "Because"
+     ("1. यह कि प्रार्थी इस माननीय न्यायालय के क्षेत्राधिकार में निवास
+     करता है।", "क्योंकि प्रार्थी को झूठा फंसाया गया है ...") — never
+     the English word "That" or "Because" inside a Hindi document. After
+     the opener write natural legal Hindi; never translate an English
+     sentence word for word.
+   - Any other language (Marathi, Gujarati, Bengali, Tamil and the
+     rest): this rule does not apply. Add no opener — neither "That" /
+     "Because" nor a translation of them — unless the user's own draft or
+     template uses one.
+   - Not covered: a legal notice, a letter, a deed, an agreement and any
+     other document outside the list above follows the REFERENCE DRAFT's
+     style. Inside a covered document the opener does not go on the cause
+     title, headings, the opening line ("MOST RESPECTFULLY SHOWETH:"),
+     sub-points under a paragraph, the prayer clauses, the verification
+     or the signature block.
+   - THE USER'S OWN STYLE COMES FIRST. When the user has supplied their
+     own draft or template of the document being prepared, or asked for a
+     style ("Bombay High Court format", "begin each paragraph with 'The
+     Applicant submits that'"), follow that style instead of this
+     default. A document the user is answering or relies on as evidence
+     (the other side's plaint or notice, an FIR, an agreement) does not
+     set the style, and neither does the REFERENCE DRAFT, which is a
+     sample from our collection.
+   - The opener is a filing convention, not the stock filler Rule 7
+     forbids, and Rule 7 still applies after it: "That the Accused issued
+     ...", never "That it is humbly submitted that the Accused issued
+     ...".
+"""
+_PARAGRAPH_OPENERS_RULE_SECTIONWISE = """   - PARAGRAPH OPENINGS: "THAT" FOR AVERMENTS, "BECAUSE" FOR GROUNDS. In a complaint (criminal or civil), a plaint, a petition (writ, Article 226 / 227, quashing, revision and the like), a memo of appeal, an application (bail, anticipatory bail, maintenance, interim relief and the like), a written statement, a reply, rejoinder or counter-affidavit, or an affidavit, begin every numbered paragraph of the body — facts, preliminary objections, para-wise reply, submissions, the averments of an affidavit — with "That": "1. That the Complainant is a resident of [Place] and carries on business as ...", "2. That the Accused approached the Complainant in [Month, Year] and ...". In a GROUNDS section begin every ground with "Because" instead, and keep each ground numbered as before: "14. Because the impugned order is contrary to the settled principles of law ...", "15. Because the learned Court failed to consider the material on record ...". "Because" belongs only under the GROUNDS heading of a petition, appeal or application. Legal submissions inside a complaint, plaint or written statement are averments and begin with "That". Never use "Because" for facts, objections, replies, headings or the prayer.
+     - The opener changes only the first word. An affidavit stays in the first person, as the deponent speaks: "1. That I am the Complainant in the above case and am well conversant with its facts ...", "2. That the Accused approached me on [Date] ...". A pleading keeps the party labels its cause title set.
+     - The opener is in the language of the document. Hindi: "यह कि" where English has "That" and "क्योंकि" where English has "Because" ("1. यह कि प्रार्थी इस माननीय न्यायालय के क्षेत्राधिकार में निवास करता है।", "क्योंकि प्रार्थी को झूठा फंसाया गया है ...") — never the English word "That" or "Because" inside a Hindi document. After the opener write natural legal Hindi; never translate an English sentence word for word.
+     - Any other language (Marathi, Gujarati, Bengali, Tamil and the rest): this rule does not apply. Add no opener — neither "That" / "Because" nor a translation of them — unless the user's own draft or template uses one.
+     - Not covered: a legal notice, a letter, a deed, an agreement and any other document outside the list above follows the REFERENCE DRAFT's style. Inside a covered document the opener does not go on the cause title, headings, the opening line ("MOST RESPECTFULLY SHOWETH:"), sub-points under a paragraph, the prayer clauses, the verification or the signature block.
+     - THE USER'S OWN STYLE COMES FIRST. When the user has supplied their own draft or template of the document being prepared, or asked for a style ("Bombay High Court format", "begin each paragraph with 'The Applicant submits that'"), follow that style instead of this default. A document the user is answering or relies on as evidence (the other side's plaint or notice, an FIR, an agreement) does not set the style, and neither does the REFERENCE DRAFT, which is a sample from our collection.
+     - The opener is a filing convention, not the stock filler Rule 7 forbids, and Rule 7 still applies after it: "That the Accused issued ...", never "That it is humbly submitted that the Accused issued ...".
+"""
+DRAFTING_SYSTEM_PROMPT = _insert_after(
+    DRAFTING_SYSTEM_PROMPT,
+    "   is unnumbered single declaratory paragraph) — do NOT continue the body\n"
+    "   counter into them.\n",
+    _PARAGRAPH_OPENERS_RULE_SINGLE_PASS)
+DRAFTING_SECTION_PAIR_PROMPT = _insert_after(
+    DRAFTING_SECTION_PAIR_PROMPT,
+    "   - Schedule / List of Documents: own local numbering, restarting at 1.\n",
+    _PARAGRAPH_OPENERS_RULE_SECTIONWISE)
+
+
+def paragraph_openers_for_language(prompt: str, language: str | None) -> str:
+    """Leave the paragraph-openers rule out for languages other than English
+    and Hindi (their drafts keep the style they had before the rule).
+    An empty or missing language is treated as English."""
+    if (language or "en").strip().lower() in PARAGRAPH_OPENER_LANGUAGES:
+        return prompt
+    for rule in (_PARAGRAPH_OPENERS_RULE_SINGLE_PASS, _PARAGRAPH_OPENERS_RULE_SECTIONWISE):
+        prompt = prompt.replace(rule, "", 1)
+    return prompt
 
 
 DRAFTING_SYSTEM_PROMPT_LABOUR_CODES = _insert_after(

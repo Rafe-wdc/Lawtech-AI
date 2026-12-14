@@ -52,29 +52,130 @@ _CASE_NAME_RE = re.compile(
 )
 # Words that end the petitioner on the left ("Supreme Court judgment in X vs Y")
 # and the respondent on the right ("X vs Y 2021 Supreme Court judgment on bail").
+# Request words ("Give me the PDF of X vs Y", "judgment copy of X vs Y", "full
+# text of X vs Y", "download X vs Y") end the petitioner too. Before
+# 2026-11-17 they were read as part of the name: prod answered "No matching
+# Supreme Court case found" for "Give me the PDF of State of Maharashtra v.
+# Sitaram Popat Vetal", a judgment the index holds, because the gate searched
+# `parties` for "pdf maharashtra sitaram" and the State was no longer the first
+# word (so the gate keyed on "PDF of State" instead of the private party).
+_REQUEST_WORDS = frozenset((
+    "pdf", "pdfs", "copy", "copies", "text", "full", "download", "downloadable", "link", "links",
+    "share", "send", "provide", "get", "fetch", "need", "want", "require", "required", "attach",
+    "open", "view", "read", "summary", "summarise", "summarize", "summarised", "summarized", "brief",
+    "details", "detail", "facts", "ratio", "held", "holding", "explain", "certified", "file",
+    "document", "documents", "available", "is", "was", "are", "kindly",
+))
+# Question words end the petitioner too: on 2026-12-08 prod answered "No
+# Supreme Court judgment titled 'Which bench decided Himanshu Chordia vs State
+# of Rajasthan' was found" for a judgment the index holds (2026 INSC 778).
+_QUESTION_WORDS = frozenset((
+    "which", "who", "whom", "whose", "what", "when", "where", "why", "how", "whether", "did", "does",
+    "do", "bench", "benches", "decided", "decide", "heard", "authored", "wrote", "written", "delivered",
+    "pronounced", "hold", "holds",
+))
 _STOP_BEFORE = frozenset((
     "in", "judgment", "judgement", "case", "the", "court", "courts", "supreme", "high", "on",
     "regarding", "ruling", "decision", "by", "matter", "law", "laws", "citation", "cite", "find",
     "search", "about", "please", "me", "give", "show", "order", "for", "latest", "landmark", "a",
-))
+)) | _REQUEST_WORDS | _QUESTION_WORDS
 _STOP_AFTER = frozenset((
     "supreme", "court", "courts", "judgment", "judgement", "on", "regarding", "about", "case", "appeal",
     "under", "section", "sections", "with", "for", "ruling", "decision", "order", "law", "laws",
     "arrest", "guidelines", "principles", "citation", "pdf", "link", "summary", "summarise", "summarize",
-))
+    # "State (NCT of Delhi) v. Ahmed Jaan Criminal Appeal No. 1262 of 2008"
+    "criminal", "petition", "writ", "slp", "no", "nos", "dated", "decided",
+)) | _REQUEST_WORDS
 _PARTY_STOP = frozenset((
     "and", "ors", "anr", "others", "another", "the", "of", "vs", "v", "versus", "shri", "smt",
     "mr", "mrs", "ms", "dr", "m/s", "ltd", "pvt", "co", "sh", "state", "union", "india", "govt",
     "government", "through", "thr", "its", "etc", "anor", "sri", "kum", "ku",
     "judgment", "judgement", "case", "court", "supreme", "high", "ruling", "order", "decision",
     "justice", "honble", "hon", "ble", "mr", "late",
+    # Generic words the index abbreviates or drops ("NEW INDIA ASSURANCE CO.
+    # LTD." for "New India Assurance Company Limited", "SMT." for "Shrimati",
+    # "M/S." for "Messrs", "CORPN." / "COMMNR." / "INSTT." / "W/O"). Every
+    # petitioner token must match, so one of these hid 22% of the Supreme
+    # Court titles written in full (3,000-title check, 2026-11-17).
+    "limited", "private", "company", "corporation", "corpn", "corp", "messrs", "messers", "shrimati",
+    "srimati", "kumari", "commissioner", "commr", "commnr", "institute", "instt", "industries", "inds",
+    "association", "assn", "asocn", "society", "department", "dept", "deptt", "secretary", "secy",
+    "director", "manager", "officer", "chairman", "registrar", "general", "chief", "executive",
+    "engineer", "superintendent", "authority", "board", "council", "municipal", "municipality",
+    "insurance", "brothers", "bros", "mfg", "manufacturing", "llp", "inc", "deceased", "dead", "lrs",
+    "legal", "representatives", "representative", "heirs", "wife", "son", "sons", "daughter",
+    "husband", "widow", "alias", "minor", "guardian", "their", "his", "her", "cetera",
+    "etcetera", "etcetra", "cetara", "parties", "other", "any", "anonther", "huf", "sau", "mst", "master",
+    "mis", "managing", "lieutenant", "governor", "assistant", "attorney", "power", "holder",
 ))
+# "(Deceased) through LRs.", "(D) by LRs", and "and Others" / "& Ors." / "etc."
+# right before "v." are not names; removed before the name is read so the
+# six-word window holds the party itself ("Sri Marthanda Varma (Deceased)
+# through LRS. and Others v. State of Kerala" read as "Varma (Deceased)
+# through LRS. and Others").
+_DECEASED_RE = re.compile(
+    r"\s*\(\s*(?:d|dead|deceased)\s*\)(?:\s*(?:by|thr\.?|through)\s+(?:his\s+|her\s+|their\s+|its\s+)?"
+    r"(?:l\.?\s*rs?\.?|legal\s+(?:heirs|representatives?))\.?)?", re.IGNORECASE)
+_LRS_RE = re.compile(
+    r"\s+(?:by|thr\.?|through)\s+(?:his\s+|her\s+|their\s+|its\s+)?(?:l\.?\s*rs?\.?|legal\s+(?:heirs|representatives?))\.?(?=\s|$)",
+    re.IGNORECASE)
+_OTHERS_BEFORE_V_RE = re.compile(
+    r"(?:\s*,?\s*(?:(?:and|&)\s+(?:others?|ors|anr|another|anothers|anonther|any\s+other|other\s+parties)\.?"
+    r"|et\s*cet[ae]ra\.?|etcetr?a\.?|etc\.?))+(?=\s+(?:vs?\.?|versus)\s)",
+    re.IGNORECASE)
+# "Ravi alias Nehru", "Gyasuddin Khan @ Md. Gyasuddln Khan": the index often
+# keeps only the first name, so the alias is dropped up to the separator.
+_ALIAS_RE = re.compile(r"\s+(?:alias|@)\s+.*?(?=\s+(?:vs?\.?|versus)\s|$)", re.IGNORECASE)
+# "Suresh Kumar Through General Power Of Attorney v.", "... Represented By
+# Power Of Attorney Holder P.I Babu v."
+_POA_RE = re.compile(
+    r"\s+(?:through|thr\.?|represente?d\s+by|rep\.?\s+by)\s+(?:its\s+|his\s+|her\s+)?(?:general\s+)?"
+    r"(?:power\s+of\s+attorney|p\.?\s*o\.?\s*a\.?|g\.?\s*p\.?\s*a\.?)(?:\s+holder)?.*?(?=\s+(?:vs?\.?|versus)\s)",
+    re.IGNORECASE)
+# "... v. Messrs Dinabandhu Sahu And Sons Civil Appeal No. 12 of 1970"
+_PROCEEDING_TAIL_RE = re.compile(
+    r"\s+(?:in\s+)?(?:civil|criminal|writ|special\s+leave|transfer)\s+(?:appeal|petition|misc\w*|case)\b.*$",
+    re.IGNORECASE)
+
+
+# Company suffixes are not matched (see _PARTY_STOP) and take up the six-word
+# window: "Panipat Woollen And General Mills Company Limited v. UoI" lost
+# "Panipat" and passed on any "WOOLLEN MILLS" v. Union of India.
+_COMPANY_SUFFIX_RE = re.compile(
+    r"\s+(?:(?:private|pvt\.?|\(p\))\s+)?(?:(?:company|co\.?)\s+)?(?:limited|ltd\.?)(?=[\s,.]|$)", re.IGNORECASE)
+
+
+def _strip_party_furniture(query: str) -> str:
+    q = _COMPANY_SUFFIX_RE.sub("", query or "")
+    q = _DECEASED_RE.sub("", q)
+    q = _LRS_RE.sub("", q)
+    q = _POA_RE.sub("", q)
+    q = _OTHERS_BEFORE_V_RE.sub("", q)
+    q = _ALIAS_RE.sub("", q)
+    # only a tail AFTER the "v." ("civil appeals in X v. Y" keeps the name)
+    sep = re.search(r"\s(?:vs?\.?|versus)\s", q, re.IGNORECASE)
+    if sep:
+        q = q[:sep.end()] + _PROCEEDING_TAIL_RE.sub("", q[sep.end():])
+    return re.sub(r"[ \t]{2,}", " ", q)
 # Not party names: statute references and bare numbers.
 _NOT_A_PARTY = re.compile(r"(?i)\b(?:section|sections|article|rule|act|ipc|crpc|bns|bnss|bsa|cpc|\d{1,4})\b")
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 
 
-_GOVT_PARTY_RE = re.compile(r"(?i)^\s*(?:the\s+)?(?:state|union|govt|government|commissioner|collector|secretary|cbi|central bureau|u\.?o\.?i)\b")
+# A High Court (on its administrative side) and its Registrar are public
+# parties like the State: "Mandakini Diwan v. The High Court of Chhattisgarh"
+# was read with a private respondent "The High" and failed the gate.
+# "State Bank of Mysore", "State Transport Corporation" are bodies, not the
+# State: read as the State, any "Krishnappa v. State of Karnataka" passed the
+# gate for "State Bank of Mysore v. M.C. Krishnappa".
+_NOT_THE_STATE = (r"(?!\s+(?:bank|transport|electricity|road|warehousing|trading|industrial|financial"
+                  r"|co-?operative|seeds|farming|mineral|marketing|housing|handloom|textile|agro|sugar|tea)\b)")
+# "UOI", "U.O.I.", "U O I"; "CBI", "C.B.I." - the index writes all of them, and
+# a user typing "CBI" was not matched to a record stored as "C.B.I".
+_GOVT_ACRONYMS = r"u\.?\s?o\.?\s?i|c\.?\s?b\.?\s?i"
+_GOVT_PARTY_RE = re.compile(r"(?i)^\s*(?:the\s+)?(?:hon'?ble\s+)?(?:state\b" + _NOT_THE_STATE
+                            + r"|union|govt|government|commissioner|collector|secretary|central bureau|"
+                            + _GOVT_ACRONYMS + r"|high\s+court|registrar)\b")
 
 
 def _significant_party_tokens(name: str) -> list[str]:
@@ -100,6 +201,11 @@ def _trim_after(words: list[str]) -> list[str]:
     out: list[str] = []
     for w in words:
         bare = w.strip(".,:;()")
+        # "... v. The High Court of Chhattisgarh": "court" after "high" is
+        # the party, not the "X vs Y Supreme Court judgment" tail.
+        if bare.lower() == "court" and out and out[-1].strip(".,:;()'").lower() == "high":
+            out.append(w)
+            continue
         if bare.lower() in _STOP_AFTER:
             break
         if _YEAR_RE.fullmatch(bare):
@@ -128,11 +234,12 @@ def _case_name_lookup(query: str) -> tuple[str, str] | None:
     """
     if not query or "\n" in query:
         return None
+    query = _strip_party_furniture(query)
     m = _CASE_NAME_RE.search(query)
     if not m:
         return None
-    pet = " ".join(_trim_before(m.group("pre").split())).strip(" .,:;")
-    resp = " ".join(_trim_after(m.group("post").split())).strip(" .,:;")
+    pet = " ".join(_trim_before(m.group("pre").split())).strip(" .,:;?!")
+    resp = " ".join(_trim_after(m.group("post").split())).strip(" .,:;?!")
     has_caps = any(ch.isupper() for ch in query)
     if not (_looks_like_a_name(pet, has_caps) and _looks_like_a_name(resp, has_caps)):
         return None
@@ -143,6 +250,41 @@ def _case_name_lookup(query: str) -> tuple[str, str] | None:
     if len(pet.split()) > 6 or len(resp.split()) > 6:
         return None
     return pet, resp
+
+
+# Small-letter words that sit inside names ("State of Rajasthan", "Abdul bin
+# Hassan", "Ram s/o Shyam"). Any other small-letter word right before a
+# capitalised one is where the user's own words end and the name begins.
+_NAME_PARTICLES = frozenset((
+    "of", "bin", "binti", "bint", "ibn", "s/o", "d/o", "w/o", "alias", "urf", "de", "da", "das", "del",
+    "della", "di", "van", "von", "der", "al", "el", "la", "le", "and", "the", "for", "&",
+    # "Ram Kumar through Shyam Lal", "Bank represented by Manager"
+    "through", "thr", "by", "rep", "represented", "behalf", "at", "to", "on", "in", "re",
+))
+
+
+def _lead_in_readings(petitioner: str) -> list[str]:
+    """Shorter readings of a petitioner that may still begin with the user's
+    own words, for wordings no stop list foresaw ("Key points Himanshu
+    Chordia"): each tail starting at a capitalised word that follows a
+    small-letter word, longest first. Only where the capitals show the
+    boundary: a reading with no small-letter word before a capital gives
+    none, so a name the index lacks ("Zorawar Ramesh Kumar") is never cut
+    down to a different party ("Ramesh Kumar")."""
+    words = (petitioner or "").split()
+    out: list[str] = []
+    for i in range(1, len(words)):
+        prev = words[i - 1].strip(".,:;()'\"")
+        cur = words[i].lstrip("(\"'")
+        if prev[:1].islower() and prev.lower() not in _NAME_PARTICLES and cur[:1].isupper():
+            out.append(" ".join(words[i:]))
+    return out
+
+
+# A neutral citation names exactly one judgment, and the judgment's own text
+# opens with it ("2026 INSC 778\nCA ... of 2026"): 198 of 199 sampled
+# judgments that carry one, 2026-12-08.
+_INSC_RE = re.compile(r"\b((?:19|20)\d{2})\s*INSC\s*(\d{1,5})\b", re.IGNORECASE)
 
 
 def _respondent_key(respondent: str) -> str | None:
@@ -177,7 +319,37 @@ def _other_party_is_government(parties: str, pet_tokens: list[str]) -> bool | No
     other = sides[1] if has_pet(sides[0]) and not has_pet(sides[1]) else sides[0] if has_pet(sides[1]) else None
     if other is None:
         return None
-    return bool(_GOVT_PARTY_RE.match(other) or re.search(r"(?i)\b(?:govt|government|state|union of india|u\.?o\.?i|cbi|central bureau|nct)\b", other))
+    return bool(_GOVT_PARTY_RE.match(other) or re.search(
+        r"(?i)\b(?:govt|government|state\b" + _NOT_THE_STATE + r"|union of india|central bureau|nct|high court|registrar|"
+        + _GOVT_ACRONYMS + r")\b",
+        other))
+
+
+def _other_side(parties: str, pet_tokens: list[str]) -> str | None:
+    """The side of an index `parties` string "A VS B" that is not the petitioner."""
+    sides = [x.strip() for x in re.split(r"\s+v(?:s?\.?|ersus)\s+", parties or "", maxsplit=1, flags=re.IGNORECASE)]
+    if len(sides) != 2:
+        return None
+    has = [all(t in side.lower() for t in pet_tokens) for side in sides]
+    return sides[1] if has[0] and not has[1] else sides[0] if has[1] else None
+
+
+_ACRONYM_FURNITURE_RE = re.compile(
+    r"(?i)^\s*the\s+|\s*(?:,|\band\b|&)\s*(?:\d+\s+)?(?:ors?|others?|anr|another)\.?\s*$"
+    r"|\s+(?:(?:pvt|private)\.?\s+)?(?:ltd|limited)\.?\s*$")
+
+
+def _acronym(side: str) -> str | None:
+    """The letters of a party written as an acronym ("D.T.C.", "D D A",
+    "M.C.D. and Ors", "DTC" -> "dtc"); None for a name ("Union of India",
+    "Ram")."""
+    s = _ACRONYM_FURNITURE_RE.sub("", (side or "").strip(" .,")).strip(" .,")
+    parts = [x for x in re.split(r"[.\s]+", s) if x]
+    if len(parts) >= 2 and all(len(x) == 1 and x.isalpha() for x in parts):
+        return "".join(parts).lower()
+    if len(parts) == 1 and 2 <= len(parts[0]) <= 6 and parts[0].isalpha() and parts[0].isupper():
+        return parts[0].lower()
+    return None
 
 
 def _same_private_party(other_side: str, respondent: str) -> bool:
@@ -188,11 +360,84 @@ def _same_private_party(other_side: str, respondent: str) -> bool:
     return any(t[:4] in stems for t in _significant_party_tokens(other_side) if len(t) >= 4)
 
 
+def _near(a: str, b: str) -> bool:
+    """Spelling variant: one edit (two from eight letters), an adjacent swap
+    counting as one ("Pralhad"/"Prahlad", "Agarwal"/"Agrawal", "Surana"/
+    "Suarana"). Words under five letters must be equal."""
+    if a == b:
+        return True
+    n = min(len(a), len(b))
+    if n < 5 or a[0] != b[0]:
+        return False
+    limit = 2 if n >= 8 else 1
+    if abs(len(a) - len(b)) > limit:
+        return False
+    prev2, prev = None, list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        cur = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if prev2 is not None and i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        prev2, prev = prev, cur
+    return prev[-1] <= limit
+
+
+def _word_in(t: str, words: set[str], fuzzy: bool = False, abbrevs: frozenset[str] = frozenset()) -> bool:
+    """`t` (a query token) is among an index title's words: equal, the same
+    five-letter start, an abbreviation the index wrote with a full stop
+    ("COOP." for cooperative, "UNIV." for university, "DEV." for
+    development; a whole word such as "CONTROL" is not an abbreviation of
+    "controller"), or with `fuzzy` a spelling variant."""
+    if t in words:
+        return True
+    if len(t) >= 5 and any(w.startswith(t[:5]) for w in words):
+        return True
+    if any(t.startswith(a) and len(t) > len(a) for a in abbrevs):
+        return True
+    return fuzzy and any(_near(t, w) for w in words)
+
+
+def _parties_match_title(parties: str, pet_tokens: list[str], resp_key: str | None,
+                         resp_is_govt: bool, fuzzy: bool = False) -> bool:
+    """An index `parties` string names the queried title: the respondent key
+    (or, for a government respondent without one, a government side) and the
+    petitioner tokens, matched as words or by a five-letter prefix, one miss
+    allowed from three tokens up ("CORPN" / "Corporation" are already out of
+    the tokens). Two-token names must match whole: "SUNIL KUMAR VS STATE OF
+    BIHAR" citing "Ram Kumar v. State of Bihar" is not that judgment."""
+    low = (parties or "").lower()
+    words = set(re.findall(r"[a-z]{3,}", low))
+    if not words or not pet_tokens:
+        return False
+    abbrevs = frozenset(re.findall(r"(?<![a-z])([a-z]{3,})\.", low))
+
+    def has(t: str) -> bool:
+        return _word_in(t, words, fuzzy, abbrevs)
+
+    matched = sum(1 for t in pet_tokens if has(t))
+    if matched < (len(pet_tokens) - 1 if len(pet_tokens) >= 3 else len(pet_tokens)):
+        return False
+    if resp_key:
+        return has(resp_key)
+    if resp_is_govt:
+        return bool(re.search(r"(?i)\b(?:govt|government|state\b" + _NOT_THE_STATE
+                              + r"|union|nct|commissioner|collector|high court|" + _GOVT_ACRONYMS + r")\b", parties))
+    return False
+
+
 def _gate_parties(petitioner: str, respondent: str) -> tuple[list[str], str, str | None]:
     """(petitioner tokens, respondent, respondent key), keyed on the private
     party when the petitioner is the State."""
     pet, resp = petitioner, respondent
     if _GOVT_PARTY_RE.match(pet or "") and not _GOVT_PARTY_RE.match(resp or ""):
+        pet, resp = resp, pet
+    elif (_acronym(pet) and _significant_party_tokens(resp)
+          and not _GOVT_PARTY_RE.match(resp or "") and not _acronym(resp)):
+        # "SBI v. L. Kanniah", "HUDA v. R.S. Banga": the index writes the body
+        # "S.B.I." / "H.U.D.A.", which no word search finds; key on the named
+        # party and match the acronym letter by letter.
         pet, resp = resp, pet
     return _significant_party_tokens(pet), resp, _respondent_key(resp)
 
@@ -277,6 +522,20 @@ def _hc_index_directive(found: dict) -> str:
 
 
 def _party_in_sci_index(petitioner: str, respondent: str) -> tuple[bool | str | None, list[str]]:
+    """The gate verdict (see _party_lookup). A title whose first party is an
+    acronym ("SBI v. L. Kanniah") is looked up by the other party; that
+    reading may only confirm the judgment. When it cannot, the gate stays
+    open (research runs), as it did before such titles were read at all: the
+    acronym's body ("Unit Trust of India") is a party to hundreds of
+    judgments, and "not found" / "cited only" on it would be a guess."""
+    verdict, related = _party_lookup(petitioner, respondent)
+    if verdict is not True and not _GOVT_PARTY_RE.match(petitioner or "") \
+            and _gate_parties(petitioner, respondent)[1] == petitioner and petitioner != respondent:
+        return None, []
+    return verdict, related
+
+
+def _party_lookup(petitioner: str, respondent: str) -> tuple[bool | str | None, list[str]]:
     """(present, related). present is True / False when the index can answer,
     "cited" when the title is not a judgment in the index but its name occurs
     in the text of other judgments, None when the index cannot answer (fail
@@ -322,25 +581,94 @@ def _party_in_sci_index(petitioner: str, respondent: str) -> tuple[bool | str | 
                     if all(re.search(rf"(?<![a-z]){re.escape(t[:5])}", (h.get("_source", {}).get("parties") or "").lower())
                            for t in tokens)]
 
-        def _in_text(tokens, slop):
-            r = es.search(index=index, body={"size": 1, "_source": False,
+        def _text_hits(tokens, slop, size=3):
+            r = es.search(index=index, body={"size": size, "_source": ["parties"],
                 "query": {"match_phrase": {"full_text": {"query": " ".join(tokens), "slop": slop}}}}, request_timeout=15)
-            t = r["hits"]["total"]
-            return (t["value"] if isinstance(t, dict) else t) > 0
+            return r["hits"]["hits"]
+
+        def _own_text(hits):
+            # A judgment whose text carries the title AND whose own `parties`
+            # name the same sides is the title itself, abbreviated in the
+            # index ("NEW INDIA ASSURANCE CO. LTD. VS C. PADMA"), not a later
+            # judgment citing it.
+            return any(_parties_match_title(h.get("_source", {}).get("parties") or "",
+                                            pet_tokens, resp_key, resp_is_govt) for h in hits)
 
         if resp_key and _hits(pet_tokens + [resp_key], 1):
             return True, []
-        hits = _hits(pet_tokens, 10) or _glued(pet_tokens, 10)
         related = []
-        for h in hits:
-            src = h.get("_source", {})
-            parties = (src.get("parties") or "").strip()
-            kind = _other_party_is_government(parties, pet_tokens)
-            if kind is None or (kind == resp_is_govt and (kind or _same_private_party(parties, resp))):
-                return True, []                                 # same title, variant spelling
-            if len(related) < 3:
-                tail = ", ".join(x for x in (src.get("case_no"), src.get("judgment_date")) if x)
-                related.append(parties + (f" ({tail})" if tail else ""))
+        resp_acronym = _acronym(resp)
+        # A respondent that is only an acronym ("L.I.C") gives no word to
+        # check, so a hit whose sides cannot be told apart ("KUNTI DEVI VS
+        # SOM RAJ" for "L.I.C v. Raj Devi") must not pass on the petitioner's
+        # words alone; only the acronym itself can confirm it.
+        acronym_only = bool(resp_acronym and not resp_key and not resp_is_govt)
+
+        def _same_title(hit_list) -> bool:
+            for h in hit_list:
+                src = h.get("_source", {})
+                parties = (src.get("parties") or "").strip()
+                kind = _other_party_is_government(parties, pet_tokens)
+                if (kind is None and not acronym_only) or (
+                        kind is not None and kind == resp_is_govt and (kind or _same_private_party(parties, resp))):
+                    return True                                 # same title, variant spelling
+                # "M.P. MATHUR VS D.T.C." asked as "M.P. Mathur v. DTC"
+                if resp_acronym and _acronym(_other_side(parties, pet_tokens) or "") == resp_acronym:
+                    return True
+                if len(related) < 3:
+                    tail = ", ".join(x for x in (src.get("case_no"), src.get("judgment_date")) if x)
+                    related.append(parties + (f" ({tail})" if tail else ""))
+            return False
+
+        hits = _hits(pet_tokens, 10)
+        if _same_title(hits):
+            return True, []
+        if not hits:
+            hits = _glued(pet_tokens, 10)
+            if _same_title(hits):
+                return True, []
+        # "D.STEPHEN JOSEPH VS UNION OF INDIA": the index glues initials to the
+        # name, so the word search finds nobody or only other people called
+        # Stephen Joseph. A hit of the initials search counts only when it names
+        # both sides AND carries the user's initials (a looser check passed 17%
+        # more absent titles, 2026-12-08 sweep).
+        pet_name = petitioner if resp == respondent else respondent
+        initials = [i.lower() for i in re.findall(r"(?<![A-Za-z])([A-Za-z])(?=[.\s])", pet_name or "")]
+        if initials:
+            # One search, three spellings of "M.C. Sharma" in `parties`:
+            # "M C SHARMA" (words), "M.C.SHARMA" (one glued word),
+            # "...SHARMA" anywhere. Common surnames bring dozens of
+            # namesakes, so the initials are part of the search.
+            seen = {(h.get("_source") or {}).get("parties") for h in hits}
+            wild = lambda v: {"wildcard": {"parties": {"value": v}}}  # noqa: E731
+            cand = es.search(index=index, body={
+                "size": 20, "_source": ["parties", "judgment_date", "case_no"],
+                # The exact spellings rank first; the bare surname matches
+                # thousands of records that would otherwise tie with them.
+                # The index stems words ("RIYAS" is stored as "riya"): the
+                # name as typed goes through the same analyzer, and the
+                # infix patterns use four letters.
+                "query": {"bool": {"should": [
+                    {"constant_score": {"boost": 4, "filter": {
+                        "match": {"parties": {"query": pet_name, "operator": "and"}}}}},
+                    {"constant_score": {"boost": 4, "filter": {
+                        "match": {"parties": {"query": " ".join(initials + pet_tokens), "operator": "and"}}}}},
+                    {"constant_score": {"boost": 4, "filter": {"bool": {"filter": [
+                        wild("*".join(initials) + "*" + pet_tokens[0][:4] + "*")]
+                        + [wild(f"*{t[:4]}*") for t in pet_tokens[1:]]}}}},
+                    {"constant_score": {"boost": 1, "filter": {"bool": {"filter": [
+                        wild(f"*{t[:5]}*") for t in pet_tokens]}}}},
+                ], "minimum_should_match": 1}},
+            }, request_timeout=15)["hits"]["hits"]
+            for h in cand:
+                parties = (h.get("_source") or {}).get("parties") or ""
+                if parties in seen:
+                    continue
+                side = (_other_side(parties, [resp_key]) if resp_key else None) or parties
+                names_both = _parties_match_title(parties, pet_tokens, resp_key, resp_is_govt) or bool(
+                    resp_acronym and _acronym(_other_side(parties, pet_tokens) or "") == resp_acronym)
+                if names_both and all(re.search(rf"(?<![a-z]){i}[.\s]", side.lower()) for i in initials):
+                    return True, []
         if resp_key and _glued(pet_tokens + [resp_key], 1):
             return True, []
         # The title is not a judgment in the index. If later judgments cite it
@@ -349,12 +677,99 @@ def _party_in_sci_index(petitioner: str, respondent: str) -> tuple[bool | str | 
         # spans "v. the State of". A party-less name occurring anywhere in
         # judgment text counts too (the pre-existing rule). A name that occurs
         # nowhere gates.
-        if _in_text(pet_tokens + ([resp_key] if resp_key else []), 4) or (not hits and _in_text(pet_tokens, 1)):
+        # Every text hit is first checked for being the title itself.
+        title_tokens = pet_tokens + ([resp_key] if resp_key else [])
+        cited = _text_hits(title_tokens, 4)
+        if _own_text(cited):
+            return True, []
+        # The judgment's own cause title, where the full names sit further
+        # apart ("NEW INDIA ASSURANCE COMPANY LIMITED ... Appellant VERSUS
+        # C. PADMA AND ANOTHER").
+        if not cited and resp_key and _own_text(_text_hits(title_tokens, 15)):
+            return True, []
+        pet_only = [] if (cited or hits) else _text_hits(pet_tokens, 1)
+        if _own_text(pet_only):
+            return True, []
+        if cited or pet_only:
             return "cited", []
+        # Last: the same title spelt one letter differently ("Kedar Nath
+        # Motani v. Pralhad Rai" is "PRAHLAD RAI" in the index), each word
+        # checked against the hit, so a different person does not pass.
+        if resp_key or resp_is_govt:
+            fuzzy_hits = es.search(index=index, body={
+                "size": 5, "_source": ["parties"],
+                "query": {"match": {"parties": {"query": " ".join(title_tokens), "operator": "and",
+                                                "fuzziness": "AUTO:5,8", "prefix_length": 1}}},
+            }, request_timeout=15)["hits"]["hits"]
+            if any(_parties_match_title(h.get("_source", {}).get("parties") or "", pet_tokens,
+                                        resp_key, resp_is_govt, fuzzy=True) for h in fuzzy_hits):
+                return True, []
         return False, related
     except Exception as e:  # noqa: BLE001
         log.warning("Case-name party gate skipped (ES error)", error=short_err(e))
         return None, []
+
+
+# Gate verdicts from best to worst for the user: the title is a judgment in
+# the index; the index could not answer (research runs); only cited by other
+# judgments; absent.
+_GATE_RANK = {True: 3, None: 2, "cited": 1, False: 0}
+
+
+def _judgment_by_neutral_citation(query: str, petitioner: str, respondent: str) -> bool:
+    """The user gave a neutral citation ("2026 INSC 778") and the judgment
+    whose text opens with it is in the index, sharing a party word with the
+    title asked for on either side (a citation of a different case does not
+    count; a petitioner spelt past recognition does not block it)."""
+    m = _INSC_RE.search(query or "")
+    if not m:
+        return False
+    pet_tokens, _resp, resp_key = _gate_parties(petitioner, respondent)
+    want = pet_tokens + ([resp_key] if resp_key else [])
+    if not want:
+        return False
+    try:
+        from core.clients import get_es_client
+        from core.settings import ES_INDICES
+        hits = get_es_client().search(index=ES_INDICES["sci_judgments"], body={
+            "size": 3, "_source": ["parties"],
+            "query": {"span_first": {"match": {"span_near": {"clauses": [
+                {"span_term": {"full_text": m.group(1)}},
+                {"span_term": {"full_text": "insc"}},
+                {"span_term": {"full_text": m.group(2)}},
+            ], "slop": 0, "in_order": True}}, "end": 60}},
+        }, request_timeout=15)["hits"]["hits"]
+    except Exception as e:  # noqa: BLE001
+        log.warning("Neutral-citation lookup skipped (ES error)", error=short_err(e))
+        return False
+    for h in hits:
+        low = (h.get("_source", {}).get("parties") or "").lower()
+        words = set(re.findall(r"[a-z]{3,}", low))
+        abbrevs = frozenset(re.findall(r"(?<![a-z])([a-z]{3,})\.", low))
+        if any(_word_in(t, words, abbrevs=abbrevs) for t in want):
+            return True
+    return False
+
+
+def _recheck_absent_title(lookup: tuple[str, str], present, related: list[str],
+                          query_text: str) -> tuple[tuple[str, str], bool | str | None, list[str]]:
+    """Before answering "not found" or "cited only": the petitioner read
+    without the user's own lead-in words, then the neutral citation the user
+    gave. Returns the reading and verdict to use."""
+    pet, resp = lookup
+    for reading in _lead_in_readings(pet):
+        if not _gate_parties(reading, resp)[0]:
+            continue
+        verdict, rel = _party_in_sci_index(reading, resp)
+        if verdict is not None and _GATE_RANK[verdict] > _GATE_RANK[present]:
+            log.info("Case-name lookup: title found without the lead-in words",
+                     first=pet[:60], reading=reading[:60], verdict=str(verdict))
+            return (reading, resp), verdict, rel
+    if _judgment_by_neutral_citation(query_text, pet, resp):
+        log.info("Case-name lookup: title found by its neutral citation",
+                 petitioner=pet[:60], citation=_INSC_RE.search(query_text).group(0))
+        return lookup, True, []
+    return lookup, present, related
 
 
 def _not_found_result(petitioner: str, respondent: str, related: list[str] | None = None) -> AgentResult:
@@ -450,6 +865,21 @@ async def sci_judgment_node(state: LegalAgentState) -> dict:
         _in_hc_index = None
         if _lookup:
             _present, _related = await asyncio.to_thread(_party_in_sci_index, *_lookup)
+            # The per-agent rewritten query often names the case more cleanly
+            # than the user's sentence; before answering "not found" (or
+            # "cited only") check that reading of the title too.
+            _alt = _case_name_lookup(query) if _present is False or _present == "cited" else None
+            if _alt and _alt != _lookup:
+                _alt_present, _alt_related = await asyncio.to_thread(_party_in_sci_index, *_alt)
+                if _GATE_RANK[_alt_present] > _GATE_RANK[_present]:
+                    log.info("Case-name lookup: rewritten query found the title",
+                             first=f"{_lookup[0][:40]} vs {_lookup[1][:40]}",
+                             rewritten=f"{_alt[0][:40]} vs {_alt[1][:40]}", verdict=str(_alt_present))
+                    _lookup, _present, _related = _alt, _alt_present, _alt_related
+            if _present is False or _present == "cited":
+                _lookup, _present, _related = await asyncio.to_thread(
+                    _recheck_absent_title, _lookup, _present, _related,
+                    " ".join(x for x in (state.get("original_query") or "", query) if x))
             if _present is False or _present == "cited":
                 _in_hc_index = await asyncio.to_thread(_sc_judgment_in_judgements_index, *_lookup)
             if _in_hc_index:
@@ -487,6 +917,11 @@ async def sci_judgment_node(state: LegalAgentState) -> dict:
             _sci_system_prompt = _sci_system_prompt + "\n\n" + _file_prefix
             log.info("SCI_Judgment: uploaded file context injected",
                      prefix_len=len(_file_prefix))
+        # Case sheet: the user's matter facts from earlier turns (core/case_sheet.py).
+        from core.case_sheet import conversation_context_block as _conv_block
+        _conv = _conv_block(state)
+        if _conv:
+            _sci_system_prompt = _sci_system_prompt + "\n\n" + _conv
         agent = create_react_agent(
             llm,
             tools,

@@ -71,6 +71,11 @@ class ChatHistoryResult:
     previous_artifact_kind: str = ""
     previous_artifact_content: str = ""
 
+    # Case sheet (core/case_sheet.py): the matter's facts, kept across every
+    # turn of the thread. `case_sheet_turn` is the last turn folded in.
+    case_sheet_json: str = ""
+    case_sheet_turn: int = 0
+
 
 # --- Rolling summary prompt ---
 
@@ -261,6 +266,14 @@ class _SqliteChatHistoryStore:
                 conn.execute("ALTER TABLE threads ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
                 conn.commit()
                 log.info("Migrated threads table: added user_id")
+
+            # Migration: case sheet (core/case_sheet.py), the facts of the
+            # thread's matter(s), and the last turn folded into it.
+            if "case_sheet_json" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN case_sheet_json TEXT NOT NULL DEFAULT ''")
+                conn.execute("ALTER TABLE threads ADD COLUMN case_sheet_turn INTEGER NOT NULL DEFAULT 0")
+                conn.commit()
+                log.info("Migrated threads table: added case_sheet_json, case_sheet_turn")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_threads_user ON threads(user_id)")
             conn.commit()
 
@@ -392,7 +405,8 @@ class _SqliteChatHistoryStore:
         conn = self._get_connection()
         try:
             thread_row = conn.execute(
-                "SELECT summary_text, total_turns FROM threads WHERE thread_id = ?",
+                "SELECT summary_text, total_turns, case_sheet_json, case_sheet_turn "
+                "FROM threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
 
@@ -464,9 +478,50 @@ class _SqliteChatHistoryStore:
                 previous_tasks_planned=prev_tasks_planned,
                 previous_artifact_kind=prev_artifact_kind,
                 previous_artifact_content=prev_artifact_content,
+                case_sheet_json=thread_row["case_sheet_json"] or "",
+                case_sheet_turn=thread_row["case_sheet_turn"] or 0,
             )
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------
+    # Case sheet (core/case_sheet.py)
+    # ------------------------------------------------------------------
+
+    def _load_case_sheet_sync(self, thread_id: str) -> tuple[str, int]:
+        self._ensure_schema()
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT case_sheet_json, case_sheet_turn FROM threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            return ((row["case_sheet_json"] or "", row["case_sheet_turn"] or 0) if row else ("", 0))
+        finally:
+            conn.close()
+
+    async def load_case_sheet(self, thread_id: str) -> tuple[str, int]:
+        """(sheet JSON, last turn folded in); ("", 0) when none."""
+        return await asyncio.to_thread(self._load_case_sheet_sync, thread_id)
+
+    def _save_case_sheet_sync(self, thread_id: str, sheet_json: str, turn: int) -> bool:
+        self._ensure_schema()
+        conn = self._get_connection()
+        try:
+            # Only move forward: an update for an older turn finishing late
+            # must not overwrite a newer sheet.
+            cur = conn.execute(
+                "UPDATE threads SET case_sheet_json = ?, case_sheet_turn = ? "
+                "WHERE thread_id = ? AND case_sheet_turn < ?",
+                (sheet_json, turn, thread_id, turn),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    async def save_case_sheet(self, thread_id: str, sheet_json: str, turn: int) -> bool:
+        return await asyncio.to_thread(self._save_case_sheet_sync, thread_id, sheet_json, turn)
 
     async def load_history(
         self,
@@ -1981,6 +2036,21 @@ class _PostgresChatHistoryStore:
                     conn.rollback()
                     log.warning("PG migration: threads.user_id failed",
                                 error=str(e)[:200])
+                # Migration: case sheet (core/case_sheet.py). Safe to re-run.
+                try:
+                    conn.execute(
+                        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS "
+                        "case_sheet_json TEXT NOT NULL DEFAULT ''"
+                    )
+                    conn.execute(
+                        "ALTER TABLE threads ADD COLUMN IF NOT EXISTS "
+                        "case_sheet_turn INTEGER NOT NULL DEFAULT 0"
+                    )
+                    conn.commit()
+                except Exception as e:
+                    conn.rollback()
+                    log.warning("PG migration: threads.case_sheet failed",
+                                error=str(e)[:200])
             # Migration: add ocr_status to thread_files if missing
             try:
                 conn.execute(
@@ -2045,7 +2115,8 @@ class _PostgresChatHistoryStore:
         with self._get_pool().connection() as conn:
             conn.row_factory = dict_row
             thread_row = conn.execute(
-                "SELECT summary_text, total_turns FROM threads WHERE thread_id = %s",
+                "SELECT summary_text, total_turns, case_sheet_json, case_sheet_turn "
+                "FROM threads WHERE thread_id = %s",
                 (thread_id,),
             ).fetchone()
 
@@ -2106,6 +2177,8 @@ class _PostgresChatHistoryStore:
             previous_tasks_planned=prev_tasks_planned,
             previous_artifact_kind=prev_artifact_kind,
             previous_artifact_content=prev_artifact_content,
+            case_sheet_json=thread_row.get("case_sheet_json") or "",
+            case_sheet_turn=thread_row.get("case_sheet_turn") or 0,
         )
 
     async def load_history(
@@ -2116,6 +2189,38 @@ class _PostgresChatHistoryStore:
         return await asyncio.to_thread(
             self._load_history_sync, thread_id, max_recent_turns
         )
+
+    # ------------------------------------------------------------------
+    # Case sheet (core/case_sheet.py) - mirrors the SQLite backend
+    # ------------------------------------------------------------------
+
+    def _load_case_sheet_sync(self, thread_id: str) -> tuple:
+        self._ensure_schema()
+        from psycopg.rows import dict_row
+        with self._get_pool().connection() as conn:
+            conn.row_factory = dict_row
+            row = conn.execute(
+                "SELECT case_sheet_json, case_sheet_turn FROM threads WHERE thread_id = %s",
+                (thread_id,),
+            ).fetchone()
+        return ((row.get("case_sheet_json") or "", row.get("case_sheet_turn") or 0) if row else ("", 0))
+
+    async def load_case_sheet(self, thread_id: str) -> tuple:
+        return await asyncio.to_thread(self._load_case_sheet_sync, thread_id)
+
+    def _save_case_sheet_sync(self, thread_id: str, sheet_json: str, turn: int) -> bool:
+        self._ensure_schema()
+        with self._get_pool().connection() as conn:
+            cur = conn.execute(
+                "UPDATE threads SET case_sheet_json = %s, case_sheet_turn = %s "
+                "WHERE thread_id = %s AND case_sheet_turn < %s",
+                (_pg_safe_str(sheet_json), turn, thread_id, turn),
+            )
+            conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def save_case_sheet(self, thread_id: str, sheet_json: str, turn: int) -> bool:
+        return await asyncio.to_thread(self._save_case_sheet_sync, thread_id, sheet_json, turn)
 
     # ------------------------------------------------------------------
     # Write operations

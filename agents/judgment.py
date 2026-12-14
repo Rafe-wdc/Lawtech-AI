@@ -698,6 +698,11 @@ async def judgment_node(state: LegalAgentState) -> dict:
     _file_prefix = _fmt_files(_FileContextData.from_state(state))
     if _file_prefix:
         _system_prompt = _system_prompt + "\n\n" + _file_prefix
+    # Case sheet: the user's matter facts from earlier turns (core/case_sheet.py).
+    from core.case_sheet import conversation_context_block as _conv_block
+    _conv = _conv_block(state)
+    if _conv:
+        _system_prompt = _system_prompt + "\n\n" + _conv
     log.info("Agent started", query=query[:100],
              using_agent_query="Judgment" in agent_queries,
              has_file_context=bool(_file_prefix))

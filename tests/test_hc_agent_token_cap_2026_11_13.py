@@ -101,6 +101,16 @@ def test_other_courts_are_not_rerouted():
 
 # ---------------------------------------------------------------- B: the cap
 
+@pytest.fixture
+def _no_pdf_link_check(monkeypatch):
+    """Links are kept as built; whether S3 serves them is tested in test_judgment_index."""
+    monkeypatch.setattr("core.judgment_index._reader_can_open", lambda url: True)
+    monkeypatch.setattr("tools.shared.storage_tools._s3_key_exists", lambda bucket, key: True)
+
+
+pytestmark = pytest.mark.usefixtures("_no_pdf_link_check")
+
+
 def _hit(content: str, **extra) -> dict:
     return {"content": content, "court_name": "bombay high court", "source": "x.pdf",
             "petitioner_names": ["A"], "respondent_names": ["B"], "score": 12.0, **extra}

@@ -13,8 +13,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from core.run_store import (
-    ActiveRunExists, LeaseLost, RunEvent, RunStore, SAFE_PRE_OUTPUT_TYPES, artifact_ref,
-    partial_text,
+    INTERRUPTED_MESSAGE, NO_WORKER_MESSAGE, ActiveRunExists, LeaseLost, RunEvent, RunStore,
+    SAFE_PRE_OUTPUT_TYPES, artifact_ref, partial_text,
 )
 
 
@@ -437,6 +437,83 @@ class TestSweepRecovery:
         clock.advance(90 * 86400)
         assert store.sweep().runs_deleted == 1
         assert store.get_run(c.run.run_id) is None
+
+
+class TestFailStranded:
+    """With no runner alive, the web tier ends a watched run nobody will
+    finish. Prod, 4-5 Dec 2026: a frozen runner left its runs 'running' and
+    the pages said "Thinking..." until closed."""
+
+    def test_expired_without_output_is_failed_not_requeued(self, store, clock):
+        c = _claimed(store)
+        rid = c.run.run_id
+        store.append_events(rid, c.lease_token, [{"type": "status", "message": "Reading"}])
+        clock.advance(61)
+        assert store.fail_stranded(rid) is True
+        run = store.get_run(rid)
+        assert run.status == "failed" and run.error == "interrupted"   # the sweep would requeue
+        evs = store.read_events(rid)
+        assert [e.type for e in evs][-2:] == ["error", "done"]
+        assert evs[-2].payload["data"] == INTERRUPTED_MESSAGE
+        assert store.get_outbox(rid)["payload"]["status"] == "failed"
+
+    def test_expired_with_output_keeps_the_text_shown(self, store, clock):
+        c = _claimed(store)
+        rid = c.run.run_id
+        store.append_events(rid, c.lease_token, [{"type": "token", "content": "Half "},
+                                                 {"type": "token", "content": "answer"}])
+        clock.advance(61)
+        assert store.fail_stranded(rid) is True
+        run = store.get_run(rid)
+        assert run.status == "failed" and run.response_text == "Half answer"
+
+    def test_saved_turn_is_repaired_to_done(self, store, clock):
+        c = _claimed(store)
+        rid = c.run.run_id
+        clock.advance(61)
+        assert store.fail_stranded(rid, lambda r: {"turn_number": 3, "ai_response": "Saved."}
+                                   if r == rid else None) is True
+        run = store.get_run(rid)
+        assert run.status == "done" and run.turn_number == 3 and run.response_text == "Saved."
+
+    def test_live_lease_is_left_alone(self, store, clock):
+        c = _claimed(store)
+        clock.advance(30)
+        assert store.fail_stranded(c.run.run_id) is False
+        assert store.get_run(c.run.run_id).status == "running"
+
+    def test_turn_lookup_error_leaves_the_run_for_the_next_check(self, store, clock):
+        c = _claimed(store)
+        clock.advance(61)
+
+        def boom(_):
+            raise RuntimeError("db down")
+        assert store.fail_stranded(c.run.run_id, boom) is False
+        assert store.get_run(c.run.run_id).status == "running"
+
+    def test_queued_past_the_grace_fails_with_no_worker(self, store, clock):
+        r = _new(store)
+        clock.advance(181)                            # RUN_STRANDED_QUEUED_S = 180
+        assert store.fail_stranded(r.run_id) is True
+        run = store.get_run(r.run_id)
+        assert run.status == "failed" and run.error == "no worker"
+        evs = store.read_events(r.run_id)
+        assert [e.type for e in evs] == ["error", "done"]
+        assert evs[0].payload["data"] == NO_WORKER_MESSAGE
+
+    def test_queued_within_the_grace_is_left_alone(self, store, clock):
+        r = _new(store)
+        clock.advance(60)
+        assert store.fail_stranded(r.run_id) is False
+        assert store.get_run(r.run_id).status == "queued"
+
+    def test_finished_or_unknown_runs_are_untouched(self, store, clock):
+        c = _claimed(store)
+        store.finalize(c.run.run_id, c.lease_token, status="done", response_text="a")
+        clock.advance(3600)
+        assert store.fail_stranded(c.run.run_id) is False
+        assert store.get_run(c.run.run_id).status == "done"
+        assert store.fail_stranded("no-such-run") is False
 
 
 class TestWorkersAndWatchers:

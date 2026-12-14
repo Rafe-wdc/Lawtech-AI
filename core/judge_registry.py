@@ -262,9 +262,16 @@ def _compatible(query: list[str], alias: list[str]) -> bool:
 # Signature blocks ("....................J." with the name below) never match,
 # nor do advocates' names that end in J ("SRI.E.S.SANEEJ"): without a comma the
 # J must stand apart.
+# Joint lines name two judges ("J.B.PARDIWALA & K.V.VISWANATHAN, JJ."); the line
+# may end "J. :-" or "J.,".
 _AUTHOR_LINE_RE = re.compile(
-    r"^[ \t]*([A-Z][A-Za-z.'\- ]{1,60}?)(?:[ \t]*,[ \t]*|[ \t]+)" + _JUDGE_SUFFIX + r"[ \t]*[.:]*[ \t]*$", re.M,
+    r"^[ \t]*([A-Z][A-Za-z.'\- ]{1,60}?(?:[ \t]*&[ \t]*[A-Z][A-Za-z.'\- ]{1,60}?)?)(?:[ \t]*,[ \t]*|[ \t]+)"
+    + _JUDGE_SUFFIX + r"[ \t]*[.:,;\-]*[ \t]*$", re.M,
 )
+# A name alone on a line ("VIKRAM NATH"), with no ", J.". Accepted only right after
+# the heading and only when it names a judge on the bench: a party's name looks the same.
+_BARE_NAME_RE = re.compile(r"^[ \t]*([A-Z][A-Za-z.'\- ]{2,60}?)[ \t]*[.:,]*[ \t]*$")
+BARE_NAME_LINES = 3
 # The JUDGMENT / ORDER heading the author line follows. Parties above it can
 # look like author lines ("NIKSON J.", "JOHNSON C.J." in Kerala cause titles).
 _HEADING_RE = re.compile(
@@ -274,11 +281,20 @@ _HEADING_RE = re.compile(
 AUTHOR_SCAN_CHARS = 12000
 
 
-def detect_author(text: str | None) -> str | None:
+def _names_bench_judge(line: str, bench) -> bool:
+    q = normalize_name(line).split()
+    if len(q) < 2:
+        return False
+    return any(_compatible(q, normalize_name(b).split()) for b in bench or ())
+
+
+def detect_author(text: str | None, bench=()) -> str | None:
     """Name on the judgment's first "<NAME>, J." line, as written; None if absent.
 
     Read from the JUDGMENT / ORDER heading on when there is one. Separate
     opinions repeat the pattern further down; the first is the lead author.
+    With `bench` (names of the judges who sat), a name alone on one of the
+    first lines after the heading counts too ("VIKRAM NATH").
     """
     if not text:
         return None
@@ -291,6 +307,12 @@ def detect_author(text: str | None) -> str | None:
         name = m.group(1).strip(" .")
         if len(normalize_name(name).replace(" ", "")) >= 3:
             return name
+    if heading and bench:
+        lines = [ln for ln in window.split("\n") if ln.strip()][:BARE_NAME_LINES]
+        for ln in lines:
+            m = _BARE_NAME_RE.match(ln)
+            if m and _names_bench_judge(m.group(1), bench):
+                return m.group(1).strip(" .")
     return None
 
 

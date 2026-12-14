@@ -8,6 +8,13 @@ from core import judgments_cited as jc
 from core.judgments_cited import CitedCase
 
 
+@pytest.fixture(autouse=True)
+def _no_pdf_link_check(monkeypatch):
+    """Links are kept as built; whether S3 serves them is tested in test_judgment_index."""
+    monkeypatch.setattr("core.judgment_index._reader_can_open", lambda url: True)
+    monkeypatch.setattr("tools.shared.storage_tools._s3_key_exists", lambda bucket, key: True)
+
+
 @pytest.mark.parametrize("citation, expected", [
     ("(2007) 11 SCC 243", ("sc", None)),
     ("2023 SCC OnLine SC 326", ("sc", None)),

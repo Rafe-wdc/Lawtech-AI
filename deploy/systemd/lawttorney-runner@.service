@@ -11,6 +11,11 @@ Description=Lawttorney background runner %i
 Documentation=file:///root/Lawtech-AI/DEPLOYMENT.md
 After=network-online.target postgresql.service
 Wants=network-online.target
+# Give up after 5 crash-restarts in 300 s. These belong in [Unit]: under
+# [Service] systemd ignored StartLimitIntervalSec ("Unknown key name", prod
+# journal 5 Dec 2026).
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -38,8 +43,18 @@ TimeoutStopSec=540
 # run left over and exits 0, and stays down.
 Restart=on-failure
 RestartSec=5
-StartLimitIntervalSec=300
-StartLimitBurst=5
+
+# Freeze guard (2026-12-05). The runner pings systemd from its event loop
+# every quarter of WatchdogSec (at most 30 s), also while draining and right
+# before loading the models. No ping for 300 s = frozen: systemd sends
+# SIGABRT (faulthandler prints every thread's stack to the journal), waits
+# up to TimeoutAbortSec, then restarts it; the sweeper recovers its runs.
+# On 4 Dec 2026 a frozen runner sat "active (running)" for 17 h.
+WatchdogSec=300
+NotifyAccess=main
+TimeoutAbortSec=60
+# No core files: a frozen runner can hold 5+ GB and the disk is 83% full.
+LimitCORE=0
 
 LimitNOFILE=16384
 
@@ -50,6 +65,11 @@ LimitNOFILE=16384
 # MemoryHigh the kernel reclaims and throttles; MemoryMax kills the runner,
 # systemd restarts it, and the sweeper recovers its runs. Raise both only
 # when the box has the memory (e.g. after GUNICORN_WORKERS 4 -> 3).
+# Throttling is not a kill: on 4 Dec 2026 the runner grew 0.7 -> 5.4 GB over
+# ~640 answers and stalled at MemoryHigh (97% of its time waiting for
+# memory) without ever reaching MemoryMax. It now replaces itself with a
+# fresh process above RUNNER_RECYCLE_MB (3072) of private memory, well
+# below MemoryHigh; the watchdog above catches anything else.
 MemoryHigh=4500M
 MemoryMax=5500M
 

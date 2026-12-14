@@ -7,6 +7,8 @@ Hit shapes copy real documents from supreme_court_judgement and judgements.
 
 from __future__ import annotations
 
+from collections import Counter
+
 from core.judge_registry import parse_registry
 from tools.shared import judge_tools as jt
 
@@ -29,6 +31,11 @@ class _FakeES:
                    "_score": self.scores.get(d["_id"], 1.0)}
             if "highlight" in body:
                 hit["highlight"] = d.get("highlight", {})
+            for name, spec in (body.get("script_fields") or {}).items():
+                # what core.judge_record_quality.head_script returns: [head, trimmed length]
+                p = spec["script"]["params"]
+                text = d["_source"].get(p["f"]) or ""
+                hit.setdefault("fields", {})[name] = [text[: p["n"]], len(text.strip())]
             page.append(hit)
         return {"hits": {"hits": page}}
 
@@ -57,16 +64,21 @@ def _sc(i, text, judgment_by="HON'BLE MR. JUSTICE VIKRAM NATH",
         "pdf_links": [{"label": "PDF", "url": f"https://x/{i}.pdf"}], "full_text": text}}
 
 
-def _hc(i, bench=("DEVAN RAMACHANDRAN",), text="Disposed of.", case="WP 1/2018", date="2018-10-03", pet="K.SASIKALA"):
+DISPOSED = "The writ petition is disposed of with the above directions. No order as to costs."
+
+
+def _hc(i, bench=("DEVAN RAMACHANDRAN",), text=DISPOSED, case="WP 1/2018", date="2018-10-03", pet="K.SASIKALA",
+        court="kerala high court"):
     return {"_id": f"h{i:04d}", "_source": {
         "petitioner_names": [pet], "respondent_names": ["STATE OF KERALA"], _jx.CASE_NO_FIELD: case,
-        "judgment_date": date, "bench_judge_names": list(bench), "court_name": "kerala high court",
+        "judgment_date": date, "bench_judge_names": list(bench), "court_name": court,
         "source": f"kerala/{i}.pdf", _jx.TEXT_FIELD: text}}
 
 
-WROTE = "J U D G M E N T \nVIKRAM NATH, J.\n1. Leave granted."
-MEHTA_WROTE = "J U D G M E N T \nMehta, J.\n1. Leave granted."
-ORDER = "ORDER\n\nHeard learned counsel. Dismissed."
+# real judgments are longer than the 50 characters below which a record counts as empty
+WROTE = "J U D G M E N T \nVIKRAM NATH, J.\n1. Leave granted.\n2. The appeal is allowed."
+MEHTA_WROTE = "J U D G M E N T \nMehta, J.\n1. Leave granted.\n2. The appeal is allowed."
+ORDER = "ORDER\n\nHeard learned counsel for the parties. The special leave petition is dismissed."
 
 
 def test_bench_role_pages_through_everything(monkeypatch):
@@ -140,8 +152,10 @@ def test_hc_sole_bench_wins_over_a_misleading_text():
 def test_hc_division_bench_author_needs_the_text():
     two = ("P.R. RAMACHANDRA MENON", "DEVAN RAMACHANDRAN")
     es = _FakeES({HC: [
-        _hc(1, bench=two, text="JUDGMENT\nDEVAN RAMACHANDRAN, J.\nThe appeal", case="WA 1"),
-        _hc(2, bench=two, text="JUDGMENT\nP.R. RAMACHANDRA MENON, J.\nThe appeal", case="WA 2"),
+        _hc(1, bench=two, text="JUDGMENT\nDEVAN RAMACHANDRAN, J.\nThe appeal is allowed; the order is set aside.",
+            case="WA 1"),
+        _hc(2, bench=two, text="JUDGMENT\nP.R. RAMACHANDRA MENON, J.\nThe appeal is allowed; the order is set aside.",
+            case="WA 2"),
     ]})
     got = jt.fetch_judge_judgments(DEVAN, role="author", es=es)
     assert [j.db_id for j in got] == ["h0001"]
@@ -185,3 +199,82 @@ def test_search_is_scoped_to_the_judge_and_returns_highlights():
     assert q["must"] == [{"match": {"full_text": "bail custody"}}]
     assert q["filter"][0]["bool"]["should"][0] == {"match_phrase": {"bench": "VIKRAM NATH"}}
     assert "full_text" not in es.bodies[0][1]["_source"]
+
+
+# ---------------------------------------------------------------------------
+# Records that are not a usable judgment (core/judge_record_quality.py)
+# ---------------------------------------------------------------------------
+
+OKA = parse_registry({"judges": [
+    {"judge_id": "sc-abhay-s-oka", "name": "Abhay S. Oka", "courts": ["High Court of Bombay"],
+     "status": "retired", "aliases": [],
+     "sources": [{"index": "judgments", "bench_values": ["ABHAY S. OKA"], "court_names": ["bombay high court"]}]},
+]}).get("sc-abhay-s-oka")
+# texts from the judgements_v2 records named in the data-issues note of 4 Dec 2026
+NOT_FOUND = ("Not Found\n\nThe requested URL /cnrorders/newos_spl/orders/\n"
+             "HCBM060000582011_2_2011-08-26.pdf was not found on this\nserver.")          # -6WyLpoBqVrsXlsY6vkL
+TELANGANA = ("HIGH COURT FOR THE STATE OF TELANGANA : HYDERABAD \n\nMAIN CASE No:Crl.P.No.13309 of 2024 \n\n"
+             "PROCEEDING SHEET \n\n 27.01.2025 SKS,J \nI.A.No.3 of 2024 \n List on 29/01/20205.")   # nNn2LpoBqVrsXlsYMmqb
+BOMBAY_ORDER = ("IN THE HIGH COURT OF JUDICATURE AT BOMBAY\nCRIMINAL APPELLATE JURISDICTION\n"
+                "CRIMINAL BAIL APPLICATION NO. 3072 OF 2026\nCORAM : ABHAY S. OKA, J.\n1. Heard. Bail granted.")
+
+
+def _bombay(i, text, case=None):
+    return _hc(i, bench=("ABHAY S. OKA",), text=text, case=case or f"BA/{i}/2026", court="bombay high court")
+
+
+def test_fetch_skips_unusable_records_and_counts_them_by_reason():
+    docs = [_bombay(1, BOMBAY_ORDER), _bombay(2, ""), _bombay(3, "   \n "), _bombay(4, NOT_FOUND),
+            _bombay(5, TELANGANA), _bombay(6, BOMBAY_ORDER)]
+    es = _FakeES({HC: docs})
+    skipped = Counter()
+    got = jt.fetch_judge_judgments(OKA, es=es, skipped=skipped)
+    assert [j.db_id for j in got] == ["h0001", "h0006"]
+    assert skipped == Counter({"empty_text": 2, "error_page": 1, "other_high_court": 1})
+    # without the text: the check reads the head script field, and the text is not fetched
+    body = es.bodies[0][1]
+    assert _jx.TEXT_FIELD not in body["_source"] and "record_head" in body["script_fields"]
+    assert all(j.text is None for j in got)
+
+
+def test_fetch_with_text_checks_the_text_itself():
+    es = _FakeES({HC: [_bombay(1, BOMBAY_ORDER), _bombay(2, NOT_FOUND), _bombay(3, TELANGANA)]})
+    skipped = Counter()
+    got = jt.fetch_judge_judgments(OKA, include_text=True, es=es, skipped=skipped)
+    assert [j.db_id for j in got] == ["h0001"] and got[0].text == BOMBAY_ORDER
+    assert skipped == Counter({"error_page": 1, "other_high_court": 1})
+    assert "script_fields" not in es.bodies[0][1]
+
+
+def test_a_bad_copy_never_hides_a_good_copy_of_the_same_judgment():
+    # same court, case number, date and party: the empty copy sorts first and is skipped,
+    # so the good copy is not dropped as its duplicate
+    es = _FakeES({HC: [_bombay(1, "", case="BA/7/2026"), _bombay(2, BOMBAY_ORDER, case="BA/7/2026")]})
+    skipped = Counter()
+    assert [j.db_id for j in jt.fetch_judge_judgments(OKA, es=es, skipped=skipped)] == ["h0002"]
+    assert skipped == Counter({"empty_text": 1})
+
+
+def test_other_court_check_applies_only_where_the_court_is_known():
+    # a Kerala record that names another High Court is not judged (no places listed for Kerala)
+    es = _FakeES({HC: [_hc(1, text=TELANGANA), _hc(2, text="")]})
+    skipped = Counter()
+    assert [j.db_id for j in jt.fetch_judge_judgments(DEVAN, es=es, skipped=skipped)] == ["h0001"]
+    assert skipped == Counter({"empty_text": 1})
+
+
+def test_supreme_court_records_with_no_text_are_skipped():
+    es = _FakeES({SC: [_sc(1, WROTE), _sc(2, ""), _sc(3, NOT_FOUND)]})
+    skipped = Counter()
+    assert [j.db_id for j in jt.fetch_judge_judgments(NATH, es=es, skipped=skipped)] == ["00001"]
+    assert skipped == Counter({"empty_text": 1, "error_page": 1})
+
+
+def test_search_leaves_out_unusable_records():
+    es = _FakeES({HC: [_bombay(1, BOMBAY_ORDER), _bombay(2, TELANGANA), _bombay(3, "")]},
+                 scores={"h0002": 9.0, "h0003": 8.0, "h0001": 1.0})
+    skipped = Counter()
+    got = jt.search_judge_judgments(OKA, "bail", es=es, skipped=skipped)
+    assert [j.db_id for j in got] == ["h0001"]
+    assert skipped == Counter({"other_high_court": 1, "empty_text": 1})
+    assert "record_head" in es.bodies[0][1]["script_fields"]

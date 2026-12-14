@@ -18,7 +18,7 @@ TaskType = Literal[
     "Drafting", "Judgment", "Legislation", "Constitution",
     "Scenario", "Maxim", "Newacts", "Legal_Concepts",
     "SCI_Judgment", "GST_Judgment", "Tribunal_Judgment", "Document",
-    "Non_legal", "Other",
+    "Non_legal", "Other", "Conversation",
 ]
 
 
@@ -219,6 +219,18 @@ class LegalAgentState(MessagesState):
                                     # "yes") with no new ask - set by the
                                     # memory node, read by the planner and
                                     # the Non_legal agent. See core.followup.
+
+    # Case sheet (core/case_sheet.py), set by the memory node on follow-up
+    # turns. `case_sheet` is the thread's sheet dict (facts of the matter(s),
+    # judgments cited, drafts delivered). `followup_kind` is the rewriter's
+    # label for this turn: recall | legal | judgment | draft | draft_edit |
+    # document | new_matter | chat, or "" when not classified. `recall`
+    # routes to the Conversation agent; `new_matter` keeps the sheet out of
+    # the agents' prompts. `followup_matter` is the sheet matter id the turn
+    # is about ("" when unknown).
+    case_sheet: NotRequired[Any]
+    followup_kind: NotRequired[str]
+    followup_matter: NotRequired[str]
 
     # Agent results — uses custom merge so parallel agents don't overwrite each other
     agent_results: Annotated[dict[str, AgentResult], _merge_agent_results]

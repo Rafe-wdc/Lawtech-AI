@@ -26,15 +26,29 @@ next sweep recovers them.
 
 With BACKGROUND_RUNS off the process drains: it finishes any run still
 queued or running, then exits 0 (systemd Restart=on-failure leaves it down).
+
+Memory recycle (2026-12-05): the process's memory grows with every answer.
+Above RUNNER_RECYCLE_MB of private memory it drains as on SIGTERM, then
+replaces itself with a fresh process (os.execv: same PID, so systemd, or the
+plain nohup start on the dev box, keeps tracking it). On prod, 4 Dec 2026, it
+instead reached the unit's MemoryHigh, was throttled rather than killed, and
+froze for 17 h with its runs stuck.
+
+systemd watchdog: under WatchdogSec the event loop pings systemd every
+quarter of it (at most every 30 s), also while draining. A frozen loop stops
+pinging; systemd aborts the process (faulthandler prints every thread's
+stack to the journal) and restarts it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import faulthandler
 import json
 import os
 import signal
 import socket
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -49,6 +63,62 @@ Executor = Callable[[Claim], AsyncIterator[str]]
 
 CRASH_MESSAGE = "Something went wrong while preparing the answer. Please try again."
 NO_ANSWER_MESSAGE = "No answer was produced. Please try again."
+
+
+def process_memory_bytes() -> int | None:
+    """This process's private resident memory: RssAnon on Linux, the part
+    that only a fresh process gives back. Not the cgroup's memory.current,
+    which also counts page cache that outlives an exec and would make a
+    fresh runner restart again. Elsewhere (Windows, tests) the plain RSS."""
+    try:
+        with open("/proc/self/status", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import psutil
+        return int(psutil.Process().memory_info().rss)
+    except Exception:
+        return None
+
+
+def watchdog_interval_s() -> float:
+    """How often to ping systemd's watchdog: a quarter of WatchdogSec, at
+    most 30 s. 0 when this process is not under a watchdog."""
+    usec = os.environ.get("WATCHDOG_USEC", "")
+    pid = os.environ.get("WATCHDOG_PID", "")
+    if not usec.isdigit() or int(usec) <= 0 or not os.environ.get("NOTIFY_SOCKET"):
+        return 0.0
+    if pid and pid != str(os.getpid()):
+        return 0.0
+    return max(1.0, min(30.0, int(usec) / 1e6 / 4))
+
+
+_notify_failed_logged = False
+
+
+def sd_notify(message: bytes) -> bool:
+    """Send one sd_notify datagram (e.g. b"WATCHDOG=1") to systemd. False
+    when not under systemd or the send fails (logged once)."""
+    global _notify_failed_logged
+    addr = os.environ.get("NOTIFY_SOCKET", "")
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if not addr or af_unix is None:
+        return False
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]                  # abstract socket
+    try:
+        with socket.socket(af_unix, socket.SOCK_DGRAM) as s:
+            s.connect(addr)
+            s.sendall(message)
+        return True
+    except OSError as e:
+        if not _notify_failed_logged:
+            _notify_failed_logged = True
+            log.warning("systemd notify failed", error=str(e)[:160])
+        return False
 
 
 def parse_sse(chunk: str) -> list[dict]:
@@ -252,6 +322,12 @@ class RunWorker:
         worker_id: str | None = None,
         staging_root: str | None = None,
         staging_max_age_s: float = 3600.0,
+        memory_reader: Callable[[], int | None] | None = None,
+        recycle_bytes: int = 0,
+        recycle_min_uptime_s: float = 600.0,
+        memory_check_every_s: float = 30.0,
+        watchdog: Callable[[], object] | None = None,
+        watchdog_every_s: float = 0.0,
     ):
         self.store = store
         self.executor = executor
@@ -270,6 +346,14 @@ class RunWorker:
         self.exit_when_idle = exit_when_idle
         self.staging_root = staging_root
         self.staging_max_age_s = staging_max_age_s
+        self.memory_reader = memory_reader
+        self.recycle_bytes = max(0, int(recycle_bytes))
+        self.recycle_min_uptime_s = recycle_min_uptime_s
+        self.memory_check_every_s = memory_check_every_s
+        self.watchdog = watchdog
+        self.watchdog_every_s = watchdog_every_s
+        self.recycle_requested = False        # main() replaces the process after the drain
+        self._started_at = time.monotonic()
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
         self._slots = asyncio.Semaphore(self.concurrency)
         self._runs: dict[str, _RunState] = {}
@@ -311,6 +395,13 @@ class RunWorker:
         if self.outbox_dispatcher is not None:
             loops.append(asyncio.create_task(self._every(self.outbox_every_s, self.outbox_dispatcher),
                                              name="outbox"))
+        if self.recycle_bytes and self.memory_reader is not None:
+            loops.append(asyncio.create_task(self._every(self.memory_check_every_s, self._memory_check),
+                                             name="memory"))
+        if self.watchdog is not None and self.watchdog_every_s > 0:
+            # Runs until the drain ends: a long drain is not a freeze.
+            loops.append(asyncio.create_task(self._every(self.watchdog_every_s, self._watchdog_ping),
+                                             name="watchdog"))
         try:
             await self._liveness()
             await self._claim_loop()
@@ -425,6 +516,24 @@ class RunWorker:
         if removed:
             log.info("Staging cleanup", removed=removed)
         return removed
+
+    async def _memory_check(self) -> None:
+        if self._stopping.is_set():
+            return
+        used = await asyncio.to_thread(self.memory_reader)
+        if used is None or used < self.recycle_bytes:
+            return
+        if time.monotonic() - self._started_at < self.recycle_min_uptime_s or not self.finished:
+            return                      # a fresh process over the limit: do not loop
+        log.warning("Runner memory above the recycle limit; finishing in-flight runs, then "
+                    "restarting with a fresh process", worker=self.worker_id,
+                    memory_mb=used // 2**20, limit_mb=self.recycle_bytes // 2**20,
+                    answered=len(self.finished), in_flight=len(self._runs))
+        self.recycle_requested = True
+        self.request_stop()
+
+    async def _watchdog_ping(self) -> None:
+        self.watchdog()
 
     async def _liveness(self) -> None:
         if self._stopping.is_set():
@@ -575,10 +684,15 @@ def _install_signals(loop: asyncio.AbstractEventLoop, worker: RunWorker) -> None
             signal.signal(sig, on_signal)
 
 
-async def _amain() -> None:
+async def _amain() -> bool:
+    """Run the runner; True when it drained to replace itself (recycle)."""
     from core import settings as S
     from core.chat_store import chat_store
     from core.run_store import get_run_store
+
+    wd_every = watchdog_interval_s()
+    if wd_every:
+        sd_notify(b"WATCHDOG=1")        # the model load below can take a while
 
     store = get_run_store()
     store.ensure_schema()
@@ -588,10 +702,12 @@ async def _amain() -> None:
         if counts["queued"] == 0 and counts["running"] == 0:
             log.info("BACKGROUND_RUNS off and no run left to finish; exiting")
             store.close()
-            return
+            return False
 
     from core.run_executor import PipelineExecutor
     executor = await PipelineExecutor.create(warm_up=S.RUNNER_WARMUP)
+    if wd_every:
+        sd_notify(b"WATCHDOG=1")        # models loaded
 
     from core.run_outbox import OutboxDispatcher
     dispatcher = OutboxDispatcher(store)
@@ -607,7 +723,15 @@ async def _amain() -> None:
         on_run_finished=executor.cleanup,
         exit_when_idle=not S.BACKGROUND_RUNS,
         staging_root=S.RUN_STAGING_ROOT,
+        memory_reader=process_memory_bytes,
+        recycle_bytes=S.RUNNER_RECYCLE_MB * 2**20 if S.BACKGROUND_RUNS else 0,
+        recycle_min_uptime_s=S.RUNNER_RECYCLE_MIN_UPTIME_S,
+        watchdog=(lambda: sd_notify(b"WATCHDOG=1")) if wd_every else None,
+        watchdog_every_s=wd_every,
     )
+    log.info("Runner limits", generation=os.environ.get("RUNNER_GENERATION", "1"),
+             recycle_mb=S.RUNNER_RECYCLE_MB, watchdog_every_s=wd_every,
+             memory_mb=(process_memory_bytes() or 0) // 2**20)
     _install_signals(asyncio.get_running_loop(), worker)
 
     from core.run_bus import listen_for_queued
@@ -619,14 +743,39 @@ async def _amain() -> None:
         await asyncio.gather(listener, return_exceptions=True)
         await executor.close()
         store.close()
+    return worker.recycle_requested
+
+
+def _replace_process() -> None:
+    """Start over as a fresh process with the same command line, PID and
+    environment. Called after a recycle drain, with nothing in flight and the
+    store closed. If exec fails, exit non-zero so systemd restarts us."""
+    gen = int(os.environ.get("RUNNER_GENERATION", "1") or 1) + 1
+    os.environ["RUNNER_GENERATION"] = str(gen)
+    argv = list(getattr(sys, "orig_argv", None) or [sys.executable, "-m", "workers.run_worker"])
+    log.info("Runner replacing itself with a fresh process", generation=gen)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    try:
+        os.execv(sys.executable, argv)
+    except OSError as e:
+        log.error("Runner could not replace itself; exiting so systemd restarts it",
+                  error=str(e)[:200])
+        sys.exit(75)
 
 
 def main() -> None:
-    import sys
+    # On a systemd watchdog abort (SIGABRT), print every thread's stack to
+    # the journal: that shows where a frozen runner was stuck.
+    faulthandler.enable(all_threads=True)
     # psycopg's async mode (LISTEN for queued runs) cannot use Windows'
     # default ProactorEventLoop; Linux keeps the default loop.
     factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
-    asyncio.run(_amain(), loop_factory=factory)
+    if asyncio.run(_amain(), loop_factory=factory):
+        _replace_process()
 
 
 if __name__ == "__main__":

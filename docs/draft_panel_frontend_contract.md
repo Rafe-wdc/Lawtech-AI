@@ -55,7 +55,7 @@ from the same blocks.
   "title": "Bail Application under Section 483 BNSS",
   "doc_type": "bail_application_regular",
   "language": "en",
-  "page": {"size": "A4", "margins_cm": {"top": 2.5, "bottom": 2.5, "left": 4.0, "right": 2.5},
+  "page": {"size": "A4", "margins_cm": {"top": 2.5, "bottom": 2.5, "left": 5.08, "right": 2.29},
            "font": "Times New Roman", "font_size_pt": 14, "line_spacing": 1.5},
   "sections": [
     {"id": "s1", "heading": "Cause title", "blocks": [ ... ]}
@@ -105,6 +105,10 @@ interpreted:
 | `__x__` | underline |
 | `[[x]]` | a blank the advocate must fill. Show it highlighted, e.g. yellow background, as `[x]` |
 | `\n` | line break inside the block |
+
+A blank can sit inside bold, italic or underline, e.g. a party name in bold:
+`**[[Name of First Partner]]**`. Show it highlighted as `[Name of First Partner]`
+and in bold.
 
 Everything else is literal text. Escape HTML; never render the string as HTML.
 
@@ -232,15 +236,16 @@ POST /pyapi/artifact/{artifact_id}/restore   {"version": 2}   → the restored a
 POST /pyapi/export   {"artifact_id": "art_7f3c2a9e", "format": "docx"}             → latest version
 POST /pyapi/export   {"artifact_id": "art_7f3c2a9e", "version": 3, "format": "docx"}
 POST /pyapi/export   {"artifact": { ...an artifact... }, "format": "docx"}          → without storing it
+POST /pyapi/export   {"artifact_id": "art_7f3c2a9e", "format": "pdf"}              → the same draft as PDF
 ```
 
 The Word file is built from the same blocks: real centring, right-aligned
 party labels on a right tab stop, hanging paragraph numbers (typed, never a
 Word auto-list, so they do not renumber when the advocate edits), highlighted
-blanks and the page margins above. `"format": "pdf"` currently goes through
-the Markdown renderer and loses the alignment; a block-based PDF is a later
-step. An invalid artifact returns `400`. The existing `raw_text` /
-`thread_id` export keeps working unchanged.
+blanks and the page margins above. The PDF is that Word file converted on the
+server, so the two look the same; it takes a few seconds longer than Word.
+Offer both buttons ("Word", "PDF"). An invalid artifact returns `400`. The
+existing `raw_text` / `thread_id` export keeps working unchanged.
 
 ## 9. Panel behaviour (suggested)
 

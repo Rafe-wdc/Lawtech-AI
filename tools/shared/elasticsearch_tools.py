@@ -449,8 +449,49 @@ def search_legislation_by_topic(
 
 # --- Legislation Multi-Section Search ---
 
+def named_act_files(names: list[str] | None) -> list[str]:
+    """The index files holding the first act in `names` that resolves by name.
+
+    Uses core.statute_retrieval.resolve_act, the resolver drafting uses: a
+    file qualifies only when its significant words are the asked name's (or
+    the asked name plus one qualifying word), and a different year rules it
+    out. Returns every equally good file, fullest copy first: duplicate
+    copies of the act, and, when the name carried no year, the same name in
+    another jurisdiction (the central Transfer of Property Act, 1882 and the
+    Jammu and Kashmir one of 1977). [] when no name resolves, so callers keep
+    their own ranking.
+
+    Before 2026-11-30 the act was picked by content score or chunk count
+    among files sharing any word with the name: "Maharashtra Rent Control
+    Act" was answered from the Gangtok Rent Control Eviction Act, "Delhi Rent
+    Control Act" from the Goa, Daman and Diu Act, "Kerala Panchayat Raj Act"
+    from the Uttarakhand one (lawyer test report: provisions from other
+    States).
+    """
+    if not names:
+        return []
+    try:
+        from core.statute_retrieval import resolve_act
+    except Exception as e:  # pragma: no cover - import guard
+        log.warning("Act resolver unavailable", error=str(e)[:120])
+        return []
+    for name in names:
+        name = str(name or "").strip()
+        if not name:
+            continue
+        try:
+            resolved = resolve_act(name)
+        except Exception as e:
+            log.warning("Named act resolution failed", act=name[:80], error=str(e)[:120])
+            continue
+        if resolved:
+            return [resolved.source, *resolved.alternates]
+    return []
+
+
 def _search_legislation_multi_section(
     query: str, section_numbers: list[str], act_name: str = "",
+    named_acts: list[str] | None = None,
 ) -> dict:
     """Internal: search for multiple specific sections of an act.
 
@@ -482,7 +523,37 @@ def _search_legislation_multi_section(
     # "Gas Companies Act").
     best_source = None
 
-    if clean_act:
+    # The file the act's name identifies comes first: the acts the intent
+    # extractor named (clean names), then the parser's act name, which can
+    # carry the end of the question ("transfer of property act provide").
+    # When several files match equally (copies, or the same name in another
+    # jurisdiction and no year given), the one whose text best matches the
+    # question wins.
+    named_files = named_act_files([*(named_acts or []), clean_act])
+    if len(named_files) == 1:
+        best_source = named_files[0]
+    elif named_files:
+        best_source = named_files[0]
+        try:
+            pick = _es_search(index=index, body={
+                "size": 30,
+                "query": {"bool": {
+                    "must": [{"match": {"page_content": f"section {section_numbers[0]} {clean_act}"}}],
+                    "filter": [{"terms": {"source.keyword": named_files}}],
+                }},
+            })
+            scores: Counter = Counter()
+            for h in pick["hits"]["hits"]:
+                scores[h["_source"]["source"]] += h["_score"]
+            if scores:
+                best_source = max(named_files, key=lambda s: (scores.get(s, 0.0), -named_files.index(s)))
+        except Exception as e:
+            log.warning("Named act tie-break failed", error=str(e)[:120])
+    if best_source:
+        log.info("Multi-section act resolved by name", act=clean_act[:80],
+                 source=best_source[-90:], candidates=len(named_files))
+
+    if clean_act and not best_source:
         try:
             source_discovery = _es_search(index=index, body={
                 "size": 0,

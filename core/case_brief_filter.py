@@ -62,7 +62,23 @@ _RE_STATUTE = re.compile(r"\b(section|sec\.?|s\.)\s*\d+[A-Za-z]{0,2}(?:\s*\(\d+\
 # advocate alone. Narrow on purpose: "notice" and "court" alone are not filing.
 _RE_FILING = re.compile(r"\b(file|filing|filed|complaint|appeal|petition|application|limitation|deadline|condonation|"
                         r"within \d+ (days?|months?)|hearing|summons|vakalatnama|affidavit)\b", re.I)
-_RE_SENT = re.compile(r"[^.!?]+[.!?]+(?:\s|$)|[^.!?]+$")
+# Sentence ends: punctuation (optionally closed by a quote or bracket), then
+# space, then a capital or an opening quote/parenthesis. A dot inside
+# "No. 000014", "03.08.2026", "Rs. 5,000" or "p.1" is never followed by that,
+# so it is not an end, and a "[D2 p.1]" cite after a closing quote stays with
+# its sentence. The 14 Dec 2026 live run showed why this matters: the old
+# pattern skipped any stretch it could not match, and a seven-sentence
+# summary of a cheque file came out as "Cheque No. 2026 for Rs. 1]. 2]. D. 2]."
+_RE_SENT_END = re.compile(r"""[.!?]+["'’”)\]]*\s+(?=["'‘“(]?[A-Z])""")
+# Words that end in a dot without ending the sentence (Indian legal usage).
+_ABBREV = frozenset({
+    "no", "nos", "rs", "sh", "shri", "smt", "kum", "km", "dr", "mr", "mrs", "ms", "m/s", "v", "vs",
+    "p", "pp", "para", "paras", "sec", "secs", "s", "ss", "art", "cl", "o", "r", "ltd", "pvt",
+    "co", "corp", "inc", "ors", "anr", "st", "jr", "sr", "hon'ble", "honble", "ld", "adv", "advt",
+    "govt", "dept", "e.g", "i.e", "viz", "approx", "w.e.f", "u/s", "r/w", "dt", "dtd", "ref",
+    "vol", "ch", "regd", "a.d", "j", "jj", "cr", "crl", "c.c", "ex", "exh", "mob", "tel", "fig",
+})
+_RE_LAST_WORD = re.compile(r"([A-Za-z][A-Za-z.'/]*)$")
 _INSUFFICIENT = re.compile(r"insufficient|funds? insufficient|exceeds arrangement|not sufficient", re.I)
 
 
@@ -71,8 +87,33 @@ def _key(kind: str, text: str) -> str:
     return hashlib.sha1(f"{kind}|{norm}".encode("utf-8")).hexdigest()[:16]
 
 
+def split_sentences(text: str) -> list[str]:
+    """Sentences of ``text``. Lossless: joined with single spaces they hold every
+    word of the input in order. An abbreviation or a single initial before the
+    dot ("Sh. Ram", "R. K. Verma") does not end a sentence."""
+    t = (text or "").strip()
+    if not t:
+        return []
+    out: list[str] = []
+    start = 0
+    for m in _RE_SENT_END.finditer(t):
+        before = t[start:m.start()]
+        w = _RE_LAST_WORD.search(before)
+        word = w.group(1).lower().rstrip(".") if w else ""
+        if word in _ABBREV or (len(word) == 1 and word.isalpha()):
+            continue
+        piece = t[start:m.end()].strip()
+        if piece:
+            out.append(piece)
+        start = m.end()
+    tail = t[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
 def _sentences(text: str) -> int:
-    return len([m for m in _RE_SENT.findall(text or "") if m.strip()])
+    return len(split_sentences(text))
 
 
 class _Ctx:
@@ -242,7 +283,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
 
     # ---- executive summary (6-8 sentences, noted)
     summary_sentences = []
-    for s in [m.strip() for m in _RE_SENT.findall(draft.executive_summary or "") if m.strip()]:
+    for s in split_sentences(draft.executive_summary or ""):
         t, _ = cx.screen(s, "executive_summary")
         if t:
             summary_sentences.append(t)

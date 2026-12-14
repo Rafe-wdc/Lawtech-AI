@@ -351,6 +351,29 @@ def test_summary_length_is_noted_not_rewritten(filtered):
     assert _rules(short, "summary_length")
 
 
+def test_summary_keeps_every_word_when_sentences_carry_abbreviations_dates_and_cites():
+    # The 14 Dec 2026 live run: the old splitter skipped any stretch it could not
+    # match, so "No. 000014", "03.08.2026", "A.D." and "[D1 p.1]" lost whole sentences.
+    from core.case_brief_filter import split_sentences
+    text = ("Sh. R. K. Verma issued Cheque No. 000014 dated 03.08.2026 for Rs. 5,00,000/- [D1 p.1, D2 p.1]. "
+            "It was returned by memo dated 16.04.2026 with \"Funds Insufficient.\" [D2 p.1] "
+            "Then the notice went by Regd. A.D. post to M/s. Mehta Builders on 10.05.2026 [D3 p.1]. "
+            "Was it served? The tracking report shows the item was taken out for delivery [D3 p.2]. "
+            "The complaint u/s 138 r/w Sec. 142 is to be drafted. The ledger is not in the file. "
+            "The client says the debt is Rs. 5 lakh.")
+    parts = split_sentences(text)
+    assert " ".join(parts) == text and len(parts) == 7          # the quoted end + cite stays one sentence
+    assert parts[0].endswith("[D1 p.1, D2 p.1].") and parts[2] == "Was it served?"
+    assert parts[1].startswith("It was returned") and "[D2 p.1] Then the notice" in parts[1]
+    assert split_sentences("") == [] and split_sentences("No end here") == ["No end here"]
+    rules, pb = load_rules(), load_playbook("cheque_dishonour_ni138")
+    out = apply_filter(_draft(executive_summary=text), pack=_pack(THREE_DOCS, THREE_SIDECARS), rules=rules,
+                       playbook=pb, today=TODAY)
+    es = _section(out, "executive_summary")
+    assert "Cheque No. 000014 dated 03.08.2026 for Rs. 5,00,000/-" in es["text"]
+    assert "Regd. A.D. post to M/s. Mehta Builders" in es["text"] and es["sentence_count"] == 7
+
+
 def test_snapshot_is_capped_at_five_lines_and_notes_unread_pages():
     rules, pb = load_rules(), load_playbook("cheque_dishonour_ni138")
     long_pages = [f"Page {i} " + "x" * 5000 for i in range(1, 11)]
@@ -391,6 +414,27 @@ def test_generate_brief_maps_model_errors_to_job_errors():
     with pytest.raises(BriefJobError) as ei:
         generate_brief({"matter_type": "cheque_dishonour_ni138"}, pack, today=TODAY, llm=flaky)
     assert ei.value.code == "model_unavailable" and not ei.value.permanent
+
+
+def test_an_over_long_quote_or_page_zero_is_repaired_not_a_failed_brief():
+    # 14 Dec 2026 live runs: Google does not enforce maxLength, and two of three
+    # briefs on one cheque file were discarded for one 250-400 character quote.
+    import json
+    from core.case_brief_llm import BriefParseError, _parse
+    from core.case_brief_schema import QUOTE_MAX
+    long_quote = "Item Returned to Sender 17/11/2026 14:24:51 Umarsia BO Refused " * 8
+    data = _draft().model_dump()
+    data["chronology"] = [{"date": "2026-11-17", "event": "Notice returned refused",
+                           "cites": [{"doc": "D2", "page": 0, "quote": long_quote}]}]
+    draft = _parse(json.dumps(data))
+    c = draft.chronology[0].cites[0]
+    assert c.page is None and len(c.quote) <= QUOTE_MAX and c.quote.endswith("…")
+    assert long_quote.startswith(c.quote[:-1])                    # still exact words, a prefix
+    short = _parse(json.dumps({**data, "chronology": [{"date": None, "event": "x",
+                                                       "cites": [{"doc": "D1", "page": 2, "quote": "as is"}]}]}))
+    assert short.chronology[0].cites[0].quote == "as is" and short.chronology[0].cites[0].page == 2
+    with pytest.raises(BriefParseError):                          # a real shape error still fails
+        _parse(json.dumps({**data, "chronology": [{"date": None, "event": "x", "cites": [{"page": 1}]}]}))
 
 
 def test_resolve_model_refuses_unknown_models_and_levels():

@@ -3786,14 +3786,73 @@ class OCRUnavailable(RuntimeError):
     pages being blank. The caller treats it as transient and retries."""
 
 
+# 2026-12-14: India Post's "Article Tracking Result" printout draws every
+# table cell (event, date, office, the "Refused" remark) as its own small
+# picture of text. The page keeps a thin real text layer (headings, 50-350
+# characters), so neither the no-layer rule nor the junk-layer check fired,
+# and the delivery events, which are the proof of service in a cheque case,
+# never reached the case brief: it called the tables blank. Measured on
+# 2,309 pages of 332 local PDFs: the 8 tracking pages carry 49-98 small
+# images covering 17-33% of the page under at most 350 characters of layer;
+# outside them the rule below matches 2 pages of one tiled scan whose layer
+# is thin, where a Vision pass is the right call anyway.
+_TEXT_IMAGE_SMALL_SHARE = 0.05       # an image under 5% of the page is "small"
+_TEXT_IMAGE_MIN_COUNT = 20
+_TEXT_IMAGE_MIN_COVERAGE = 0.10
+_TEXT_IMAGE_MAX_LAYER_CHARS = 600
+
+
+def _pages_with_text_as_images(path: str, layer: list[str]) -> list[int]:
+    """0-based pages whose text is mostly small placed images over a thin
+    layer. Never raises: [] on any failure (the previous behaviour)."""
+    try:
+        import fitz
+
+        doc = fitz.open(path)
+    except Exception:
+        return []
+    out: list[int] = []
+    try:
+        for i, page in enumerate(doc):
+            if i >= len(layer) or len((layer[i] or "").strip()) > _TEXT_IMAGE_MAX_LAYER_CHARS:
+                continue
+            area = float(page.rect.width * page.rect.height)
+            if area <= 0:
+                continue
+            n, covered = 0, 0.0
+            for info in page.get_image_info():
+                bbox = info.get("bbox")
+                if not bbox:
+                    continue
+                r = fitz.Rect(*bbox) & page.rect
+                if r.is_empty:
+                    continue
+                a = float(r.width * r.height)
+                if a / area < _TEXT_IMAGE_SMALL_SHARE:
+                    n += 1
+                    covered += a
+            if n >= _TEXT_IMAGE_MIN_COUNT and covered / area >= _TEXT_IMAGE_MIN_COVERAGE:
+                out.append(i)
+    except Exception:
+        return out
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+    return out
+
+
 def extract_pdf_pages(path: str, log_name: str = "") -> tuple[list[PageText], str]:
     """Per-page text of a PDF with the chat upload path's layer-vs-OCR policy,
     minus the thread plumbing.
 
     1. PyMuPDF text layer and raster coverage per page (`_extract_pdf_layer_profile`).
-    2. Pages whose layer is a scanner app's junk OCR (`_detect_junk_ocr_layer`)
-       and image-backed pages with no layer at all are re-read with Vision OCR
-       one page at a time (`_vision_ocr_pdf_pages`, cached per file hash + page).
+    2. Pages whose layer is a scanner app's junk OCR (`_detect_junk_ocr_layer`),
+       image-backed pages with no layer at all and pages whose text is drawn
+       as many small images over a thin layer (`_pages_with_text_as_images`)
+       are re-read with Vision OCR one page at a time (`_vision_ocr_pdf_pages`,
+       cached per file hash + page).
     3. A garbled non-Latin layer (broken CMaps) or junk on most pages sends the
        whole file to OCR.
 
@@ -3824,6 +3883,10 @@ def extract_pdf_pages(path: str, log_name: str = "") -> tuple[list[PageText], st
             targets.update(junk["junk_pages"])
             targets.update(i for i, (t, c) in enumerate(zip(layer, coverage))
                            if not (t or "").strip() and c >= _SCANNER_LAYER_MIN_COVERAGE)
+            pictured = [i for i in _pages_with_text_as_images(path, layer) if i not in targets]
+            if pictured:
+                log.info("Text drawn as images: OCR those pages", file=label, pages=len(pictured))
+                targets.update(pictured)
     if whole:
         targets = set(range(page_count))
     ocr: dict[int, str] = {}

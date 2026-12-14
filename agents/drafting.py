@@ -2864,9 +2864,12 @@ async def _judge_fanout(
     user_language: str,
     user_intent,
     chat_history=None,
+    source_note: str = "",
 ) -> _FanoutStrategy:
     """Decide single-pass vs section-by-section. Always falls back to
-    single-pass on any error so traffic never breaks.
+    single-pass on any error so traffic never breaks. ``source_note`` is
+    added to the planner's directives when the upload is too long for one
+    call.
     """
     try:
         from core.language import language_name
@@ -2900,6 +2903,7 @@ async def _judge_fanout(
                 "The user did not express an explicit depth preference. "
                 "Apply the default fan-out rules above."
             )
+        depth_directive += source_note
 
         # Planner model: Flash (full) tier with a thinking budget,
         # upgraded from flash-lite.
@@ -3419,12 +3423,12 @@ async def _generate_section_pair(
             with log_time(log, f"Attachment retrieval ({section_label})"):
                 _reduced, _rinfo = await asyncio.to_thread(
                     _retrieve_source_for_pair, user_facts, _brief, _target_chars,
+                    request=query,
                 )
-            _reduced += (
-                "\n\n[Note: the uploaded source was too large to include in "
-                "full; the paragraphs above were selected for this section. "
-                "Split the upload into smaller files for full-verbatim access.]"
-            )
+            # The selected text opens with a SOURCE SELECTION line and names
+            # every run of pages left out; nothing more to add here.
+            _rinfo = {k: _rinfo.get(k) for k in ("mode", "chars_before", "chars_after",
+                                                  "units_total", "units_kept")}
             source_docs_block = _source_block(_reduced)
             user_block = _assemble_user_block(source_docs_block)
             _est_after = _estimate_tokens(system_prompt) + _estimate_tokens(user_block)
@@ -3611,13 +3615,54 @@ _SOURCE_RETRIEVAL_MIN_CHARS = 20_000
 _INDIC_BLOCK_LO, _INDIC_BLOCK_HI = "ऀ", "෿"
 
 
+def _indic_mix(text: str) -> tuple[float, str]:
+    """(share of the text that is in a dense Indic script, the main one).
+
+    Sampled across the WHOLE text, 1,000-char windows evenly spaced, a window
+    counting as Indic when over 30% of its characters are (the rule the
+    earlier first-20K-chars check applied to the whole sample). The start
+    alone misleads: a follow-up turn listed a 970K-char English writ before a
+    2M-char Marathi charge sheet, the check saw English, and the calls were
+    sized for English while carrying mostly Marathi (14 Dec 2026)."""
+    if not text:
+        return 0.0, "latin"
+    n = len(text)
+    win = 1_000
+    starts = range(0, n, win) if n <= 200 * win else range(0, n - win + 1, max(win, n // 200))
+    indic_windows = 0
+    total = 0
+    counts: dict[str, int] = {}
+    for a in starts:
+        w = text[a:a + win]
+        if not w:
+            continue
+        total += 1
+        k = sum(1 for c in w if _INDIC_BLOCK_LO <= c <= _INDIC_BLOCK_HI)
+        if k / len(w) > 0.3:
+            indic_windows += 1
+            for name, lo, hi in _INDIC_RANGES:
+                if any(lo <= c <= hi for c in w):
+                    counts[name] = counts.get(name, 0) + 1
+                    break
+    share = indic_windows / max(total, 1)
+    if share <= 0:
+        return 0.0, "latin"
+    main = max(counts, key=counts.get) if counts else "indic"
+    return share, (main if share >= 0.5 else f"mixed:{main}")
+
+
+def _blend(share: float, indic_value: float, latin_value: float) -> float:
+    """Harmonic blend: per-character costs add up by share of the text."""
+    return 1.0 / (share / indic_value + (1.0 - share) / latin_value)
+
+
 def _chars_per_token(text: str) -> float:
-    """4.0 for Latin-dominant text, 2.5 when the sample is Indic-dominant."""
-    sample = text[:20_000]
-    if not sample:
+    """4.0 for Latin text, 2.5 for a dense Indic script, blended by how much
+    of the text is in each (see _indic_mix)."""
+    if not text:
         return 4.0
-    indic = sum(1 for c in sample if _INDIC_BLOCK_LO <= c <= _INDIC_BLOCK_HI)
-    return 2.5 if indic / len(sample) > 0.3 else 4.0
+    share, _ = _indic_mix(text)
+    return _blend(share, 2.5, 4.0)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -3628,6 +3673,89 @@ def _estimate_tokens(text: str) -> int:
     return int(len(text) / _chars_per_token(text)) + 1
 
 
+# How much uploaded text one generation call may carry. English text runs at
+# about 4 chars/token, so 2.4M chars is ~600K tokens; every dense Indic script
+# (Devanagari, Bengali, Tamil, Telugu, Kannada, Malayalam, Gujarati, Gurmukhi,
+# Odia) runs at about 2.5, so 1.6M chars is ~640K. That leaves room under the
+# 1M-token window for the system prompt (~20K tokens), the reference draft
+# (~50K), the text drafted so far (~30K), the instructions (~5K) and the
+# output (~12K). Live 2026-09-02: an arbitration paperbook at 1.88M chars took
+# a section call to 1.03M tokens.
+_CALL_SOURCE_BUDGET_LATIN = 2_400_000
+_CALL_SOURCE_BUDGET_INDIC = 1_600_000
+# (script name, first char, last char), inclusive.
+_INDIC_RANGES = (
+    ("devanagari", "ऀ", "ॿ"),  # Hindi, Marathi, Sanskrit
+    ("bengali",    "ঀ", "৿"),  # Bengali, Assamese
+    ("gurmukhi",   "਀", "੿"),  # Punjabi
+    ("gujarati",   "઀", "૿"),
+    ("oriya",      "଀", "୿"),
+    ("tamil",      "஀", "௿"),
+    ("telugu",     "ఀ", "౿"),
+    ("kannada",    "ಀ", "೿"),
+    ("malayalam",  "ഀ", "ൿ"),
+)
+
+
+# Below this a single-pass draft sends the whole upload, as it always has.
+_WHOLE_REQUEST_LIMIT_LATIN = 3_500_000
+_WHOLE_REQUEST_LIMIT_INDIC = 2_400_000
+
+
+def _announce_page_selection(progress_emit, facts_chars: int, call_budget: int,
+                             script: str, path: str) -> None:
+    log.warning(
+        "Uploaded documents longer than one call can carry: drafting from "
+        "selected pages",
+        facts_chars=facts_chars, call_budget=call_budget, script=script, path=path,
+    )
+    progress_emit(
+        "drafting",
+        "Your documents are too long to read in one go; choosing the pages "
+        "each part of the draft needs...",
+        step="select_pages",
+    )
+
+
+def _call_source_budget(user_facts: str) -> tuple[int, str]:
+    """(chars of upload one generation call may carry, script detected).
+    A mixed upload gets a budget between the two, by how much of it is in
+    each script."""
+    share, script = _indic_mix(user_facts or "")
+    return round(_blend(share, _CALL_SOURCE_BUDGET_INDIC, _CALL_SOURCE_BUDGET_LATIN)), script
+
+
+def _single_pass_limit(user_facts: str) -> int:
+    """Below this a single-pass draft sends the whole upload."""
+    share, _ = _indic_mix(user_facts or "")
+    return round(_blend(share, _WHOLE_REQUEST_LIMIT_INDIC, _WHOLE_REQUEST_LIMIT_LATIN))
+
+
+def _select_source_for_call(user_facts: str, queries: list[str], target_chars: int,
+                            *, where: str, embed=None, request: str | None = None,
+                            ) -> tuple[str, dict]:
+    """The uploaded text cut down to ``target_chars`` by page selection
+    (core/source_selection.py), recorded for the draft's selected-pages note
+    and logged. ``request`` is the lawyer's instruction the pages are rated
+    against (the same for every call of one draft, so the ratings are paid
+    for once). Runs in the caller's thread; wrap in ``asyncio.to_thread``."""
+    from core.source_selection import record, select_source
+    reduced, info = select_source(user_facts, queries, target_chars, embed=embed,
+                                  request=request)
+    record(info)
+    log.warning(
+        "Uploaded documents too long for one call: drafting from selected pages",
+        where=where, mode=info.get("mode"), chars_before=info.get("chars_before"),
+        chars_after=info.get("chars_after"), target_chars=target_chars,
+        units_total=info.get("units_total"), units_kept=info.get("units_kept"),
+        units_pinned=info.get("units_pinned"), rank_s=info.get("rank_s"),
+        embed_cache=info.get("embed_cache"), rate_cache=info.get("rate_cache"),
+        ratings=info.get("ratings"), rate_error=info.get("rate_error"),
+        docs=[f"{d['name'][:40]}:{len(d['kept'])}/{d['total']}" for d in info.get("docs", [])],
+    )
+    return reduced, info
+
+
 class AttachmentTooLarge(RuntimeError):
     """The section-pair prompt cannot be made to fit under the input
     ceiling even after routing the upload through retrieval. Raised BEFORE
@@ -3635,91 +3763,28 @@ class AttachmentTooLarge(RuntimeError):
     provider. Surfaces in the incomplete-draft banner as its reason."""
 
 
-# Chunk-embedding cache keyed on the upload text, so the embedding cost is
-# paid once per request rather than once per section pair. Tiny LRU: the
-# key space is "uploads in flight on this worker".
-_CHUNK_EMBED_CACHE: dict[str, tuple[list[str], list[list[float]]]] = {}
-_CHUNK_EMBED_CACHE_MAX = 4
-
-
-def _cosine(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    na = sum(x * x for x in a) ** 0.5
-    nb = sum(y * y for y in b) ** 0.5
-    return dot / (na * nb) if na and nb else 0.0
-
-
 def _retrieve_source_for_pair(
     user_facts: str,
     query_text: str,
     target_chars: int,
     embed=None,
+    request: str | None = None,
 ) -> tuple[str, dict]:
-    """Reduce `user_facts` to the paragraph chunks most relevant to
-    `query_text`, keeping at most ~`target_chars`, in original order.
+    """Reduce `user_facts` to about `target_chars` for one section call.
 
-    chunk (paragraphs) -> embed (qa embeddings, cached per upload) -> top-k
-    by cosine until the char budget is spent -> re-sort by position -> join,
-    marking every gap so the writer knows material was elided.
+    Since 14 Dec 2026 this is the page selection of core/source_selection.py
+    (each document's opening pages, small documents whole, the rest ranked
+    against `query_text` with gemini-embedding-001, original order, every
+    left-out run of pages named). It replaced paragraph retrieval with the
+    local MiniLM model, which cannot match an English brief to a Marathi or
+    Hindi page, so on those uploads its picks were close to random.
 
     `embed` is any object with `embed_documents(list[str])` and
-    `embed_query(str)` (LangChain embeddings interface); defaults to the
-    upload QA embeddings singleton. Returns (reduced_text, info).
+    `embed_query(str)` (LangChain embeddings interface); defaults to Gemini.
+    Returns (reduced_text, info).
     """
-    import hashlib
-
-    chunks = _chunk_user_facts(user_facts)
-    info: dict = {"chunks_total": len(chunks), "chunks_kept": 0,
-                  "chars_before": len(user_facts), "chars_after": 0,
-                  "mode": "retrieval"}
-    if len(chunks) < 4:
-        # No paragraph structure to retrieve over: keep the head, which in
-        # a legal record carries the caption, parties and prayer.
-        info["mode"] = "head_truncate"
-        reduced = user_facts[:target_chars]
-        info["chars_after"] = len(reduced)
-        return reduced, info
-
-    if embed is None:
-        from core.clients import get_qa_embeddings
-        embed = get_qa_embeddings()
-
-    key = hashlib.sha1(user_facts.encode("utf-8", "replace")).hexdigest()
-    cached = _CHUNK_EMBED_CACHE.get(key)
-    if cached is None:
-        vecs = embed.embed_documents(chunks)
-        if len(_CHUNK_EMBED_CACHE) >= _CHUNK_EMBED_CACHE_MAX:
-            _CHUNK_EMBED_CACHE.pop(next(iter(_CHUNK_EMBED_CACHE)))
-        _CHUNK_EMBED_CACHE[key] = (chunks, vecs)
-        info["embed_cache"] = "miss"
-    else:
-        chunks, vecs = cached
-        info["embed_cache"] = "hit"
-
-    qvec = embed.embed_query(query_text)
-    ranked = sorted(range(len(chunks)), key=lambda i: _cosine(qvec, vecs[i]),
-                    reverse=True)
-    kept: list[int] = []
-    used = 0
-    for i in ranked:
-        n = len(chunks[i]) + 2
-        if used + n > target_chars:
-            continue
-        kept.append(i)
-        used += n
-    kept.sort()
-    parts: list[str] = []
-    prev = -1
-    for i in kept:
-        if prev >= 0 and i != prev + 1:
-            parts.append(f"[… {i - prev - 1} paragraph(s) of the source omitted "
-                         "as not relevant to this section …]")
-        parts.append(chunks[i])
-        prev = i
-    reduced = "\n\n".join(parts)
-    info["chunks_kept"] = len(kept)
-    info["chars_after"] = len(reduced)
-    return reduced, info
+    return _select_source_for_call(user_facts, [query_text], target_chars,
+                                   where="pair_preflight", embed=embed, request=request)
 
 
 # ---------------------------------------------------------------------------
@@ -4398,40 +4463,11 @@ async def _generate_sectionwise(
             chunks=len(all_chunks),
         )
 
-    # Per-pair char budget — headroom below Gemini's 1M-token ceiling
-    # after accounting for system prompt (~20K tokens), reference draft
-    # (~50K), prior_text (~30K), section instructions (~5K), and gen
-    # output (~12K). Live 2026-09-02: an arbitration paperbook upload
-    # at 1.88M chars pushed a section-pair call to 1.03M tokens even
-    # after routing (router picked 99.2% of chunks) or fell back to raw
-    # source (Verification section legitimately needed no source docs
-    # but raw fallback still overflowed). This cap protects both paths.
-    # Latin ~4 chars/token -> 2.4M chars = ~600K tokens.
-    # Dense Indic scripts ~2.5 chars/token -> 1.6M chars = ~640K tokens.
-    _PAIR_USER_FACTS_BUDGET_LATIN = 2_400_000
-    _PAIR_USER_FACTS_BUDGET_INDIC = 1_600_000
-    # Same script detection as `_generate_draft`'s whole-request preflight.
-    _INDIC_RANGES = (
-        ("devanagari", "ऀ", "ॿ"),
-        ("bengali",    "ঀ", "৿"),
-        ("gurmukhi",   "਀", "੿"),
-        ("gujarati",   "઀", "૿"),
-        ("oriya",      "଀", "୿"),
-        ("tamil",      "஀", "௿"),
-        ("telugu",     "ఀ", "౿"),
-        ("kannada",    "ಀ", "೿"),
-        ("malayalam",  "ഀ", "ൿ"),
-    )
-    _detected_script = "latin"
-    _pair_budget = _PAIR_USER_FACTS_BUDGET_LATIN
-    if user_facts:
-        _sample = user_facts[:20_000]
-        _sample_len = max(len(_sample), 1)
-        for _name, _lo, _hi in _INDIC_RANGES:
-            if sum(1 for c in _sample if _lo <= c <= _hi) / _sample_len > 0.3:
-                _detected_script = _name
-                _pair_budget = _PAIR_USER_FACTS_BUDGET_INDIC
-                break
+    # Per-pair char budget: see _call_source_budget. It protects the routed
+    # path too (live 2026-09-02: the router picked 99.2% of an arbitration
+    # paperbook's chunks, and a Verification section's raw fallback still
+    # overflowed).
+    _pair_budget, _ = _call_source_budget(user_facts)
 
     def _preview(position_start: int, pair: list, pair_text: str) -> None:
         # Draft side panel: one batch's text as soon as it is written. A raw
@@ -4574,28 +4610,21 @@ async def _generate_sectionwise(
                     section_headings=[s.heading[:60] for s in pair],
                 )
 
-        # 2026-09-02: post-router / raw-fallback safety cap. Even after
-        # routing (or with raw fallback when chunking is disabled), the
-        # blob may still exceed our safe per-pair budget on very large
-        # uploads. Truncate with a marker so the section produces output
-        # rather than failing on 1M-token overflow. Trade-off: partial-
-        # verbatim source vs a fully-failed section — the fully-failed
-        # section is unambiguously worse for the user.
-        if len(pair_user_facts) > _pair_budget:
-            _orig_chars = len(pair_user_facts)
-            pair_user_facts = (
-                pair_user_facts[:_pair_budget]
-                + f"\n\n[…source material truncated to fit model context: "
-                + f"showing first {_pair_budget:,} of {_orig_chars:,} chars. "
-                + f"Split the upload into smaller PDFs for full-verbatim access.]"
-            )
-            log.warning(
-                "Per-pair user_facts exceeded budget — truncated with marker",
-                pair_start=position_start,
-                original_chars=_orig_chars,
-                truncated_chars=len(pair_user_facts),
-                budget=_pair_budget,
-                script=_detected_script,
+        # Uploads too long for one call: this pair is written from the pages
+        # that best match its sections and the request, plus every
+        # document's opening pages (core/source_selection.py). Until 14 Dec
+        # 2026 this kept the first N characters and nothing after them, so a
+        # long charge sheet lost everything past its first third in every
+        # section, without a word to the lawyer.
+        # (Not in review-and-redraft mode: the pair prompt drops the upload
+        # block there, the reference carries it.)
+        if len(pair_user_facts) > _pair_budget and not review_and_redraft_mode:
+            _queries = [query[:2000]] + [
+                f"{sec.heading}. {sec.summary or ''}".strip() for sec in pair
+            ]
+            pair_user_facts, _ = await asyncio.to_thread(
+                _select_source_for_call, pair_user_facts, _queries, _pair_budget,
+                where=f"section_pair:{position_start}", request=query,
             )
 
         # One retry per pair (Buglist Phase 2). The first attempt uses
@@ -4976,6 +5005,14 @@ async def _generate_draft_modification(
         _format_intent_directives(user_intent) if user_intent is not None else ""
     ) or "(no explicit user directives — apply the directive as literally as stated)"
 
+    _mod_budget, _ = _call_source_budget(user_facts)
+    if user_facts and len(user_facts) > _mod_budget:
+        # Too long for one call: the pages that best match the change asked
+        # for, plus every document's opening pages.
+        user_facts, _ = await asyncio.to_thread(
+            _select_source_for_call, user_facts, [user_directive[:2000]],
+            _mod_budget, where="modification", request=user_directive,
+        )
     new_source_block = (
         user_facts.strip() if user_facts and user_facts.strip()
         else "(no new files uploaded this turn — modify the EXISTING DRAFT alone)"
@@ -5190,57 +5227,22 @@ async def _generate_draft(
                  "retrieved legal context withheld",
                  overlay_chars=len(niche_overlay))
 
-    # Preflight: Gemini 2.5 Pro caps input at 1,048,576 tokens. English
-    # text tokenises at ~4 chars/token so the raw-char ceiling is ~4M
-    # chars, and 3.5M leaves room for system prompt + reference + context
-    # + query. Every dense Indic script (Devanagari, Bengali, Tamil,
-    # Telugu, Kannada, Malayalam, Gujarati, Gurmukhi, Odia) tokenises at
-    # ~2.5 chars/token, so the effective ceiling drops to ~2.4M chars
-    # for those uploads. Earlier we only detected Devanagari; a 3M-char
-    # Kannada PDF would sail through the guard and 400 at generation
-    # time. When we exceed the applicable budget, short-circuit here
-    # with a user-actionable message instead.
-    _USER_FACTS_BUDGET_LATIN = 3_500_000
-    _USER_FACTS_BUDGET_INDIC = 2_400_000
-    # Unicode ranges for the dense Indic scripts we protect against.
-    # (script name, start-char, end-char)  — inclusive at both ends.
-    _INDIC_RANGES = (
-        ("devanagari", "ऀ", "ॿ"),  # Hindi, Marathi, Sanskrit
-        ("bengali",    "ঀ", "৿"),  # Bengali, Assamese
-        ("gurmukhi",   "਀", "੿"),  # Punjabi
-        ("gujarati",   "઀", "૿"),
-        ("oriya",      "଀", "୿"),
-        ("tamil",      "஀", "௿"),
-        ("telugu",     "ఀ", "౿"),
-        ("kannada",    "ಀ", "೿"),
-        ("malayalam",  "ഀ", "ൿ"),
-    )
-    budget = _USER_FACTS_BUDGET_LATIN
-    detected_script = "latin"
-    if user_facts:
-        sample = user_facts[:20_000]
-        sample_len = max(len(sample), 1)
-        for name, lo, hi in _INDIC_RANGES:
-            count = sum(1 for c in sample if lo <= c <= hi)
-            if count / sample_len > 0.3:
-                budget = _USER_FACTS_BUDGET_INDIC
-                detected_script = name
-                break
-    if user_facts and len(user_facts) > budget:
-        log.warning(
-            "Drafting user_facts exceeds token budget — returning friendly message",
-            facts_chars=len(user_facts),
-            budget=budget,
-            script=detected_script,
-        )
-        return (
-            "The uploaded documents are too large to draft from in a "
-            "single response — they exceed the model's context limit. "
-            "Please narrow the drafting task to a specific section (for "
-            "example, \"draft a reply to paragraph 3 of the notice\"), "
-            "or upload smaller or fewer documents so I can process them "
-            "properly."
-        )
+    # Uploads longer than one generation call can carry are no longer
+    # refused (until 14 Dec 2026: "The uploaded documents are too large to
+    # draft from in a single response", above 3.5M chars of English or 2.4M
+    # of an Indic script — a 1,035-page Marathi charge sheet with its writ
+    # petition got that and no draft). Each call is now written from the
+    # pages that best match it plus every document's opening pages
+    # (core/source_selection.py), and the draft opens with a note naming the
+    # pages no part of it used.
+    #
+    # A section call carries the upload plus the text drafted so far, so it
+    # selects above _call_source_budget. A single-pass call keeps the
+    # earlier, higher limit below which it always sent the whole upload
+    # (unchanged), and above it selects down to the section-call budget.
+    _call_budget, _detected_script = _call_source_budget(user_facts)
+    _single_limit = _single_pass_limit(user_facts)
+    _facts_len = len(user_facts or "")
 
     # Plan against ENGLISH when the user wrote in a regional language.
     #
@@ -5256,12 +5258,34 @@ async def _generate_draft(
     # LLM call. `user_language` is still passed through unchanged, so the
     # judge continues to emit headings in the user's script — only the
     # PLANNING becomes language-invariant.
+    # Too long for one call: the facts are planned as two or three sections,
+    # each written from its own selected pages, so the facts as a whole are
+    # drawn from more of the record. One facts section written from about
+    # half the pages stated fewer of the record's facts than a draft that
+    # read everything (42-point answer key, 14 Dec 2026: 18-21 against
+    # 22-24); split, 25-27.5. DRAFTING_OVERSIZE_FACTS_SPLIT=0 turns it off.
+    _source_note = ""
+    if (_facts_len > _call_budget and not review_and_redraft_mode
+            and os.getenv("DRAFTING_OVERSIZE_FACTS_SPLIT", "1") != "0"):
+        _share = max(1, min(99, round(100 * _call_budget / max(_facts_len, 1))))
+        _source_note = (
+            "\n\nSOURCE SIZE: the uploaded documents are too long for one call. "
+            f"Each section is written from only the pages that best fit it (about "
+            f"{_share}% of the record per section). Choose SECTION-BY-SECTION, and "
+            "plan the statement of facts as two or three consecutive sections, each "
+            "covering one stage or strand of the record (for example: the incident "
+            "and the FIR; the investigation and the evidence collected; the "
+            "proceedings so far), so that the facts are drawn from as much of the "
+            "record as possible. Each such section's summary must say what it "
+            "covers and what it leaves to the others. Do not split any other "
+            "section for this reason.")
     strategy = await _judge_fanout(
         query=english_query or query,
         reference_draft=reference_draft,
         user_language=user_language,
         user_intent=user_intent,
         chat_history=chat_history,
+        source_note=_source_note,
     )
 
     # Diagnostic: splits the regional-language section deficit into its three
@@ -5376,9 +5400,19 @@ async def _generate_draft(
             section_count=len(strategy.sections),
             reasoning=strategy.reasoning[:200],
         )
+        _single_facts = user_facts
+        if _facts_len > _single_limit:
+            # One call: one selection, against the request itself.
+            _announce_page_selection(progress_emit, _facts_len, _call_budget,
+                                     _detected_script, "single_pass")
+            _single_facts, _ = await asyncio.to_thread(
+                _select_source_for_call, user_facts,
+                [query[:2000], (english_query or "")[:2000]], _call_budget,
+                where="single_pass", request=query,
+            )
         return await _generate_single_pass(
             query=query,
-            user_facts=user_facts,
+            user_facts=_single_facts,
             reference_draft=reference_draft,
             user_intent=user_intent,
             user_language=user_language,
@@ -5393,6 +5427,9 @@ async def _generate_draft(
         sections=len(strategy.sections),
         reasoning=strategy.reasoning[:200],
     )
+    if _facts_len > _call_budget and not review_and_redraft_mode:
+        _announce_page_selection(progress_emit, _facts_len, _call_budget,
+                                 _detected_script, "sectionwise")
     progress_emit(
         "drafting",
         f"Drafting {len(strategy.sections)} sections one by one...",
@@ -5720,9 +5757,19 @@ async def drafting_node(state: LegalAgentState) -> dict:
         _prev_kind = state.get("previous_artifact_kind", "") or ""
         # Without the pages-not-read note: it is about this turn's reading
         # status, and is put back below only if pages are still missing.
+        # Without the selected-pages note too; an edit that selects nothing
+        # itself carries it over (the draft is still built on those pages).
         from core.page_status import strip_pages_note as _strip_pages_note
-        _prev_content = _strip_pages_note(
-            state.get("previous_artifact_content", "") or "")
+        from core.source_selection import (
+            extract_selection_note as _extract_sel_note,
+            start_record as _start_sel_record,
+            strip_selection_note as _strip_sel_note,
+            with_selection_note as _with_sel_note,
+        )
+        _sel_record = _start_sel_record()
+        _prev_raw = state.get("previous_artifact_content", "") or ""
+        _prev_sel_note = _extract_sel_note(_prev_raw)
+        _prev_content = _strip_sel_note(_strip_pages_note(_prev_raw))
         _new_upload_this_turn = bool(fc and fc.has_content)
         _edit_scope = (
             _followup_edit_scope(
@@ -5751,6 +5798,8 @@ async def drafting_node(state: LegalAgentState) -> dict:
             if edited is not None:
                 edited_text, edit_meta = edited
                 edited_text, edit_warnings = validate_draft(edited_text)
+                edited_text = _with_sel_note(edited_text, _sel_record,
+                                             carried=_prev_sel_note)
                 edited_text = _with_pages_note(edited_text, page_statuses)
                 return {"agent_results": {"Drafting": AgentResult(
                     agent_name="Drafting",
@@ -5791,6 +5840,8 @@ async def drafting_node(state: LegalAgentState) -> dict:
                 # here reliably triggers destructive-shrink guards (see
                 # core/self_refine.py:1709) or wholesale rewrites.
                 fast_draft, fast_warnings = validate_draft(fast_draft)
+                fast_draft = _with_sel_note(fast_draft, _sel_record,
+                                            carried=_prev_sel_note)
                 fast_draft = _with_pages_note(fast_draft, page_statuses)
                 log.info(
                     "Fast path succeeded — bypassing full pipeline",
@@ -6240,6 +6291,15 @@ async def drafting_node(state: LegalAgentState) -> dict:
                      pages_failed=sum(len(st.failed) for st in page_statuses),
                      pages_late=sum(len(st.late) for st in page_statuses),
                      pages_pending=sum(len(st.pending) for st in page_statuses))
+        # Documents too long for one call were drafted from selected pages
+        # (core/source_selection.py): say so, and name the pages no part of
+        # the draft used. Also a lawyer's note. It goes under the
+        # pages-not-read note, which is put on last so it comes first.
+        if _sel_record["selections"]:
+            log.info("Draft opens with a selected-pages note",
+                     selections=len(_sel_record["selections"]),
+                     modes=sorted({s.get("mode") for s in _sel_record["selections"]}))
+        draft = _with_sel_note(draft, _sel_record)
         draft = _with_pages_note(draft, page_statuses)
 
         # --- 9. Build AgentResult with source attribution ---

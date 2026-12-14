@@ -67,7 +67,11 @@ def _paragraph(topic_words, i, size=600):
 
 
 def test_retrieval_keeps_relevant_paragraphs_in_order_and_marks_gaps():
-    d._CHUNK_EMBED_CACHE.clear()
+    # Since 14 Dec 2026 retrieval is core/source_selection's page selection:
+    # an unpaged upload is cut into passages, ranked against the brief, kept
+    # in order, and every left-out passage is marked.
+    import core.source_selection as ss
+    ss.clear_cache()
     paras = [
         _paragraph(["lease", "rent", "tenant"], 1),
         _paragraph(["bail", "fir", "custody"], 2),
@@ -75,33 +79,29 @@ def test_retrieval_keeps_relevant_paragraphs_in_order_and_marks_gaps():
         _paragraph(["bail", "custody"], 4),
         _paragraph(["notice", "lease"], 5),
         _paragraph(["prayer", "bail"], 6),
-    ]
+    ] * 6
     facts = "\n\n".join(paras)
     reduced, info = _retrieve_source_for_pair(
-        facts, "Grounds for bail. custody fir bail", target_chars=2000,
+        facts, "Grounds for bail. custody fir bail", target_chars=len(facts) // 3,
         embed=_BagEmbed(),
     )
-    assert info["mode"] == "retrieval"
-    assert info["chunks_total"] == 6
-    assert 0 < info["chunks_kept"] < 6
-    assert info["chars_after"] <= 2000
-    # bail paragraphs win; the lease paragraph does not make the cut
+    assert info["mode"] == "embedding"
+    assert 0 < info["units_kept"] < info["units_total"]
+    assert info["chars_after"] <= len(facts) // 3
     assert "Para 2." in reduced and "Para 4." in reduced
-    assert "Para 1." not in reduced
-    # original order preserved, gaps marked
     assert reduced.index("Para 2.") < reduced.index("Para 4.")
-    assert "paragraph(s) of the source omitted" in reduced
+    assert "a passage of this document is left out here" in reduced
     assert info["embed_cache"] == "miss"
     # second pair on the same upload hits the cache
-    _, info2 = _retrieve_source_for_pair(facts, "prayer", 2000, embed=_BagEmbed())
+    _, info2 = _retrieve_source_for_pair(facts, "prayer", len(facts) // 3, embed=_BagEmbed())
     assert info2["embed_cache"] == "hit"
 
 
-def test_retrieval_falls_back_to_head_when_no_paragraph_structure():
-    blob = "x" * 50_000  # one chunk, nothing to route over
+def test_retrieval_cuts_an_unbroken_blob_into_passages():
+    blob = "x" * 50_000  # no paragraph breaks
     reduced, info = _retrieve_source_for_pair(blob, "anything", 10_000, embed=_BagEmbed())
-    assert info["mode"] == "head_truncate"
-    assert len(reduced) == 10_000
+    assert len(reduced) <= 10_000
+    assert info["units_total"] > 1
 
 
 # ---------------------------------------------------------------------------
@@ -126,8 +126,9 @@ def _stub_pair_env(monkeypatch, captured):
     # Capture what the retrieval path is asked for, and use the bag embedder.
     real = d._retrieve_source_for_pair
 
-    def spy(user_facts, query_text, target_chars, embed=None):
+    def spy(user_facts, query_text, target_chars, embed=None, request=None):
         captured["target_chars"] = target_chars
+        captured["request"] = request
         return real(user_facts, query_text, target_chars, embed=_BagEmbed())
 
     monkeypatch.setattr(d, "_retrieve_source_for_pair", spy)
@@ -154,7 +155,8 @@ def test_small_upload_is_untouched(monkeypatch):
 def test_oversized_upload_is_routed_through_retrieval(monkeypatch):
     captured = {}
     _stub_pair_env(monkeypatch, captured)
-    d._CHUNK_EMBED_CACHE.clear()
+    import core.source_selection as ss
+    ss.clear_cache()
     # ~4.4M chars of Latin text ≈ 1.1M tokens: over the 900K ceiling.
     paras = [_paragraph(["bail", "custody"] if i % 3 == 0 else ["lease", "rent"], i, 1500)
              for i in range(3000)]

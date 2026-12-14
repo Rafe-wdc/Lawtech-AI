@@ -395,7 +395,7 @@ class TestIndicBudgetDetection:
         # the budget helper detects it.
         with open("agents/drafting.py", encoding="utf-8") as f:
             source = f.read()
-        assert "_USER_FACTS_BUDGET_INDIC" in source
+        assert "_CALL_SOURCE_BUDGET_INDIC" in source
         assert '"bengali"' in source
         assert '"tamil"' in source
         assert '"telugu"' in source

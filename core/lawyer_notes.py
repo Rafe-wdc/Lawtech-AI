@@ -28,6 +28,7 @@ DRAFT_NOTE_MARKERS = (
     "**Verify the case law before filing.**",  # agents/drafting, unverifiable citation
     "**Short version.**",                     # agents/document._BRIEF_NOTE, compact summary after a timeout
     "**Pages not read.**",                    # core/page_status.pages_not_read_note (answers and drafts)
+    "**Drafted from selected pages.**",       # core/source_selection.selection_note (documents too long for one call)
 )
 # agents/orchestrator._missing_sources_banner
 _SEARCH_FAILED_RE = re.compile(r"The .{1,80}? judgment search could not be completed in this run")

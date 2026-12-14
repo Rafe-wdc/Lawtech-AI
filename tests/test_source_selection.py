@@ -512,3 +512,59 @@ def test_drafting_passes_the_request_for_rating():
     with patch.object(ss, "select_source", side_effect=fake_select):
         d._select_source_for_call("x" * 100, ["q"], 50, where="t", request="the lawyer's ask")
     assert seen["request"] == "the lawyer's ask"
+
+
+def test_do_not_guess_is_said_once_not_at_every_gap():
+    """14 Dec 2026: "Do not guess what they say" at every left-out run of
+    pages made the writer hold back on the pages it had (facts sections
+    about half as long as from the whole record). The rule stays, once."""
+    facts = _charge_sheet(100)
+    out, _ = select_source(facts, "witness transfer", len(facts) // 3, embed=BagEmbed())
+    gaps = re.findall(r"(?m)^\[… pages? [\d-]+ of this document (?:is|are) left out here …\]$", out)
+    assert len(gaps) >= 3
+    assert out.lower().count("do not guess") == 1
+    header = out.split("\n", 1)[0]
+    assert "Use every specific fact" in header and "do not guess" in header.lower()
+    # a text selected once can still be selected again
+    again, info = select_source(out, "witness", len(facts) // 4, embed=BagEmbed())
+    assert again.count("[SOURCE SELECTION:") == 1
+    assert {d["name"]: d for d in info["docs"]}["Chargesheet.pdf"]["total"] == 100
+
+
+def _plan_note(facts, env=None):
+    import os
+    from agents.drafting import _FanoutStrategy, _generate_draft
+    seen = {}
+
+    async def judge(**kw):
+        seen["note"] = kw.get("source_note", "")
+        return _FanoutStrategy(should_fanout=False, reasoning="short")
+
+    async def single(**kw):
+        return "DRAFT"
+
+    async def no_niche(*a, **k):
+        return None
+
+    with patch("agents.drafting._judge_fanout", side_effect=judge), \
+         patch("agents.drafting_niche.pick_drafting_niche", side_effect=no_niche), \
+         patch("agents.drafting._generate_single_pass", side_effect=single), \
+         patch.object(ss, "GeminiEmbedder", BagEmbed), \
+         patch.dict(os.environ, env or {}):
+        _run(_generate_draft(query="Draft a representation", user_facts=facts,
+                             reference_draft="", user_intent=None, user_language="en",
+                             progress_emit=_silent, gathered_context=None))
+    return seen["note"]
+
+
+def test_facts_are_planned_as_several_sections_when_the_upload_is_too_long():
+    """One facts section written from about half the pages stated fewer of
+    the record's facts (42-point key: 18-21 against 22-24 reading every
+    page); split into two or three facts sections, 25-27.5."""
+    import agents.drafting as d
+    big = _deva_pages(1200)
+    assert len(big) > d._call_source_budget(big)[0]
+    note = _plan_note(big)
+    assert "two or three consecutive sections" in note and "SECTION-BY-SECTION" in note
+    assert _plan_note(big, {"DRAFTING_OVERSIZE_FACTS_SPLIT": "0"}) == ""
+    assert _plan_note(_deva_pages(20)) == ""

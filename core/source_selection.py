@@ -216,14 +216,19 @@ def _split_documents(user_facts: str) -> list[_Doc]:
     return docs
 
 
+# The "do not guess" rule is said once, in the header. Until 14 Dec 2026 it
+# was repeated at every left-out run of pages (hundreds of times in a long
+# bundle) and the header only warned; the writer then held back on the pages
+# it had. Facts sections came out about half as long as from the whole record
+# and stated fewer of its facts (42-point answer key: 18-21 against 22-24).
+
+
 def _gap_line(doc: _Doc, first: int, last: int) -> str:
     if doc.paged:
         span = f"page {first}" if first == last else f"pages {first}-{last}"
         verb = "is" if first == last else "are"
-        return (f"[… {span} of this document {verb} left out here: the documents "
-                f"are too long to send in full. Do not guess what they say. …]")
-    return ("[… a passage of this document is left out here: the documents are "
-            "too long to send in full. Do not guess what it says. …]")
+        return f"[… {span} of this document {verb} left out here …]"
+    return "[… a passage of this document is left out here …]"
 
 
 def _header_line(kept: int, total: int, paged: bool) -> str:
@@ -232,10 +237,13 @@ def _header_line(kept: int, total: int, paged: bool) -> str:
             f"full. Below are {kept:,} of their {total:,} {what}: the opening "
             f"pages of each document and the pages that matter most to the "
             f"request and the sections being written, word for word and in "
-            f"their original order. Each "
-            f"place where pages are left out is marked. Do not state or imply "
-            f"that every page was reviewed, and do not guess what the left-out "
-            f"pages contain.]")
+            f"their original order. Each place where pages are left out is "
+            f"marked \"[… pages … left out here …]\". Use every specific fact "
+            f"these pages give that your sections need (names, dates, times, "
+            f"places, numbers, and what each statement, panchnama, record or "
+            f"order says) as fully as you would from the complete record. Do "
+            f"not state or imply that every page was reviewed, and do not "
+            f"guess what the left-out pages contain.]")
 
 
 def _assemble(docs: list[_Doc], keep: set[tuple[int, int]]) -> str:

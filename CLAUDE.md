@@ -284,7 +284,14 @@ judge call that decides single-pass vs per-section. Before touching
    MiniLM cannot match an English brief to a Marathi page), word for word
    and in order, with every left-out run of pages named. Likeness alone
    left the charge sheet's call-record and phone-extraction pages out of
-   every call. The draft opens with the `**Drafted from selected pages.**`
+   every call. The "do not guess what the left-out pages say" rule is
+   stated once, in the header, which also asks for every specific fact the
+   sent pages give; repeated at every gap it made the writer hold back. The
+   section planner is told to plan the statement of facts as two or three
+   sections (`DRAFTING_OVERSIZE_FACTS_SPLIT=0` turns this off), so the facts
+   are written from more of the record: on a 42-point answer key, one facts
+   section from about half the pages scored 18-21 against 22-24 for reading
+   every page; split, 25-27.5. The draft opens with the `**Drafted from selected pages.**`
    lawyer's note naming the pages no part of it used. Pages are sent or left
    out, never summarised, so this invariant holds for every page sent. Anti-substitution
    discipline (do not swap in canonical example names like Sneha/Priyanka/

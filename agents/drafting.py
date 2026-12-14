@@ -2864,9 +2864,12 @@ async def _judge_fanout(
     user_language: str,
     user_intent,
     chat_history=None,
+    source_note: str = "",
 ) -> _FanoutStrategy:
     """Decide single-pass vs section-by-section. Always falls back to
-    single-pass on any error so traffic never breaks.
+    single-pass on any error so traffic never breaks. ``source_note`` is
+    added to the planner's directives when the upload is too long for one
+    call.
     """
     try:
         from core.language import language_name
@@ -2900,6 +2903,7 @@ async def _judge_fanout(
                 "The user did not express an explicit depth preference. "
                 "Apply the default fan-out rules above."
             )
+        depth_directive += source_note
 
         # Planner model: Flash (full) tier with a thinking budget,
         # upgraded from flash-lite.
@@ -5254,12 +5258,34 @@ async def _generate_draft(
     # LLM call. `user_language` is still passed through unchanged, so the
     # judge continues to emit headings in the user's script — only the
     # PLANNING becomes language-invariant.
+    # Too long for one call: the facts are planned as two or three sections,
+    # each written from its own selected pages, so the facts as a whole are
+    # drawn from more of the record. One facts section written from about
+    # half the pages stated fewer of the record's facts than a draft that
+    # read everything (42-point answer key, 14 Dec 2026: 18-21 against
+    # 22-24); split, 25-27.5. DRAFTING_OVERSIZE_FACTS_SPLIT=0 turns it off.
+    _source_note = ""
+    if (_facts_len > _call_budget and not review_and_redraft_mode
+            and os.getenv("DRAFTING_OVERSIZE_FACTS_SPLIT", "1") != "0"):
+        _share = max(1, min(99, round(100 * _call_budget / max(_facts_len, 1))))
+        _source_note = (
+            "\n\nSOURCE SIZE: the uploaded documents are too long for one call. "
+            f"Each section is written from only the pages that best fit it (about "
+            f"{_share}% of the record per section). Choose SECTION-BY-SECTION, and "
+            "plan the statement of facts as two or three consecutive sections, each "
+            "covering one stage or strand of the record (for example: the incident "
+            "and the FIR; the investigation and the evidence collected; the "
+            "proceedings so far), so that the facts are drawn from as much of the "
+            "record as possible. Each such section's summary must say what it "
+            "covers and what it leaves to the others. Do not split any other "
+            "section for this reason.")
     strategy = await _judge_fanout(
         query=english_query or query,
         reference_draft=reference_draft,
         user_language=user_language,
         user_intent=user_intent,
         chat_history=chat_history,
+        source_note=_source_note,
     )
 
     # Diagnostic: splits the regional-language section deficit into its three

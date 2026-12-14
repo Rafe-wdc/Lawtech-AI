@@ -372,7 +372,10 @@ section calls reuse the vectors). `SOURCE_SELECTION_EMBED_MODEL` and
 or `SOURCE_SELECTION_RATE_MODEL`), once per draft and beside the embeddings:
 about 20-25 s and roughly 40 cents for 1,400 pages, on the first section call
 only. `SOURCE_SELECTION_RATE=off` ranks by likeness alone;
-`SOURCE_SELECTION_RATE_TIMEOUT_S` (120). Grep for `drafting from selected
+`SOURCE_SELECTION_RATE_TIMEOUT_S` (120). For such uploads the section
+planner splits the statement of facts into two or three sections, each
+written from its own pages; `DRAFTING_OVERSIZE_FACTS_SPLIT=0` keeps one
+facts section. Grep for `drafting from selected
 pages` (one line per call, with pages kept per document and the rating
 counts), `embeddings unavailable` (pages were spread evenly instead) and
 `page ratings unavailable` / `some page ratings missing`.

@@ -1275,7 +1275,11 @@ class CaseStore:
 
     def queue_summary_sync(self, stale_after_s: int = 180) -> dict:
         """For ``/pyapi/health``: live workers, age of the newest heartbeat,
-        queue depth and how long the oldest runnable job has waited."""
+        queue depth and how long the oldest runnable job has waited.
+
+        ``queued`` counts jobs that may run now; ``scheduled`` counts queued
+        jobs whose ``run_after`` is still ahead (the 7-day purge after a
+        delete, a retry in backoff), which are not waiting on any worker."""
         self.ensure_schema()
         with self._get_pool().connection() as conn:
             w = conn.execute(
@@ -1284,7 +1288,8 @@ class CaseStore:
                           EXTRACT(EPOCH FROM (now() - MAX(last_seen_at) FILTER (WHERE stopped_at IS NULL))) AS age
                      FROM case_workers""", (int(stale_after_s),)).fetchone()
             j = conn.execute(
-                """SELECT COUNT(*) FILTER (WHERE status = 'queued') AS queued,
+                """SELECT COUNT(*) FILTER (WHERE status = 'queued' AND run_after <= now()) AS queued,
+                          COUNT(*) FILTER (WHERE status = 'queued' AND run_after > now()) AS scheduled,
                           COUNT(*) FILTER (WHERE status = 'running') AS running,
                           EXTRACT(EPOCH FROM (now() - MIN(run_after) FILTER (WHERE status = 'queued'
                                                                              AND run_after <= now()))) AS oldest
@@ -1292,7 +1297,8 @@ class CaseStore:
         return {
             "workers_live": int(w["live"] or 0),
             "last_seen_age_s": round(float(w["age"]), 1) if w["age"] is not None else None,
-            "queued": int(j["queued"] or 0), "running": int(j["running"] or 0),
+            "queued": int(j["queued"] or 0), "scheduled": int(j["scheduled"] or 0),
+            "running": int(j["running"] or 0),
             "oldest_queued_s": round(float(j["oldest"]), 1) if j["oldest"] is not None else None,
         }
 

@@ -120,7 +120,8 @@ class CaseWorker:
                  backoff_s: Sequence[int] = DEFAULT_BACKOFF_S, housekeeping_every_s: int = 600,
                  upload_expire_hours: int = 24, tmp_sweep_age_s: int = 3600, shutdown_grace_s: float = 30,
                  in_process: bool = False, extract_entry: str = DEFAULT_ENTRY, classify: bool = False,
-                 job_types: Optional[Sequence[str]] = None, brief_llm=None, statute_lookup=None):
+                 job_types: Optional[Sequence[str]] = None, brief_llm=None, statute_lookup=None,
+                 idle_heartbeat_s: float = 60.0):
         self.store, self.s3 = store, s3
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self.lock_ttl_s = int(lock_ttl_s)
@@ -142,6 +143,10 @@ class CaseWorker:
         self.stats = {"done": 0, "failed": 0, "claimed": 0}
         self._stop = threading.Event()
         self._next_housekeeping = 0.0
+        # An idle worker still reports in, so health does not call it gone
+        # after CASE_WORKER_STALE_SEC (180 s) of an empty queue.
+        self.idle_heartbeat_s = max(5.0, float(idle_heartbeat_s))
+        self._next_beat = 0.0
 
     # ------------------------------------------------------------ lifecycle
 
@@ -157,6 +162,7 @@ class CaseWorker:
         os.makedirs(self.tmp_root, exist_ok=True)
         swept = sweep_case_tmp(self.tmp_root, self.tmp_sweep_age_s)
         self.store.worker_heartbeat_sync(self.worker_id, self.started_at)
+        self._next_beat = time.monotonic() + self.idle_heartbeat_s
         self._next_housekeeping = time.monotonic()              # housekeeping runs on the first loop
         log.info("Worker started", worker=self.worker_id, swept=swept, lock_ttl_s=self.lock_ttl_s,
                  timeout_s=int(self.ingest_timeout_s), in_process=self.in_process,
@@ -170,6 +176,7 @@ class CaseWorker:
                     self.housekeeping()
                     self._next_housekeeping = time.monotonic() + self.housekeeping_every_s
                 if self.run_once() is None:
+                    self.beat_if_due()
                     self._stop.wait(self.poll_s)
         finally:
             try:
@@ -177,6 +184,19 @@ class CaseWorker:
             except Exception as e:
                 log.warning("Worker row not closed", error=short_err(e))
             log.info("Worker stopped", worker=self.worker_id, **self.stats)
+
+    def beat_if_due(self) -> bool:
+        """Idle heartbeat at most every ``idle_heartbeat_s``. True when one was sent."""
+        now = time.monotonic()
+        if now < self._next_beat:
+            return False
+        self._next_beat = now + self.idle_heartbeat_s
+        try:
+            self.store.worker_heartbeat_sync(self.worker_id, self.started_at)
+            return True
+        except Exception as e:
+            log.warning("Idle heartbeat failed", worker=self.worker_id, error=short_err(e))
+            return False
 
     def run_once(self) -> Optional[str]:
         """Claim and run at most one job. ``None`` when the queue is empty."""

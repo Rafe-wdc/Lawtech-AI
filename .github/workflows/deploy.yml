@@ -195,6 +195,17 @@ jobs:
               >> /root/v2_multi_agent/logs/runner.log 2>&1 &
             echo "Runner started (PID $!)"
 
+            # Case workspace worker (workers/case_worker.py; docs/
+            # case_workspace_foundation.md). Same drain pattern: on SIGTERM the
+            # old worker finishes its current job and exits; the new one starts
+            # at once (job locks keep the two apart). With CASE_WORKSPACE_ENABLED
+            # off it logs one line and exits with code 2, which is expected.
+            pkill -TERM -f 'python -m workers.case_worker' 2>/dev/null && echo "Old case worker draining" || true
+            OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false \
+              nohup /root/v2_multi_agent/venv/bin/python -m workers.case_worker \
+              >> /root/v2_multi_agent/logs/case_worker.log 2>&1 &
+            echo "Case worker started (PID $!)"
+
             # Full restart required because preload_app=True means HUP only
             # respawns workers with the SAME preloaded code — new .py files
             # on disk are never re-imported. Stop → start ensures fresh import.

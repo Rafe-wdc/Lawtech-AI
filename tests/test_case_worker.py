@@ -375,8 +375,31 @@ def test_worker_rows_feed_the_health_entry(env, monkeypatch):
     env.store.worker_stopped_sync("w1")
     out = asyncio.run(case_health.case_workspace_check())
     assert out["status"] == "warn" and out["queue"] == {"workers_live": 0, "last_seen_age_s": None, "queued": 1,
-                                                        "running": 0, "oldest_queued_s": out["queue"]["oldest_queued_s"]}
+                                                        "scheduled": 0, "running": 0,
+                                                        "oldest_queued_s": out["queue"]["oldest_queued_s"]}
     assert out["queue"]["oldest_queued_s"] is not None
+
+
+def test_idle_worker_keeps_reporting_and_a_future_purge_is_not_waiting_on_it(env, monkeypatch):
+    import asyncio
+    from core import case_health
+    import core.case_store as cs
+    monkeypatch.setattr(cs, "get_case_store", lambda: SimpleNamespace(
+        schema_version=lambda: 4, queue_summary_sync=env.store.queue_summary_sync))
+    env.advance(600)                                                          # ten idle minutes, no beat yet
+    assert env.store.queue_summary_sync(180)["workers_live"] == 0
+    env.worker._next_beat = 0.0                                               # the interval has passed
+    assert env.worker.beat_if_due() is True and env.worker.beat_if_due() is False   # at most once per interval
+    assert env.store.queue_summary_sync(180)["workers_live"] == 1
+    # a delete queues the purge 7 days out: scheduled, not waiting on a worker
+    cid = _case(env)
+    did = _upload(env, cid, "a.pdf", make_pdf(["a"]))["doc_id"]
+    assert env.worker.run_once() == "ready"
+    assert env.client.delete(f"/pyapi/cases/{cid}/documents/{did}", headers=U1).status_code == 200
+    env.store.worker_stopped_sync("w1")
+    out = asyncio.run(case_health.case_workspace_check())
+    assert out["queue"]["queued"] == 0 and out["queue"]["scheduled"] == 1
+    assert out["status"] == "ok" and out["queue"]["oldest_queued_s"] is None
 
 
 # --- logging rule -----------------------------------------------------------------

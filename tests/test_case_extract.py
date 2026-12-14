@@ -85,6 +85,50 @@ def test_image_only_pages_are_re_read_with_selective_ocr(tmp_path, monkeypatch):
     assert out["lines"][1]["source"] == "ocr" and out["lines"][1]["text"] == "OCR-TEXT page 2"
 
 
+def _pdf_with_text_as_images(cells: int = 40) -> bytes:
+    """Page 1: a heading in the text layer and a table whose cells are small
+    pictures of text (the India Post tracking printout, 14 Dec 2026).
+    Page 2: an ordinary typed page with a logo and four small icons."""
+    import fitz
+    doc = fitz.open()
+    pg = doc.new_page()                                   # 595 x 842
+    pg.insert_text((72, 60), "Article Tracking Result", fontsize=14)
+    png = _png_bytes()
+    for k in range(cells):                                # 4 columns of 110 x 32 cells
+        x, y = 60 + (k % 4) * 120, 90 + (k // 4) * 38
+        pg.insert_image(fitz.Rect(x, y, x + 110, y + 32), stream=png, keep_proportion=False)
+    typed = doc.new_page()
+    typed.insert_text((72, 140), "An ordinary typed letter. " * 20, fontsize=9)
+    typed.insert_image(fitz.Rect(60, 30, 200, 100), stream=png, keep_proportion=False)
+    for k in range(4):
+        typed.insert_image(fitz.Rect(60 + k * 30, 780, 80 + k * 30, 800), stream=png, keep_proportion=False)
+    return doc.tobytes()
+
+
+def test_text_drawn_as_small_images_is_re_read_with_ocr(tmp_path, monkeypatch):
+    calls: dict = {}
+
+    def fake_ocr(file_path, pages, emit=None, file_name=""):
+        calls["pages"] = list(pages)
+        return {i: "Item Returned to Sender 17/11/2026 Refused" for i in pages}
+
+    monkeypatch.setattr(fp, "_vision_ocr_pdf_pages", fake_ocr)
+    out = ce.extract_document(_write(tmp_path, "t.pdf", _pdf_with_text_as_images()), "pdf", "doc-t")
+    assert calls == {"pages": [0]}                        # the pictured table only, not the typed page
+    assert out["extractor"] == "pdf_text+ocr_pages" and out["ocr_pages"] == 1
+    assert out["lines"][0]["source"] == "ocr" and "Refused" in out["lines"][0]["text"]
+    assert out["lines"][1]["source"] == "layer"
+
+
+def test_a_few_small_images_or_a_full_text_layer_do_not_trigger_ocr(tmp_path):
+    few =fp._pages_with_text_as_images(_write(tmp_path, "few.pdf", _pdf_with_text_as_images(cells=8)), ["h", "x"])
+    assert few == []                                      # 8 cells: under the count floor
+    path = _write(tmp_path, "many.pdf", _pdf_with_text_as_images())
+    assert fp._pages_with_text_as_images(path, ["h" * 601, "x"]) == []   # a real layer wins
+    assert fp._pages_with_text_as_images(path, ["h", "x"]) == [0]
+    assert fp._pages_with_text_as_images(str(tmp_path / "missing.pdf"), ["h"]) == []
+
+
 def test_whole_document_ocr_and_ocr_outage_is_transient(tmp_path, monkeypatch):
     path = _write(tmp_path, "scan.pdf", _scanned_pdf(3))
     monkeypatch.setattr(fp, "_vision_ocr_pdf_pages",

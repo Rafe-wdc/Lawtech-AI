@@ -16,6 +16,7 @@ The case workspace is a feature-flagged router inside the existing API plus a se
 | `POSTGRES_URL` | required | The case store is Postgres-only. |
 | `CASE_S3_BUCKET` | `lawttorney-cases` | Separate private bucket for case files (see Bucket below). |
 | `CASE_S3_REGION` | `S3_REGION` (`ap-south-1`) | Region of that bucket. |
+| `CASE_AWS_ACCESS_KEY_ID`, `CASE_AWS_SECRET_ACCESS_KEY` | empty | Optional key pair used only by the case client (an IAM user scoped to the case bucket). Both empty: boto3's default chain. One without the other is refused. |
 | `CASE_S3_SSE` | `AES256` | `ServerSideEncryption` value `complete` expects on HEAD; anything else is rejected as `sse_missing`. |
 | `CASE_MAX_FILE_MB` | `1024` | Per-file cap, checked at presign (declared) and complete (actual). |
 | `CASE_MAX_DOCS_PER_CASE` | `500` | Counts uploading + stored documents. |
@@ -112,7 +113,9 @@ TEST_POSTGRES_URL=postgresql://postgres:t@localhost:5433/postgres python -m pyte
 
 Without `TEST_POSTGRES_URL` the Postgres suites skip locally; with `CI=true` they fail. CI: `.github/workflows/ci-case-workspace.yml` starts a Postgres service and runs all twelve suites (PyMuPDF, python-docx and openpyxl are installed for the extraction fixtures; Vision OCR is monkeypatched, so no credentials are needed). `tests/test_case_s3.py` checks the real boto3 parameters with `botocore.stub` (no network); `tests/case_support.FakeCaseS3` stands in for S3 everywhere else.
 
-`GET /pyapi/health` carries a `case_workspace` entry: `{"status": "off"}` with the flag off; with it on, `ok` plus `schema_version`, `bucket`, `latency_ms` and `queue` (`workers_live`, `last_seen_age_s`, `queued`, `running`, `oldest_queued_s`), `warn` when jobs are queued and no worker has been seen within `CASE_WORKER_STALE_SEC` (overall health degrades), or `error` when the store is unreachable.
+`GET /pyapi/health` carries a `case_workspace` entry: `{"status": "off"}` with the flag off; with it on, `ok` plus `schema_version`, `bucket`, `latency_ms` and `queue` (`workers_live`, `last_seen_age_s`, `queued` = runnable now, `scheduled` = queued with `run_after` still ahead, such as a purge in its grace period or a retry in backoff, `running`, `oldest_queued_s`), `warn` when runnable jobs are queued and no worker has been seen within `CASE_WORKER_STALE_SEC` (overall health degrades), or `error` when the store is unreachable. An idle worker heartbeats every 60 s, so an empty queue does not make it look gone.
+
+Error bodies: case routes raise `HTTPException(detail={"code": ...})`. The gateway keeps its envelope (`error`, `message`, `request_id`), puts the specific code in `error` and adds the object as `detail`, so clients read `detail.code`. Request-validation failures on `/pyapi/cases` answer `detail: {"code": "validation_error", "fields": [...]}` and their request body is never logged (case titles, filenames).
 
 ## Logging rule
 
@@ -147,7 +150,7 @@ python -m workers.case_worker --once     # claim and run at most one job, print 
 python -m workers.case_worker --types purge
 ```
 
-Deployment: `deploy/systemd/lawttorney-case-worker.service` (enable when the flag goes on; `TimeoutStopSec=90` covers the shutdown grace) or the `case-worker` service in `deploy/docker-compose.prod.yml` under the `cases` profile. The worker refuses to start with `CASE_WORKSPACE_ENABLED` off.
+Deployment: `deploy/systemd/lawttorney-case-worker.service` (enable when the flag goes on; `TimeoutStopSec=90` covers the shutdown grace) or the `case-worker` service in `deploy/docker-compose.prod.yml` under the `cases` profile. On the dev box, `.github/workflows/deploy.yml` restarts it on every deploy like the background runner (SIGTERM drain, then `nohup python -m workers.case_worker >> logs/case_worker.log`). The worker refuses to start with `CASE_WORKSPACE_ENABLED` off (exit code 2).
 
 **Job lifecycle.** `claim_job_sync` is the only `SKIP LOCKED` query: it takes the next `queued` job whose `run_after` has passed, or a `running` job whose `lock_expires_at` has passed (dead worker; the lost attempt is written to `history` with `worker_lost`). Every claim counts an attempt. A guard thread renews the lock every `ttl/3`; if a renewal fails the job belongs to someone else and the worker writes nothing more for it (the extraction child is killed). `finish_job_sync` is guarded by `locked_by`, so a late finish after a reclaim is ignored.
 
@@ -166,7 +169,7 @@ Deployment: `deploy/systemd/lawttorney-case-worker.service` (enable when the fla
 
 Why a child process: PyMuPDF, python-docx and a stuck Gemini call cannot be interrupted from a thread, and restarting the whole worker would abort the other jobs in flight. The parent polls the child, kills it (`Process.kill`) on `CASE_INGEST_TIMEOUT_SEC`, on a lost lock or on shutdown, and reads the result from `case_tmp/{job_id}/result.json`; a child that dies without a result is a transient `extract_error`.
 
-PDF policy (same as the chat upload path): text layer per page plus raster coverage; pages whose layer is a scanner app's junk OCR and image-backed pages with no layer are re-read with Vision OCR one page at a time (cached per file hash and page in `chroma_store/.ocr_cache`); a garbled non-Latin layer or junk on most pages sends the whole file to OCR. OCR that returns nothing for the whole file (or for three or more pages) is `ocr_error`, transient, so an expired key retries instead of producing an empty sidecar.
+PDF policy (the chat upload path's, plus one case-only rule): text layer per page plus raster coverage; pages whose layer is a scanner app's junk OCR, image-backed pages with no layer, and (case workspace only, 14 Dec 2026) pages whose text is drawn as 20 or more small images covering 10% of the page over a layer of at most 600 characters (the India Post tracking printout) are re-read with Vision OCR one page at a time (cached per file hash and page in `chroma_store/.ocr_cache`); a garbled non-Latin layer or junk on most pages sends the whole file to OCR. OCR that returns nothing for the whole file (or for three or more pages) is `ocr_error`, transient, so an expired key retries instead of producing an empty sidecar.
 
 **Sidecar** `cases/{case_id}/extracted/{doc_id}/text.jsonl`, one JSON object per line, `doc_id` on every line:
 

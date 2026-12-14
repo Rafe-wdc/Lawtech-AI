@@ -107,23 +107,33 @@ _HTTP_ERROR_CODES: dict[int, str] = {
 }
 
 
-def _error_response(status_code: int, error: str, message: str, request_id: str = "") -> JSONResponse:
+def _error_response(status_code: int, error: str, message: str, request_id: str = "",
+                    detail: Optional[dict] = None) -> JSONResponse:
     """Return a uniform error JSON body across all error handlers.
 
     Brand/model tokens are scrubbed from `message` so that wrapped
     upstream SDK errors (e.g. "google.genai.errors.PermissionDenied") do
     not leak the underlying provider to clients. `error` is a short
     machine code we control, so it does not need redaction.
+
+    ``detail`` (optional) is a structured body we built ourselves, such as the
+    case workspace's ``{"code": "mime_mismatch", ...}``; it is added beside the
+    envelope as an object, never flattened into ``message``.
     """
     from core.redact import redact_brands
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "error": error,
-            "message": redact_brands(message),
-            "request_id": request_id,
-        },
-    )
+    content = {
+        "error": error,
+        "message": redact_brands(message),
+        "request_id": request_id,
+    }
+    if detail is not None:
+        content["detail"] = detail
+    return JSONResponse(status_code=status_code, content=content)
+
+
+# Case workspace routes: request bodies carry client data (case titles,
+# filenames), which are never logged, so the 422 diagnostics skip the body.
+_NO_BODY_LOG_PREFIXES = ("/pyapi/cases",)
 
 
 # --- Rate Limiter (key by API key or IP; admin keys get distinct bucket) ---
@@ -267,6 +277,15 @@ async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
 async def http_exception_handler(request: Request, exc: HTTPException):
     req_id = getattr(request.state, "request_id", "")
     error_code = _HTTP_ERROR_CODES.get(exc.status_code, f"http_{exc.status_code}")
+    if isinstance(exc.detail, dict):
+        # Structured detail (the case workspace raises {"code": ..., ...}):
+        # the specific code becomes `error` and the object is kept as
+        # `detail`, so clients read detail.code instead of parsing a string.
+        code = exc.detail.get("code")
+        if isinstance(code, str) and code:
+            error_code = code
+        message = str(exc.detail.get("message") or error_code)
+        return _error_response(exc.status_code, error_code, message, req_id, detail=exc.detail)
     return _error_response(exc.status_code, error_code, str(exc.detail), req_id)
 
 
@@ -287,7 +306,10 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     cached_body = getattr(request.state, "cached_body", None)
     body_size = len(cached_body) if cached_body is not None else None
     body_preview = None
-    if cached_body is not None:
+    no_body = request.url.path.startswith(_NO_BODY_LOG_PREFIXES)
+    if no_body:
+        body_preview = "<not logged: case workspace>"
+    elif cached_body is not None:
         try:
             body_preview = cached_body.decode("utf-8", errors="replace")
         except Exception as e:
@@ -305,6 +327,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         body=body_preview,
         errors=field_errors,
     )
+    if no_body:
+        # Same {"detail": {"code": ...}} shape as every other case-workspace error.
+        fields = [{"loc": list(e.get("loc") or []), "msg": e.get("msg"), "type": e.get("type")}
+                  for e in errors]
+        return _error_response(422, "validation_error", message, req_id,
+                               detail={"code": "validation_error", "fields": fields})
     return _error_response(422, "validation_error", message, req_id)
 
 

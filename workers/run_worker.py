@@ -328,6 +328,8 @@ class RunWorker:
         memory_check_every_s: float = 30.0,
         watchdog: Callable[[], object] | None = None,
         watchdog_every_s: float = 0.0,
+        side_loops: list[Callable[[asyncio.Event], Awaitable[None]]] | None = None,
+        side_stop_timeout_s: float = 150.0,
     ):
         self.store = store
         self.executor = executor
@@ -352,6 +354,12 @@ class RunWorker:
         self.memory_check_every_s = memory_check_every_s
         self.watchdog = watchdog
         self.watchdog_every_s = watchdog_every_s
+        # Work beside the runs (the background page reader,
+        # core/file_ocr_jobs.py). Each gets the stop event and returns at its
+        # next safe point once it is set; after the drain they get
+        # `side_stop_timeout_s`, then are cancelled.
+        self.side_loops = list(side_loops or [])
+        self.side_stop_timeout_s = side_stop_timeout_s
         self.recycle_requested = False        # main() replaces the process after the drain
         self._started_at = time.monotonic()
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
@@ -402,11 +410,21 @@ class RunWorker:
             # Runs until the drain ends: a long drain is not a freeze.
             loops.append(asyncio.create_task(self._every(self.watchdog_every_s, self._watchdog_ping),
                                              name="watchdog"))
+        side = [asyncio.create_task(fn(self._stopping), name=f"side-{i}")
+                for i, fn in enumerate(self.side_loops)]
         try:
             await self._liveness()
             await self._claim_loop()
             await self._drain()
         finally:
+            if side:
+                _, still = await asyncio.wait(side, timeout=self.side_stop_timeout_s)
+                if still:
+                    log.warning("Side work did not stop in time; cancelling it",
+                                count=len(still))
+                    for t in still:
+                        t.cancel()
+                await asyncio.gather(*side, return_exceptions=True)
             for t in loops:
                 t.cancel()
             await asyncio.gather(*loops, return_exceptions=True)
@@ -712,6 +730,14 @@ async def _amain() -> bool:
     from core.run_outbox import OutboxDispatcher
     dispatcher = OutboxDispatcher(store)
 
+    side_loops = []
+    file_ocr = None
+    if S.FILE_OCR_JOBS and S.BACKGROUND_RUNS:
+        from core.file_ocr_jobs import make_file_ocr_runner
+        file_ocr = make_file_ocr_runner(store, worker_id=f"{socket.gethostname()}:{os.getpid()}")
+        file_ocr.jobs.ensure_schema()
+        side_loops.append(file_ocr.run)
+
     worker = RunWorker(
         store, executor,
         concurrency=S.RUNNER_CONCURRENCY,
@@ -728,6 +754,7 @@ async def _amain() -> bool:
         recycle_min_uptime_s=S.RUNNER_RECYCLE_MIN_UPTIME_S,
         watchdog=(lambda: sd_notify(b"WATCHDOG=1")) if wd_every else None,
         watchdog_every_s=wd_every,
+        side_loops=side_loops,
     )
     log.info("Runner limits", generation=os.environ.get("RUNNER_GENERATION", "1"),
              recycle_mb=S.RUNNER_RECYCLE_MB, watchdog_every_s=wd_every,

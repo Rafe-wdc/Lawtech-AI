@@ -141,6 +141,9 @@ OCR_CACHE_VERSION = "v3"
 # passes this gate. `chars_per_megapixel` is logged on every image so that
 # failure mode is measurable before deciding whether it needs solving.
 OCR_STATUS_UNREADABLE = "ocr_unreadable"
+# Some of a PDF's pages are being read in the background (core/file_ocr_jobs);
+# "complete" when the full text has replaced the partial one.
+OCR_STATUS_PENDING = "pending"
 
 # ChromaDB chunk size for evidence PDFs. Raised to 15000 in the RAG
 # attachment routing plan (docs/rag_attachment_routing_plan.md, Phase A,
@@ -324,6 +327,41 @@ def _extracted_text_entry(pf: ProcessedFile) -> dict:
         entry["pages_late"] = list(pf.pages_late)
         entry["pages_pending"] = list(pf.pages_pending)
     return entry
+
+
+def _queue_late_pages(pf: ProcessedFile, thread_id: str, text: str) -> str:
+    """Hand a PDF's pages not read in time to the background reader
+    (core/file_ocr_jobs.py). On success the pages move from `pages_late` to
+    `pages_pending` and the returned text marks them still-being-read; on
+    any failure (jobs off, no runner alive, database error) nothing changes
+    and the pages stay not-read-in-time, which tells the user to send the
+    file again. Blocking (database): call it in a thread."""
+    if not pf.pages_late or not thread_id or not pf.file_id:
+        return text
+    try:
+        from core.file_ocr_jobs import (
+            get_file_ocr_jobs, jobs_enabled, mark_pending, runner_alive,
+        )
+        if not jobs_enabled():
+            return text
+        jobs = get_file_ocr_jobs()
+        if not runner_alive(jobs.store):
+            log.warning("Pages not read in time, and no runner to read them later",
+                        file=pf.original_name, pages=len(pf.pages_late))
+            return text
+        pages0 = [p - 1 for p in pf.pages_late]
+        jobs.enqueue(thread_id=thread_id, file_id=pf.file_id,
+                     file_name=pf.original_name,
+                     pdf_path=pf.ocr_path or pf.local_path,
+                     page_count=pf.page_count, pages=pages0)
+    except Exception as e:
+        log.error("Could not queue the pages not read in time",
+                  file=pf.original_name, error=str(e)[:200])
+        return text
+    pf.pages_pending = list(pf.pages_late)
+    pf.pages_late = []
+    pf.ocr_status = OCR_STATUS_PENDING
+    return mark_pending(text, pages0)
 
 
 def _unread_pages_message(name: str, page_count: int, failed, late,
@@ -1756,6 +1794,7 @@ def _vision_ocr_pdf_pages(
     budget_s: Optional[float] = None,
     failed: Optional[set] = None,
     timed_out: Optional[set] = None,
+    max_workers: Optional[int] = None,
 ) -> dict[int, str]:
     """Vision OCR for a SUBSET of a PDF's pages.
 
@@ -1778,7 +1817,8 @@ def _vision_ocr_pdf_pages(
     time - "" alone cannot tell those from a page that is simply blank.
     `timed_out`, when passed, receives the pages the time ran out on instead
     (they are not in `failed` then): those can still be read later, the
-    errored ones need a clearer copy.
+    errored ones need a clearer copy. `max_workers` overrides the pages
+    read at once (the background reader uses fewer than an upload).
     """
     import contextvars as _ctxvars
     from core.clients import get_gemini_vision
@@ -1857,7 +1897,8 @@ def _vision_ocr_pdf_pages(
         done = 0
         deadline = (time.monotonic() + budget_s) if budget_s is not None else None
         with log_time(log, "Selective Vision OCR", pages=len(todo)):
-            executor = ThreadPoolExecutor(max_workers=VISION_PAGE_MAX_CONCURRENT)
+            executor = ThreadPoolExecutor(
+                max_workers=max_workers or VISION_PAGE_MAX_CONCURRENT)
             try:
                 futures = {
                     executor.submit(
@@ -3441,6 +3482,8 @@ async def process_files(
                         pf.pages_late = sorted(i + 1 for i in _late_unread)
                         pf.pages_failed = sorted(
                             i + 1 for i in _unread_set - _late_unread)
+                        text = await asyncio.to_thread(
+                            _queue_late_pages, pf, thread_id, text)
                         _ill = sum(count_illegible_markers(per_page_texts[_i])
                                    for _i in _targets)
                         log.info("Selective OCR spliced into text layer",
@@ -3452,7 +3495,8 @@ async def process_files(
                             _unread.sort()
                             _msg = _unread_pages_message(
                                 pf.original_name, page_count,
-                                pf.pages_failed, pf.pages_late)
+                                pf.pages_failed, pf.pages_late,
+                                pf.pages_pending)
                             if _ill >= _ILLEGIBLE_WARN_THRESHOLD * len(_targets):
                                 _msg = (_msg + " " if _msg else "") + (
                                     f"{_ill} passages on the pages read are "
@@ -3466,6 +3510,7 @@ async def process_files(
                                 "unread_pages": [i + 1 for i in _unread],
                                 "pages_failed": list(pf.pages_failed),
                                 "pages_late": list(pf.pages_late),
+                                "pages_pending": list(pf.pages_pending),
                                 "illegible_markers": _ill,
                                 "page_count": page_count,
                             })
@@ -3638,6 +3683,8 @@ async def process_files(
                                            if i in _scan_late)
                     pf.pages_failed = sorted(i + 1 for i in _scan_unread
                                              if i not in _scan_late)
+                    text = await asyncio.to_thread(
+                        _queue_late_pages, pf, thread_id, text)
                     _scan_read = sum(1 for _t in _scan_pages.values() if (_t or "").strip())
                     log.info("Scanned PDF read page by page",
                              file=pf.original_name, pages=page_count,
@@ -3649,7 +3696,10 @@ async def process_files(
                     # the readability gate below must not tell the user the
                     # document is unclear and offer "use it anyway".
                     _scan_timed_out = not _scan_read and bool(_scan_unread)
-                    _skip_store = _scan_timed_out
+                    # Pages being read in the background: store the marked
+                    # text anyway, so a follow-up question finds the file
+                    # (and says it is still being read) before they are in.
+                    _skip_store = _scan_timed_out and not pf.pages_pending
                     if not _scan_read:
                         # Nothing came back. Out of time: keep the marked
                         # pages, so the file still reaches the agents and the
@@ -3658,7 +3708,22 @@ async def process_files(
                         # text empty for the readability gate below, as before.
                         if not _scan_timed_out:
                             text = ""
-                        if _scan_unread:
+                        if _scan_unread and pf.pages_pending:
+                            emit({
+                                "type": "file_processing",
+                                "stage": "partial_read_warning",
+                                "message": _unread_pages_message(
+                                    pf.original_name, page_count,
+                                    pf.pages_failed, pf.pages_late,
+                                    pf.pages_pending),
+                                "file": pf.original_name,
+                                "unread_pages": [i + 1 for i in _scan_unread],
+                                "pages_failed": list(pf.pages_failed),
+                                "pages_late": list(pf.pages_late),
+                                "pages_pending": list(pf.pages_pending),
+                                "page_count": page_count,
+                            })
+                        elif _scan_unread:
                             emit({
                                 "type": "file_processing",
                                 "stage": "ocr_failed",
@@ -3676,11 +3741,13 @@ async def process_files(
                             "stage": "partial_read_warning",
                             "message": _unread_pages_message(
                                 pf.original_name, page_count,
-                                pf.pages_failed, pf.pages_late),
+                                pf.pages_failed, pf.pages_late,
+                                pf.pages_pending),
                             "file": pf.original_name,
                             "unread_pages": [i + 1 for i in _scan_unread],
                             "pages_failed": list(pf.pages_failed),
                             "pages_late": list(pf.pages_late),
+                            "pages_pending": list(pf.pages_pending),
                             "page_count": page_count,
                         })
 
@@ -4176,6 +4243,14 @@ async def process_files(
         # ocr_status is NOT part of save_thread_file's INSERT column list, so
         # it has to be written afterwards via its own UPDATE — which requires
         # the row to already exist. Hence this sits below the save, not above.
+        if pf.ocr_status == OCR_STATUS_PENDING:
+            try:
+                await chat_store.update_ocr_status(
+                    thread_id, pf.file_id, OCR_STATUS_PENDING,
+                )
+            except Exception as e:
+                log.warning("Could not persist pending OCR status",
+                            file=pf.original_name, error=str(e)[:200])
         if pf.ocr_status == OCR_STATUS_UNREADABLE:
             try:
                 await chat_store.update_ocr_status(

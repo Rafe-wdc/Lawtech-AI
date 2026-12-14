@@ -152,6 +152,23 @@ def _rm_file_safe(path: Path, result: SweepResult) -> None:
 # Sweepers
 # ---------------------------------------------------------------------
 
+def _threads_with_pages_being_read() -> set[str] | None:
+    """Threads whose uploaded PDF a background page reader still has to
+    read (core/file_ocr_jobs.py): their uploads folder must stay. An empty
+    set when background reading is off; None when the job table cannot be
+    read."""
+    try:
+        from core import settings as S
+        if not S.FILE_OCR_JOBS:
+            return set()
+        from core.file_ocr_jobs import get_file_ocr_jobs
+        return get_file_ocr_jobs().open_thread_ids()
+    except Exception as e:
+        log.warning("GC: could not read background page jobs; keeping uploads",
+                    error=short_err(e))
+        return None
+
+
 def sweep_uploads(ttl_days: int = None, dry_run: bool = False) -> SweepResult:
     """Delete `uploads/{thread_id}/` dirs older than `ttl_days`.
 
@@ -166,11 +183,18 @@ def sweep_uploads(ttl_days: int = None, dry_run: bool = False) -> SweepResult:
     root = Path(UPLOADS_ROOT)
     if not root.exists():
         return r
+    keep = _threads_with_pages_being_read()
+    if keep is None:
+        # Cannot tell which uploads a background page reader still needs:
+        # delete nothing this round rather than a PDF it is reading.
+        return r
     cutoff = _now_epoch() - (ttl_days * 86400)
     for child in root.iterdir():
         if not child.is_dir():
             continue
         r.scanned += 1
+        if child.name in keep:
+            continue
         if not _mtime_older_than(child, cutoff):
             continue
         if dry_run:

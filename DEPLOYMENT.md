@@ -336,6 +336,32 @@ Others (`RUN_TOKEN_FLUSH_MS`, `RUN_WATCHER_TTL_S`, `RUN_EVENT_RETENTION_DAYS`,
 `RUN_QUEUE_MAX_WAIT_S`, `RUNNER_WARMUP`, `USER_JWT_*`) are documented in
 `core/settings.py`.
 
+#### Background page reading (`FILE_OCR_JOBS`)
+
+A scanned upload too large to read inside the 240 s file budget is answered
+from the pages read in time; the answer opens with "Pages not read" and the
+count still being read. The rest are queued in `file_ocr_jobs` (same
+database as `runs`) and the runner reads them after the answer, beside its
+runs. When every page has been tried, the file's text and ChromaDB
+collection are replaced (`thread_files.ocr_status` = `complete`) and the next
+question on the thread uses every page. A runner restart or recycle loses no
+page: progress is saved per slice and finished pages are in the OCR cache.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `FILE_OCR_JOBS` | `auto` | `auto` = on when `BACKGROUND_RUNS` is on; `off` = pages not read in time are only reported ("send the file again") |
+| `FILE_OCR_JOB_CONCURRENCY` | `8` | pages read at once by the background reader (uploads read 12) |
+| `FILE_OCR_JOB_SLICE_PAGES` | `48` | pages read between two progress saves |
+| `FILE_OCR_JOB_PAGE_ATTEMPTS` | `3` | tries per page before it is reported as unreadable |
+| `FILE_OCR_JOB_MAX_CLAIMS` | `6` | runner crashes per job before it is closed with what was read |
+| `FILE_OCR_JOB_LEASE_S` | `180` | job lease; a dead runner's job is taken over after it expires |
+
+Grep for: `Background page reading queued` / `claimed` / `progress` /
+`finished` (one job), `paused for a runner stop` (recycle or deploy),
+`lost its lease`, `Replaced collection deleted`. Jobs:
+`SELECT status, count(*) FROM file_ocr_jobs GROUP BY status;`. Uploads of a
+thread with an open job are not swept by the file GC.
+
 ### Memory
 
 The runner loads its own copy of the embedding models (~1.4 GB; gunicorn's

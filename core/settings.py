@@ -433,6 +433,30 @@ RUN_STRANDED_CHECK_S = float(os.getenv("RUN_STRANDED_CHECK_S", "30"))
 RUNNER_RECYCLE_MB = int(os.getenv("RUNNER_RECYCLE_MB", "3072"))
 RUNNER_RECYCLE_MIN_UPTIME_S = int(os.getenv("RUNNER_RECYCLE_MIN_UPTIME_S", "600"))
 RUN_MAX_ATTEMPTS = max(1, int(os.getenv("RUN_MAX_ATTEMPTS", "2")))   # retry only before output
+# Background reading of scanned pages (core/file_ocr_jobs.py). A scanned
+# bundle too large to read inside the upload's time is answered from the
+# pages read so far; the rest are queued and the runner reads them after the
+# answer, page by page, saving each slice, so a restart never reads a page
+# twice. The file's text is then replaced by the full text and the next
+# question uses every page. "auto": on when BACKGROUND_RUNS is on (the
+# runner does the reading).
+_FILE_OCR_JOBS_RAW = os.getenv("FILE_OCR_JOBS", "auto").strip().lower()
+FILE_OCR_JOBS = (BACKGROUND_RUNS if _FILE_OCR_JOBS_RAW == "auto"
+                 else _FILE_OCR_JOBS_RAW in ("1", "true", "yes", "on"))
+# Pages read at once by the background reader (one job at a time per
+# runner). Below the upload reader's 12 so answers being read in the
+# foreground keep most of the model's throughput.
+FILE_OCR_JOB_CONCURRENCY = max(1, int(os.getenv("FILE_OCR_JOB_CONCURRENCY", "8")))
+# Pages read between two saves of the job's progress.
+FILE_OCR_JOB_SLICE_PAGES = max(1, int(os.getenv("FILE_OCR_JOB_SLICE_PAGES", "48")))
+# Tries per page (a failed call or a stall) before it is reported as
+# could-not-be-read.
+FILE_OCR_JOB_PAGE_ATTEMPTS = max(1, int(os.getenv("FILE_OCR_JOB_PAGE_ATTEMPTS", "3")))
+# Claims per job (each runner crash or lost lease is one) before it is
+# finished with whatever was read.
+FILE_OCR_JOB_MAX_CLAIMS = max(1, int(os.getenv("FILE_OCR_JOB_MAX_CLAIMS", "6")))
+FILE_OCR_JOB_LEASE_S = max(30, int(os.getenv("FILE_OCR_JOB_LEASE_S", "180")))
+FILE_OCR_JOB_POLL_S = float(os.getenv("FILE_OCR_JOB_POLL_S", "5"))
 RUN_TOKEN_FLUSH_MS = int(os.getenv("RUN_TOKEN_FLUSH_MS", "250"))
 RUN_TOKEN_FLUSH_BYTES = int(os.getenv("RUN_TOKEN_FLUSH_BYTES", "2048"))
 RUN_WATCHER_TTL_S = int(os.getenv("RUN_WATCHER_TTL_S", "15"))

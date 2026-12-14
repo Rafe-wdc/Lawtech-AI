@@ -518,6 +518,12 @@ CASE_AUDIT_VIEW_WINDOW_SEC = int(os.getenv("CASE_AUDIT_VIEW_WINDOW_SEC", "900") 
 # Keys are always `cases/{case_id}/...` inside this bucket (no prefix setting).
 CASE_S3_BUCKET = os.getenv("CASE_S3_BUCKET", "lawttorney-cases").strip()
 CASE_S3_REGION = os.getenv("CASE_S3_REGION", "").strip() or S3_REGION
+# Optional key pair for the case bucket only (an IAM user scoped to it). Set
+# both and only the case client uses them, so they never mix with any other
+# AWS_* key on the box; leave both empty for boto3's default chain (instance
+# role, AWS_* env vars, profile). Setting one without the other is refused.
+CASE_AWS_ACCESS_KEY_ID = os.getenv("CASE_AWS_ACCESS_KEY_ID", "").strip()
+CASE_AWS_SECRET_ACCESS_KEY = _MaskedStr(os.getenv("CASE_AWS_SECRET_ACCESS_KEY", "").strip())
 
 # Slice 2: uploads (presign / complete / download / soft delete)
 CASE_S3_SSE = os.getenv("CASE_S3_SSE", "AES256").strip() or "AES256"          # expected ServerSideEncryption at complete

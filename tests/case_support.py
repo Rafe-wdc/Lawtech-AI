@@ -409,7 +409,8 @@ class FakeCaseStore:
         return {
             "workers_live": len(live),
             "last_seen_age_s": round((now - max(w["last_seen_at"] for w in active)).total_seconds(), 1) if active else None,
-            "queued": len(queued), "running": sum(1 for j in self.jobs if j["status"] == "running"),
+            "queued": len(runnable), "scheduled": len(queued) - len(runnable),
+            "running": sum(1 for j in self.jobs if j["status"] == "running"),
             "oldest_queued_s": round((now - min(j["run_after"] for j in runnable)).total_seconds(), 1) if runnable else None,
         }
 

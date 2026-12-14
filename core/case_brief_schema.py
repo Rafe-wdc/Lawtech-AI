@@ -16,7 +16,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Certainty = Literal["document", "inferred", "client_word"]
 Priority = Literal["high", "medium", "low"]
@@ -35,11 +35,40 @@ AnchorKind = Literal[
 ]
 
 
+QUOTE_MAX = 240
+
+
+def _clip_quote(v):
+    """Google does not enforce maxLength in structured output, and on 14 Dec 2026
+    two of three live briefs on one cheque file were thrown away whole for a
+    single quote of 250-400 characters. An over-long quote is cut at a word
+    (still exact words from the page, a prefix) and marked with an ellipsis."""
+    if not isinstance(v, str) or len(v) <= QUOTE_MAX:
+        return v
+    cut = v[:QUOTE_MAX - 1]
+    space = cut.rfind(" ")
+    if space >= QUOTE_MAX // 2:
+        cut = cut[:space]
+    return cut.rstrip(" ,;:") + "…"
+
+
 class Cite(BaseModel):
     """A page in the uploaded file: pack label (D1, D2, ...) and 1-based page."""
     doc: str = Field(..., description="pack label, e.g. D3")
     page: Optional[int] = Field(None, ge=1)
-    quote: Optional[str] = Field(None, max_length=240, description="short exact words from that page")
+    quote: Optional[str] = Field(None, max_length=QUOTE_MAX, description="short exact words from that page")
+
+    # The limits above stay in the schema the model sees; parsing repairs the
+    # two the model breaks instead of failing the whole brief.
+    @field_validator("quote", mode="before")
+    @classmethod
+    def _quote(cls, v):
+        return _clip_quote(v)
+
+    @field_validator("page", mode="before")
+    @classmethod
+    def _page(cls, v):
+        return None if isinstance(v, (int, float)) and not isinstance(v, bool) and v < 1 else v
 
 
 class Party(BaseModel):

@@ -116,6 +116,31 @@ def test_singleton_refuses_an_empty_bucket(monkeypatch):
     monkeypatch.setattr(case_s3, "_s3", None)
 
 
+def test_case_only_key_pair_is_used_when_set_and_half_a_pair_is_refused(monkeypatch):
+    # Dummy values; boto3 builds the client offline.
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAOTHERPIPELINE000")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "other-pipeline-secret")
+    monkeypatch.setattr(case_s3, "_s3", None)
+    monkeypatch.setattr(case_s3._settings, "CASE_S3_BUCKET", "lawttorney-cases", raising=False)
+    monkeypatch.setattr(case_s3._settings, "CASE_S3_REGION", "ap-south-1", raising=False)
+    monkeypatch.setattr(case_s3._settings, "CASE_AWS_ACCESS_KEY_ID", "AKIACASEONLY00000000", raising=False)
+    monkeypatch.setattr(case_s3._settings, "CASE_AWS_SECRET_ACCESS_KEY", "case-only-secret", raising=False)
+    inst = case_s3.get_case_s3()
+    creds = inst.client()._request_signer._credentials
+    assert creds.access_key == "AKIACASEONLY00000000"               # not the AWS_* pair in the environment
+    monkeypatch.setattr(case_s3, "_s3", None)
+    # neither set: boto3's default chain (here the AWS_* env pair)
+    monkeypatch.setattr(case_s3._settings, "CASE_AWS_ACCESS_KEY_ID", "", raising=False)
+    monkeypatch.setattr(case_s3._settings, "CASE_AWS_SECRET_ACCESS_KEY", "", raising=False)
+    assert case_s3.get_case_s3().client()._request_signer._credentials.access_key == "AKIAOTHERPIPELINE000"
+    monkeypatch.setattr(case_s3, "_s3", None)
+    # half a pair fails closed
+    monkeypatch.setattr(case_s3._settings, "CASE_AWS_ACCESS_KEY_ID", "AKIACASEONLY00000000", raising=False)
+    with pytest.raises(RuntimeError, match="both"):
+        case_s3.get_case_s3()
+    monkeypatch.setattr(case_s3, "_s3", None)
+
+
 # --- slice 3: worker-side download and purge -------------------------------------
 
 def test_download_to_file_streams_and_hashes(s3, tmp_path):

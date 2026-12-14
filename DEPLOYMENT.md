@@ -367,9 +367,15 @@ no switch). Each call drafts from selected pages, ranked with
 `gemini-embedding-001` on `GOOGLE_API_KEY` (about $0.15 per million tokens:
 roughly 20 cents for a 1,000-page Marathi bundle, paid once per upload; later
 section calls reuse the vectors). `SOURCE_SELECTION_EMBED_MODEL` and
-`SOURCE_SELECTION_EMBED_TIMEOUT_S` (90) override. Grep for `drafting from
-selected pages` (one line per call, with pages kept per document) and
-`embeddings unavailable` (pages were spread evenly instead).
+`SOURCE_SELECTION_EMBED_TIMEOUT_S` (90) override. Each page is also rated
+0-3 for the lawyer's request by the fast model (`GEMINI_FLASH_LITE_MODEL`,
+or `SOURCE_SELECTION_RATE_MODEL`), once per draft and beside the embeddings:
+about 20-25 s and roughly 40 cents for 1,400 pages, on the first section call
+only. `SOURCE_SELECTION_RATE=off` ranks by likeness alone;
+`SOURCE_SELECTION_RATE_TIMEOUT_S` (120). Grep for `drafting from selected
+pages` (one line per call, with pages kept per document and the rating
+counts), `embeddings unavailable` (pages were spread evenly instead) and
+`page ratings unavailable` / `some page ratings missing`.
 
 ### Memory
 

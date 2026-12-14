@@ -3419,6 +3419,7 @@ async def _generate_section_pair(
             with log_time(log, f"Attachment retrieval ({section_label})"):
                 _reduced, _rinfo = await asyncio.to_thread(
                     _retrieve_source_for_pair, user_facts, _brief, _target_chars,
+                    request=query,
                 )
             # The selected text opens with a SOURCE SELECTION line and names
             # every run of pages left out; nothing more to add here.
@@ -3727,12 +3728,16 @@ def _single_pass_limit(user_facts: str) -> int:
 
 
 def _select_source_for_call(user_facts: str, queries: list[str], target_chars: int,
-                            *, where: str, embed=None) -> tuple[str, dict]:
+                            *, where: str, embed=None, request: str | None = None,
+                            ) -> tuple[str, dict]:
     """The uploaded text cut down to ``target_chars`` by page selection
     (core/source_selection.py), recorded for the draft's selected-pages note
-    and logged. Runs in the caller's thread; wrap in ``asyncio.to_thread``."""
+    and logged. ``request`` is the lawyer's instruction the pages are rated
+    against (the same for every call of one draft, so the ratings are paid
+    for once). Runs in the caller's thread; wrap in ``asyncio.to_thread``."""
     from core.source_selection import record, select_source
-    reduced, info = select_source(user_facts, queries, target_chars, embed=embed)
+    reduced, info = select_source(user_facts, queries, target_chars, embed=embed,
+                                  request=request)
     record(info)
     log.warning(
         "Uploaded documents too long for one call: drafting from selected pages",
@@ -3740,7 +3745,8 @@ def _select_source_for_call(user_facts: str, queries: list[str], target_chars: i
         chars_after=info.get("chars_after"), target_chars=target_chars,
         units_total=info.get("units_total"), units_kept=info.get("units_kept"),
         units_pinned=info.get("units_pinned"), rank_s=info.get("rank_s"),
-        embed_cache=info.get("embed_cache"),
+        embed_cache=info.get("embed_cache"), rate_cache=info.get("rate_cache"),
+        ratings=info.get("ratings"), rate_error=info.get("rate_error"),
         docs=[f"{d['name'][:40]}:{len(d['kept'])}/{d['total']}" for d in info.get("docs", [])],
     )
     return reduced, info
@@ -3758,6 +3764,7 @@ def _retrieve_source_for_pair(
     query_text: str,
     target_chars: int,
     embed=None,
+    request: str | None = None,
 ) -> tuple[str, dict]:
     """Reduce `user_facts` to about `target_chars` for one section call.
 
@@ -3773,7 +3780,7 @@ def _retrieve_source_for_pair(
     Returns (reduced_text, info).
     """
     return _select_source_for_call(user_facts, [query_text], target_chars,
-                                   where="pair_preflight", embed=embed)
+                                   where="pair_preflight", embed=embed, request=request)
 
 
 # ---------------------------------------------------------------------------
@@ -4613,7 +4620,7 @@ async def _generate_sectionwise(
             ]
             pair_user_facts, _ = await asyncio.to_thread(
                 _select_source_for_call, pair_user_facts, _queries, _pair_budget,
-                where=f"section_pair:{position_start}",
+                where=f"section_pair:{position_start}", request=query,
             )
 
         # One retry per pair (Buglist Phase 2). The first attempt uses
@@ -5000,7 +5007,7 @@ async def _generate_draft_modification(
         # for, plus every document's opening pages.
         user_facts, _ = await asyncio.to_thread(
             _select_source_for_call, user_facts, [user_directive[:2000]],
-            _mod_budget, where="modification",
+            _mod_budget, where="modification", request=user_directive,
         )
     new_source_block = (
         user_facts.strip() if user_facts and user_facts.strip()
@@ -5375,7 +5382,7 @@ async def _generate_draft(
             _single_facts, _ = await asyncio.to_thread(
                 _select_source_for_call, user_facts,
                 [query[:2000], (english_query or "")[:2000]], _call_budget,
-                where="single_pass",
+                where="single_pass", request=query,
             )
         return await _generate_single_pass(
             query=query,

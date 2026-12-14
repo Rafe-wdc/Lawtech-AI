@@ -278,10 +278,13 @@ judge call that decides single-pass vs per-section. Before touching
    selected pages, never refused and never cut to their first N characters
    (`core/source_selection.py`; limits in `_call_source_budget`). Each call
    keeps every document's name and reading-status lines, its opening pages,
-   small documents whole, and the pages that best match its sections and the
-   request (gemini-embedding-001; MiniLM cannot match an English brief to a
-   Marathi page), word for word and in order, with every left-out run of
-   pages named. The draft opens with the `**Drafted from selected pages.**`
+   small documents whole, and, in each document's share of the room, its
+   pages rated most needed for the request (a 0-3 fast-model rating, once
+   per draft) and then most like the call's sections (gemini-embedding-001;
+   MiniLM cannot match an English brief to a Marathi page), word for word
+   and in order, with every left-out run of pages named. Likeness alone
+   left the charge sheet's call-record and phone-extraction pages out of
+   every call. The draft opens with the `**Drafted from selected pages.**`
    lawyer's note naming the pages no part of it used. Pages are sent or left
    out, never summarised, so this invariant holds for every page sent. Anti-substitution
    discipline (do not swap in canonical example names like Sneha/Priyanka/

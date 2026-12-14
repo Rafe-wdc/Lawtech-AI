@@ -1448,7 +1448,8 @@ class TestPreflightBudget:
                    side_effect=_fake_single), \
              patch("agents.drafting._generate_sectionwise",
                    side_effect=_fake_section), \
-             patch.object(ss, "GeminiEmbedder", _NoEmbed):
+             patch.object(ss, "GeminiEmbedder", _NoEmbed), \
+             patch.object(ss, "RATE_ON", False):
             out = _run(_generate_draft(
                 query="q", user_facts=deva_facts,
                 reference_draft="", user_intent=None,

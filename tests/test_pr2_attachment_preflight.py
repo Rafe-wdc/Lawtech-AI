@@ -126,8 +126,9 @@ def _stub_pair_env(monkeypatch, captured):
     # Capture what the retrieval path is asked for, and use the bag embedder.
     real = d._retrieve_source_for_pair
 
-    def spy(user_facts, query_text, target_chars, embed=None):
+    def spy(user_facts, query_text, target_chars, embed=None, request=None):
         captured["target_chars"] = target_chars
+        captured["request"] = request
         return real(user_facts, query_text, target_chars, embed=_BagEmbed())
 
     monkeypatch.setattr(d, "_retrieve_source_for_pair", spy)

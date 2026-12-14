@@ -62,10 +62,26 @@ class BrokenEmbed:
 
 
 @pytest.fixture(autouse=True)
-def _fresh_cache():
+def _fresh_cache(monkeypatch):
+    # No real rating calls from unit tests; rating tests pass their own rater.
+    monkeypatch.setattr(ss, "RATE_ON", False)
     ss.clear_cache()
     yield
     ss.clear_cache()
+
+
+class KeywordRater:
+    """Rates 3 any page with one of ``words``, else 1."""
+    cache_name = "kw-rater"
+
+    def __init__(self, words, fail=False):
+        self.words, self.fail, self.calls = words, fail, 0
+
+    def rate(self, request, texts):
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("rating down")
+        return [3 if any(w in t for w in self.words) else 1 for t in texts]
 
 
 def _page(n, words, size=1200):
@@ -425,3 +441,74 @@ def test_blank_pages_are_not_reported_as_left_out():
     assert f"of 8 pages used" in note
     unused = sorted(set(doc["present"]) - set(doc["kept"]))
     assert 2 not in unused and 5 not in unused
+
+
+def test_a_better_matching_document_does_not_crowd_out_another():
+    """14 Dec 2026 eval: one ranking across documents let the English writ
+    (scored higher against English section briefs) take the room, and the
+    Marathi charge sheet's FIR and panchnama pages were left out. Each
+    document now gets room in proportion to its size and fills it with its
+    own best pages."""
+    writ = _doc("Writ.pdf", [_page(i, ["transfer", "witness", "chargesheet"]) for i in range(1, 61)])
+    cs_pages = []
+    for i in range(1, 61):
+        words = ["panchnama", "seizure", "transfer"] if i in (30, 31, 50) else ["lease", "rent"]
+        cs_pages.append(_page(i, words))
+    cs = _doc("Chargesheet.pdf", cs_pages)
+    facts = writ + "\n\n" + cs
+    target = len(facts) // 3
+    out, info = select_source(facts, "transfer witness chargesheet", target, embed=BagEmbed())
+    assert len(out) <= target
+    w = _kept_pages(out, "Writ.pdf")
+    c = _kept_pages(out, "Chargesheet.pdf")
+    # equal-sized documents keep about the same number of pages
+    assert abs(len(w) - len(c)) <= 3
+    # and the charge sheet's share goes to its own best matches
+    assert {30, 31, 50} <= set(c)
+
+
+def test_pages_the_request_needs_are_sent_even_when_unlike_the_sections():
+    """14 Dec 2026: the WhatsApp-call panchnama ranked in the bottom half
+    against every section brief and no call was sent it. A page rated as
+    needed for the request now ranks ahead of likeness."""
+    pages = []
+    for i in range(1, 61):
+        words = ["whatsapp", "seizure"] if i in (40, 41) else ["transfer", "witness"]
+        pages.append(_page(i, words))
+    facts = _doc("Chargesheet.pdf", pages)
+    target = len(facts) // 4
+    out0, _ = select_source(facts, "transfer witness", target, embed=BagEmbed())
+    assert not {40, 41} & set(_kept_pages(out0, "Chargesheet.pdf"))  # likeness alone
+    ss.clear_cache()
+    rater = KeywordRater(["whatsapp"])
+    out, info = select_source(facts, "transfer witness", target, embed=BagEmbed(),
+                              request="draft a representation", rater=rater)
+    assert {40, 41} <= set(_kept_pages(out, "Chargesheet.pdf"))
+    assert info["ratings"]["3"] == 2 and info["rate_cache"] == "miss"
+    assert len(out) <= target
+    # the next call of the same draft reuses the ratings
+    _, info2 = select_source(facts, "prayer", target, embed=BagEmbed(),
+                             request="draft a representation", rater=rater)
+    assert info2["rate_cache"] == "hit" and rater.calls == 1
+
+
+def test_rating_failure_falls_back_to_likeness():
+    facts = _facts()
+    out, info = select_source(facts, ["witness chargesheet transfer"], len(facts) // 3,
+                              embed=BagEmbed(), request="draft", rater=KeywordRater([], fail=True))
+    assert "rate_error" in info and "ratings" not in info
+    assert info["mode"] == "embedding"
+    assert {20, 21, 45} <= set(_kept_pages(out, "Chargesheet.pdf"))
+
+
+def test_drafting_passes_the_request_for_rating():
+    import agents.drafting as d
+    seen = {}
+
+    def fake_select(user_facts, queries, target_chars, *, embed=None, request=None, rater=None):
+        seen["request"] = request
+        return user_facts[:target_chars], {"mode": "embedding", "docs": []}
+
+    with patch.object(ss, "select_source", side_effect=fake_select):
+        d._select_source_for_call("x" * 100, ["q"], 50, where="t", request="the lawyer's ask")
+    assert seen["request"] == "the lawyer's ask"

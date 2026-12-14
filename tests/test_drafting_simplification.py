@@ -1407,22 +1407,23 @@ class TestPreflightBudget:
             ))
         assert out == "OK"
 
-    def test_devanagari_upload_at_2_5m_chars_is_rejected(self):
-        """Devanagari-dominant upload above the 2.4M cap → friendly
-        message, no Gemini call fires."""
-        # 20K chars of Devanagari sample, then padding — sampler reads
-        # first 20K only, so the sample is 100% Devanagari.
+    def test_devanagari_upload_at_2_5m_chars_is_drafted_from_selected_pages(self):
+        """Devanagari-dominant upload above the old 2.4M refusal limit: no
+        longer refused (14 Dec 2026). The single-pass call gets the pages
+        selected for it, cut to the per-call budget (core/source_selection)."""
+        import agents.drafting as d
+        import core.source_selection as ss
         deva_sample = "अ" * 20_000
         deva_facts = deva_sample + "z" * 2_490_000
 
-        single_called: list[bool] = []
+        seen: list[str] = []
         section_called: list[bool] = []
 
         async def _fake_judge(**kwargs):
             return _FanoutStrategy(should_fanout=False, reasoning="short")
 
         async def _fake_single(**kwargs):
-            single_called.append(True)
+            seen.append(kwargs["user_facts"])
             return "OK"
 
         async def _fake_section(**kwargs):
@@ -1432,13 +1433,21 @@ class TestPreflightBudget:
         async def _no_niche(*a, **kw):
             return None
 
+        class _NoEmbed:  # embeddings down: pages spread evenly, no network
+            def embed_documents(self, docs):
+                raise RuntimeError("offline")
+
+            def embed_query(self, q):
+                raise RuntimeError("offline")
+
         with patch("agents.drafting._judge_fanout", side_effect=_fake_judge), \
              patch("agents.drafting_niche.pick_drafting_niche",
                    side_effect=_no_niche), \
              patch("agents.drafting._generate_single_pass",
                    side_effect=_fake_single), \
              patch("agents.drafting._generate_sectionwise",
-                   side_effect=_fake_section):
+                   side_effect=_fake_section), \
+             patch.object(ss, "GeminiEmbedder", _NoEmbed):
             out = _run(_generate_draft(
                 query="q", user_facts=deva_facts,
                 reference_draft="", user_intent=None,
@@ -1446,9 +1455,10 @@ class TestPreflightBudget:
                 progress_emit=self._silent_progress,
                 gathered_context=None,
             ))
-        # Friendly message returned; no generation calls fired.
-        assert "too large" in out.lower()
-        assert single_called == []
+        assert out == "OK"
+        assert "too large" not in out.lower()
+        assert len(seen) == 1 and len(seen[0]) <= d._CALL_SOURCE_BUDGET_INDIC
+        assert seen[0].startswith("[SOURCE SELECTION:")
         assert section_called == []
 
 

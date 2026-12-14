@@ -272,7 +272,18 @@ judge call that decides single-pass vs per-section. Before touching
    `## UPLOADED SOURCE DOCUMENTS` block — no bullet-summary extraction, no
    truncation, no per-file cap. Gemini 2.5 Pro's 2M-token window absorbs it.
    This invariant comes from saved feedback (`feedback_no_mechanical_patterns`,
-   `feedback_preserve_user_query`) and is non-negotiable. Anti-substitution
+   `feedback_preserve_user_query`) and is non-negotiable.
+
+   **Uploads longer than one call can carry (14 Dec 2026)** are drafted from
+   selected pages, never refused and never cut to their first N characters
+   (`core/source_selection.py`; limits in `_call_source_budget`). Each call
+   keeps every document's name and reading-status lines, its opening pages,
+   small documents whole, and the pages that best match its sections and the
+   request (gemini-embedding-001; MiniLM cannot match an English brief to a
+   Marathi page), word for word and in order, with every left-out run of
+   pages named. The draft opens with the `**Drafted from selected pages.**`
+   lawyer's note naming the pages no part of it used. Pages are sent or left
+   out, never summarised, so this invariant holds for every page sent. Anti-substitution
    discipline (do not swap in canonical example names like Sneha/Priyanka/
    Nashik/Sangamner) lives in the DRAFTING_SYSTEM_PROMPT and
    DRAFTING_SECTION_PAIR_PROMPT anti-substitution paragraphs plus the
@@ -312,10 +323,14 @@ judge call that decides single-pass vs per-section. Before touching
    passed as `user_facts`. Whenever the router fails, returns empty, or
    the blob has <4 chunks, the pair falls back to the raw source —
    preserving the invariant on the fallback path. Language-aware
-   preflight: Devanagari-dominant uploads use a 2.4M-char budget (vs
-   3.5M for Latin) because Indic scripts tokenise ~2.5 chars/token.
+   budgets: dense Indic scripts tokenise ~2.5 chars/token, so a section
+   call carries 1.6M chars of them (2.4M of Latin) and selects pages above
+   that; a single-pass draft sends the whole upload up to 2.4M (3.5M Latin)
+   and selects above that. The per-call token preflight in
+   `_generate_section_pair` uses the same page selection.
 
-Tests live in `tests/test_drafting_simplification.py` (31 unit + 4 e2e).
+Tests live in `tests/test_drafting_simplification.py` (31 unit + 4 e2e);
+drafting from selected pages in `tests/test_source_selection.py`.
 Run them via:
 ```bash
 pytest tests/test_drafting_simplification.py -v

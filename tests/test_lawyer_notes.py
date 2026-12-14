@@ -60,6 +60,11 @@ def test_markers_match_the_code_that_writes_the_notes():
     from core import page_status as ps
     src = inspect.getsource(d) + inspect.getsource(doc)
     pages_note = ps.pages_not_read_note([ps.PageStatus("a.pdf", 2, late=[2])])
+    from core import source_selection as ss
+    _rec = ss.start_record()
+    ss.record({"mode": "embedding", "docs": [{"name": "a.pdf", "paged": True,
+                                              "total": 9, "kept": [1, 2], "whole": False}]})
+    sel_note = ss.selection_note(_rec)
     for marker in ln.DRAFT_NOTE_MARKERS[2:]:
         assert f"> ⚠ {marker}" in src or (
             # agents/document builds its note from the lead constant
@@ -67,6 +72,9 @@ def test_markers_match_the_code_that_writes_the_notes():
         ) or (
             # answers and drafts get the pages-not-read note from core/page_status
             marker == ps.NOTE_LEAD and pages_note.startswith(f"> ⚠ {marker}")
+        ) or (
+            # drafts from selected pages get theirs from core/source_selection
+            marker == ss.NOTE_LEAD and sel_note.startswith(f"> ⚠ {marker}")
         ), marker
     banner = _missing_sources_banner({"SCI_Judgment": "timeout", "Judgment": "error"})
     assert ln.strip_from_markdown(banner + BODY, is_draft=True).startswith("**IN THE COURT")

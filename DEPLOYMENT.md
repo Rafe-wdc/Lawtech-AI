@@ -362,6 +362,15 @@ Grep for: `Background page reading queued` / `claimed` / `progress` /
 `SELECT status, count(*) FROM file_ocr_jobs GROUP BY status;`. Uploads of a
 thread with an open job are not swept by the file GC.
 
+**Drafting from documents too long for one call** (`core/source_selection.py`,
+no switch). Each call drafts from selected pages, ranked with
+`gemini-embedding-001` on `GOOGLE_API_KEY` (about $0.15 per million tokens:
+roughly 20 cents for a 1,000-page Marathi bundle, paid once per upload; later
+section calls reuse the vectors). `SOURCE_SELECTION_EMBED_MODEL` and
+`SOURCE_SELECTION_EMBED_TIMEOUT_S` (90) override. Grep for `drafting from
+selected pages` (one line per call, with pages kept per document) and
+`embeddings unavailable` (pages were spread evenly instead).
+
 ### Memory
 
 The runner loads its own copy of the embedding models (~1.4 GB; gunicorn's

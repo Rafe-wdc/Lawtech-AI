@@ -1413,8 +1413,9 @@ class TestPreflightBudget:
         selected for it, cut to the per-call budget (core/source_selection)."""
         import agents.drafting as d
         import core.source_selection as ss
-        deva_sample = "अ" * 20_000
-        deva_facts = deva_sample + "z" * 2_490_000
+        # Devanagari throughout: since 14 Dec 2026 the script mix is
+        # sampled across the whole upload, not its first 20K chars.
+        deva_facts = "अनुक्रमांक " * 230_000   # ~2.53M chars
 
         seen: list[str] = []
         section_called: list[bool] = []

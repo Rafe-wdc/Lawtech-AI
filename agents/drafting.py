@@ -3610,13 +3610,54 @@ _SOURCE_RETRIEVAL_MIN_CHARS = 20_000
 _INDIC_BLOCK_LO, _INDIC_BLOCK_HI = "ऀ", "෿"
 
 
+def _indic_mix(text: str) -> tuple[float, str]:
+    """(share of the text that is in a dense Indic script, the main one).
+
+    Sampled across the WHOLE text, 1,000-char windows evenly spaced, a window
+    counting as Indic when over 30% of its characters are (the rule the
+    earlier first-20K-chars check applied to the whole sample). The start
+    alone misleads: a follow-up turn listed a 970K-char English writ before a
+    2M-char Marathi charge sheet, the check saw English, and the calls were
+    sized for English while carrying mostly Marathi (14 Dec 2026)."""
+    if not text:
+        return 0.0, "latin"
+    n = len(text)
+    win = 1_000
+    starts = range(0, n, win) if n <= 200 * win else range(0, n - win + 1, max(win, n // 200))
+    indic_windows = 0
+    total = 0
+    counts: dict[str, int] = {}
+    for a in starts:
+        w = text[a:a + win]
+        if not w:
+            continue
+        total += 1
+        k = sum(1 for c in w if _INDIC_BLOCK_LO <= c <= _INDIC_BLOCK_HI)
+        if k / len(w) > 0.3:
+            indic_windows += 1
+            for name, lo, hi in _INDIC_RANGES:
+                if any(lo <= c <= hi for c in w):
+                    counts[name] = counts.get(name, 0) + 1
+                    break
+    share = indic_windows / max(total, 1)
+    if share <= 0:
+        return 0.0, "latin"
+    main = max(counts, key=counts.get) if counts else "indic"
+    return share, (main if share >= 0.5 else f"mixed:{main}")
+
+
+def _blend(share: float, indic_value: float, latin_value: float) -> float:
+    """Harmonic blend: per-character costs add up by share of the text."""
+    return 1.0 / (share / indic_value + (1.0 - share) / latin_value)
+
+
 def _chars_per_token(text: str) -> float:
-    """4.0 for Latin-dominant text, 2.5 when the sample is Indic-dominant."""
-    sample = text[:20_000]
-    if not sample:
+    """4.0 for Latin text, 2.5 for a dense Indic script, blended by how much
+    of the text is in each (see _indic_mix)."""
+    if not text:
         return 4.0
-    indic = sum(1 for c in sample if _INDIC_BLOCK_LO <= c <= _INDIC_BLOCK_HI)
-    return 2.5 if indic / len(sample) > 0.3 else 4.0
+    share, _ = _indic_mix(text)
+    return _blend(share, 2.5, 4.0)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -3672,14 +3713,17 @@ def _announce_page_selection(progress_emit, facts_chars: int, call_budget: int,
 
 
 def _call_source_budget(user_facts: str) -> tuple[int, str]:
-    """(chars of upload one generation call may carry, script detected)."""
-    if user_facts:
-        sample = user_facts[:20_000]
-        n = max(len(sample), 1)
-        for name, lo, hi in _INDIC_RANGES:
-            if sum(1 for c in sample if lo <= c <= hi) / n > 0.3:
-                return _CALL_SOURCE_BUDGET_INDIC, name
-    return _CALL_SOURCE_BUDGET_LATIN, "latin"
+    """(chars of upload one generation call may carry, script detected).
+    A mixed upload gets a budget between the two, by how much of it is in
+    each script."""
+    share, script = _indic_mix(user_facts or "")
+    return round(_blend(share, _CALL_SOURCE_BUDGET_INDIC, _CALL_SOURCE_BUDGET_LATIN)), script
+
+
+def _single_pass_limit(user_facts: str) -> int:
+    """Below this a single-pass draft sends the whole upload."""
+    share, _ = _indic_mix(user_facts or "")
+    return round(_blend(share, _WHOLE_REQUEST_LIMIT_INDIC, _WHOLE_REQUEST_LIMIT_LATIN))
 
 
 def _select_source_for_call(user_facts: str, queries: list[str], target_chars: int,
@@ -5186,8 +5230,7 @@ async def _generate_draft(
     # earlier, higher limit below which it always sent the whole upload
     # (unchanged), and above it selects down to the section-call budget.
     _call_budget, _detected_script = _call_source_budget(user_facts)
-    _single_limit = (_WHOLE_REQUEST_LIMIT_LATIN if _detected_script == "latin"
-                     else _WHOLE_REQUEST_LIMIT_INDIC)
+    _single_limit = _single_pass_limit(user_facts)
     _facts_len = len(user_facts or "")
 
     # Plan against ENGLISH when the user wrote in a regional language.

@@ -396,3 +396,32 @@ def test_parallel_calls_on_one_upload_embed_it_once():
         t.join()
     assert len(outs) == 3
     assert emb.doc_calls == 1
+
+
+def test_budget_follows_the_whole_upload_not_its_first_pages():
+    """A follow-up turn listed an English writ before a Marathi charge sheet;
+    the first-20K-chars check sized the calls for English."""
+    import agents.drafting as d
+    english = "[Uploaded document — writ.pdf]\n" + ("The petitioner submits that. " * 40_000)
+    marathi = "[Uploaded document — cs.pdf]\n" + ("साक्षीदार जबाब पोलीस ठाणे " * 80_000)
+    a = d._call_source_budget(english + "\n\n" + marathi)[0]
+    b = d._call_source_budget(marathi + "\n\n" + english)[0]
+    assert abs(a - b) < 0.02 * a
+    assert d._CALL_SOURCE_BUDGET_INDIC < a < d._CALL_SOURCE_BUDGET_LATIN
+    assert d._call_source_budget(english)[0] == d._CALL_SOURCE_BUDGET_LATIN
+    assert d._call_source_budget(marathi)[0] == d._CALL_SOURCE_BUDGET_INDIC
+
+
+def test_blank_pages_are_not_reported_as_left_out():
+    # pages 2 and 5 were blank, so they are not in the text at all
+    pages = [_page(i, ["lease"]) for i in (1, 3, 4, 6, 7, 8, 9, 10)]
+    facts = _doc("Writ.pdf", pages)
+    _, info = select_source(facts, "lease", len(facts) // 2, embed=BagEmbed())
+    holder = start_record()
+    record(info)
+    note = selection_note(holder)
+    doc = info["docs"][0]
+    assert doc["present"] == [1, 3, 4, 6, 7, 8, 9, 10]
+    assert f"of 8 pages used" in note
+    unused = sorted(set(doc["present"]) - set(doc["kept"]))
+    assert 2 not in unused and 5 not in unused

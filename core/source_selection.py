@@ -468,10 +468,14 @@ def select_source(user_facts: str, queries: list[str] | str, target_chars: int,
         kept_units = [d.units[ui] for ui in range(len(d.units)) if (di, ui) in keep]
         if d.paged:
             kept = sorted({p for u in kept_units for p in range(u.first, u.last + 1)})
+            # Pages with text: a blank page is not in the text, so it is
+            # neither used nor left out.
+            present = sorted({p for u in d.units for p in range(u.first, u.last + 1)})
         else:
             kept = sorted(u.first for u in kept_units)
+            present = list(range(1, len(d.units) + 1))
         info["docs"].append({"name": d.name, "paged": d.paged, "total": d.total,
-                             "kept": kept, "whole": di in whole})
+                             "kept": kept, "present": present, "whole": di in whole})
     info.update(chars_after=len(out), units_total=len(units), units_kept=len(keep),
                 units_pinned=len(pinned))
     return out, info
@@ -521,15 +525,16 @@ def selection_note(holder: dict | None) -> str:
     per_doc: "OrderedDict[str, dict]" = OrderedDict()
     for s in sels:
         for d in s.get("docs", []):
-            agg = per_doc.setdefault(d["name"], {"paged": d["paged"], "total": 0, "used": set()})
-            agg["total"] = max(agg["total"], d["total"])
+            agg = per_doc.setdefault(d["name"], {"paged": d["paged"], "present": set(),
+                                                 "used": set()})
+            agg["present"].update(d.get("present") or range(1, d["total"] + 1))
             agg["used"].update(d["kept"])
     clauses: list[str] = []
     for name, a in per_doc.items():
-        total = a["total"]
+        total = len(a["present"])
         if not total:
             continue
-        unused = sorted(set(range(1, total + 1)) - a["used"])
+        unused = sorted(a["present"] - a["used"])
         if not unused:
             continue
         what = "pages" if a["paged"] else "passages"

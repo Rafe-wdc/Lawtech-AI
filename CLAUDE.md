@@ -451,6 +451,20 @@ DEPLOYMENT.md "Background runs". Design: `Background_Runs_Implementation_Plan.md
   frozen), also during the drain; and while no runner is alive `tail_run`
   ends a watched run nobody will finish via `RunStore.fail_stranded`, which
   never re-queues.
+- **A scanned upload's pages not read in time are read afterwards, by the
+  runner** (`core/file_ocr_jobs.py`, `FILE_OCR_JOBS`, 14 Dec 2026). The
+  answer is built from the pages read and opens with the pages-not-read note
+  (`core/page_status.py`: still being read / not read in time / could not be
+  read). The job and every page's result live in `file_ocr_jobs` /
+  `file_ocr_pages` next to `runs`; its writes are fenced by its lease token
+  like a run's. It reads in slices and saves each, so a stop, recycle or
+  crash never reads a page twice (unsaved pages are in the per-page OCR
+  cache). When done it stores the full text in a NEW collection, then
+  updates `thread_files`; the old collection is deleted only when no run is
+  active on the thread. A page marked still-being-read must always have a
+  job behind it: queue first (`_queue_late_pages`), mark second, and keep
+  the not-read-in-time marker if queuing fails. The file GC keeps the
+  uploads of threads with an open job.
 - Run endpoints are owner-only when `USER_AUTH_MODE` is `optional` or
   `required` (`core/user_auth.py`; 404, not 403). `core/identity.py` is a
   different thing: it keeps the model provider out of answers.
@@ -458,7 +472,7 @@ DEPLOYMENT.md "Background runs". Design: `Background_Runs_Implementation_Plan.md
 Tests: `tests/test_run_store.py`, `test_run_worker.py`,
 `test_run_endpoints.py` (real uvicorn + runner over TCP), `test_run_outbox.py`,
 `test_run_bus.py`, `test_chat_store_run_id.py`, `test_user_auth.py`,
-`test_run_stranded_tail.py`. Set
+`test_run_stranded_tail.py`, `test_file_ocr_jobs.py`, `test_page_status.py`. Set
 `TEST_POSTGRES_URL` to a scratch database to run the Postgres variants.
 
 ## Code Style

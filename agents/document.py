@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from datetime import date
+from typing import Optional
 
 from langchain_core.messages import SystemMessage
 from langchain_core.prompts import ChatPromptTemplate
@@ -25,6 +27,7 @@ from langchain_core.documents import Document
 from core.state import LegalAgentState, AgentResult, SourceMetadata, FileContextData
 from core.clients import get_gemini_flash_full
 from core.settings import TIMEOUT_CHROMADB_SEC
+from core import deadline as _deadline
 from core.language import localize_prompt, detect_source_languages
 from core.logger import get_logger, log_time, short_err
 from core.progress import progress
@@ -104,6 +107,68 @@ _SUMMARY_ABS_MIN_CHARS = 300
 # than the 32,000-token output ceiling can hold. This caps the FLOOR only.
 _SUMMARY_MIN_CAP_CHARS = 24_000
 
+# How long the Document agent may wait for the one Gemini call that reads the
+# whole document. TIMEOUT_CHROMADB_SEC (90 s) used to be a fixed cap; it is
+# now the floor. 2026-11-20: a 390-page scanned writ petition and "Provide me
+# this in short" needed 60-120 s for the call. On dev it lost the race, the
+# finished (and billed) summary was discarded, and the web-search fallback
+# answered "No document ... was provided with the request". The ceiling is
+# what is left of the request deadline (core.deadline, seeded by the chat
+# runner) minus a reserve for synthesis and the output guardrail. With no
+# deadline set (unit tests, direct calls) the floor applies unchanged.
+_GENERATION_TAIL_RESERVE_S = 30.0
+
+
+def generation_timeout_s(floor: float = TIMEOUT_CHROMADB_SEC,
+                         reserve: float = _GENERATION_TAIL_RESERVE_S) -> float:
+    """Seconds the Document agent may spend on its generation call: at least
+    `floor`, and otherwise everything left of the request deadline except
+    `reserve`. Pure apart from reading the deadline context."""
+    rem = _deadline.remaining()
+    if rem is None:
+        return float(floor)
+    return max(float(floor), rem - reserve)
+
+
+# When the full-length attempt times out, a second, compact attempt runs if
+# enough of the request is left: same document, thinking off, a small output
+# cap, and a note that this is the short version. The user always gets a
+# summary while there is time for one; only when both attempts fail does the
+# orchestrator show its "could not finish reading" message.
+_BRIEF_RETRY_RESERVE_S = 75.0   # kept back from the first attempt for the retry
+_BRIEF_RETRY_MIN_S = 45.0       # below this a retry cannot finish; fail instead
+_BRIEF_MAX_OUT_TOKENS = 6000
+_BRIEF_LEAD = "**Short version.**"
+# Same shape as the drafting notes (a "> ⚠" quote with a registered bold
+# lead, see core/lawyer_notes.DRAFT_NOTE_MARKERS) so Word / PDF export
+# removes it. The "---" that follows it in the answer ends the note block, so
+# a summary that happens to open with a list is never stripped with it.
+_BRIEF_NOTE = (
+    f"> ⚠ {_BRIEF_LEAD} The full-length summary could not be completed in time, "
+    "so this is a compact one. Ask for any part in more detail (for example "
+    "\"expand the material facts\" or \"list all the exhibits\")."
+)
+
+
+def first_attempt_timeout_s(total: float,
+                            floor: float = TIMEOUT_CHROMADB_SEC,
+                            reserve: float = _BRIEF_RETRY_RESERVE_S) -> float:
+    """Share of `total` the full-length attempt may use so that a compact
+    retry still fits afterwards; never below `floor`."""
+    return max(float(floor), float(total) - reserve)
+
+
+def brief_size_note() -> str:
+    """Replaces `_source_size_note` on the compact retry."""
+    return (
+        "TIME IS SHORT: the full-length summary could not be completed. Write a "
+        "COMPACT summary of about one to two pages (600 to 1,200 words) and no "
+        "more: forum and parties; the material facts in date order; the key "
+        "documents relied on; the issues; the relief sought or the order "
+        "impugned. Keep every fact traceable to the document; do not pad and do "
+        "not invent. This overrides any minimum-length rule in your instructions."
+    )
+
 
 def summary_length_bounds(src_chars: int) -> tuple[int, int]:
     """(estimated_pages, min_chars) for a summary of a source of
@@ -156,14 +221,56 @@ def _source_size_note(src_chars: int) -> str:
         note += f" Minimum by section: {split}."
     return note
 
+def unread_pages_note(docs: list[Document],
+                      page_counts: Optional[dict[str, int]] = None) -> str:
+    """Opening note for an answer whose source has pages that are not in the
+    text: still being read in the background, not read in time, or
+    unreadable (core/page_status.py markers). Empty when every page was
+    read. The screen gets a file_processing warning too, but the answer is
+    what a lawyer reads and forwards, so it must say it is not a complete
+    review. Same shape as the other notes (`> ⚠` + registered bold lead +
+    `---`), so Word / PDF export removes it.
+    """
+    from core.page_status import pages_not_read_note, status_from_text
+    counts = page_counts or {}
+    statuses = []
+    for d in docs:
+        name = (d.metadata or {}).get("source") or "the attached file"
+        statuses.append(status_from_text(name, d.page_content or "",
+                                         counts.get(name, 0)))
+    return pages_not_read_note(statuses, kind="answer")
+
+
+def _with_reading_status(docs: list[Document],
+                         page_counts: Optional[dict[str, int]] = None) -> list[Document]:
+    """Each whole document with a first line telling the model which of its
+    pages are not in the text, so the answer does not present the file as
+    fully reviewed or guess what the missing pages say."""
+    from core.page_status import reading_status_header, status_from_text
+    counts = page_counts or {}
+    out: list[Document] = []
+    for d in docs:
+        name = (d.metadata or {}).get("source") or "the attached file"
+        header = reading_status_header(
+            status_from_text(name, d.page_content or "", counts.get(name, 0)))
+        out.append(Document(page_content=f"{header}\n{d.page_content}",
+                            metadata=d.metadata) if header else d)
+    return out
+
+
 def _generate_from_docs(
     query: str,
     docs: list[Document],
     history_text: str = "",
     user_language: str = "en",
     intent=None,
+    brief: bool = False,
 ) -> tuple[str, int]:
     """LLM-generate an answer from pre-retrieved chunks.
+
+    `brief=True` is the compact retry after a timed-out full-length attempt:
+    thinking off, a 6k-token output cap, `brief_size_note()` in place of the
+    length floor, and `_BRIEF_NOTE` prepended to the answer.
 
     The ChromaDB retrieval path used to ship a bare English system prompt with
     NO language directive — when the uploaded PDF was in an Indian language,
@@ -202,16 +309,21 @@ def _generate_from_docs(
         threshold=_FLASH_ROUTING_THRESHOLD_CHARS,
         model=picked_model,
         is_short_doc=is_short_doc,
+        brief=brief,
     )
 
-    _MAX_OUT = 32000
+    _MAX_OUT = _BRIEF_MAX_OUT_TOKENS if brief else 32000
+    _no_thinking = is_short_doc or brief
 
-    with log_time(log, f"LLM generation ({picked_model})"):
+    with log_time(log, f"LLM generation ({picked_model})", brief=brief):
+        # The HTTP timeout follows the same budget as the agent's wait, and
+        # never drops below the client's historical 120 s.
         llm = get_gemini_flash_full(
             temperature=0.3,
             max_output_tokens=_MAX_OUT,
-            thinking_budget=0 if is_short_doc else 1024,
-            thinking_level=None if is_short_doc else "low",
+            thinking_budget=0 if _no_thinking else 1024,
+            thinking_level=None if _no_thinking else "low",
+            timeout=max(120, int(generation_timeout_s())),
         )
         system_prompt = localize_prompt(
             """You are Lawttorney — a legal-document assistant serving Indian
@@ -505,7 +617,7 @@ the gap with general legal knowledge or invented details.""",
         invoke_args = {
             "query": query,
             "docs": docs_text,
-            "size_note": _source_size_note(len(docs_text)),
+            "size_note": brief_size_note() if brief else _source_size_note(len(docs_text)),
             "date": str(date.today()),
         }
         if history_text:
@@ -533,9 +645,12 @@ the gap with general legal knowledge or invented details.""",
     _output_truncated = _finish_reason in ("MAX_TOKENS", "LENGTH")
 
     from core.token_tracker import record as _record_tokens
-    tokens = _record_tokens("Document", "qa_chromadb", response, model=picked_model)
+    tokens = _record_tokens("Document", "qa_chromadb_brief" if brief else "qa_chromadb",
+                            response, model=picked_model)
 
     response_text = response.text or ""
+    if brief and response_text.strip():
+        response_text = _BRIEF_NOTE + "\n\n---\n\n" + response_text.lstrip()
     if _output_truncated:
         log.warning(
             "Document agent output truncated — hit max_output_tokens ceiling",
@@ -673,8 +788,15 @@ async def document_node(state: LegalAgentState) -> dict:
         # query — surfacing a generic "please provide a specific query"
         # reply instead of an answer grounded in the file the user just
         # uploaded.
-        if not retrieved_docs and fc and fc.has_extracted_text:
-            seen: set[str] = set()
+        #
+        # Per file, not all-or-nothing (2026-12-01): a file whose embedding
+        # was cut short by the upload's time budget, next to one that was
+        # stored, used to be left out of the answer without a word because
+        # this ran only when Chroma returned nothing at all.
+        if fc and fc.has_extracted_text:
+            seen: set[str] = {(d.metadata or {}).get("source") or ""
+                              for d in retrieved_docs}
+            _from_chroma = len(retrieved_docs)
             for entry in fc.extracted_texts:
                 text = (entry.get("text") or "").strip()
                 name = entry.get("name") or "attached"
@@ -685,9 +807,25 @@ async def document_node(state: LegalAgentState) -> dict:
                     page_content=text,
                     metadata={"source": name},
                 ))
-            log.info("Using extracted_texts fallback (Chroma path empty)",
-                     files=len(retrieved_docs),
-                     chroma_collections=len(coll_list))
+            if len(retrieved_docs) > _from_chroma:
+                log.info("Using extracted_texts fallback"
+                         + (" (Chroma path empty)" if not _from_chroma else
+                            " for files Chroma did not return"),
+                         files=len(retrieved_docs) - _from_chroma,
+                         from_chroma=_from_chroma,
+                         chroma_collections=len(coll_list))
+
+        # Read off the whole files, before any chunk retrieval below can
+        # drop the marked pages from view.
+        _page_counts = {
+            (e.get("name") or ""): int(e.get("page_count") or 0)
+            for e in ((fc.extracted_texts if fc else None) or [])
+        }
+        _unread_note = unread_pages_note(retrieved_docs, _page_counts)
+        if _unread_note:
+            log.info("Answer will open with an unread-pages note",
+                     note=_unread_note[:200])
+            retrieved_docs = _with_reading_status(retrieved_docs, _page_counts)
 
         # --- Gap #5: large-attachment MMR router ---
         #
@@ -705,7 +843,16 @@ async def document_node(state: LegalAgentState) -> dict:
         # triggers MMR, and even then the marker in the log lets
         # operators see the switch happen.
         LARGE_ATTACHMENT_FILE_COUNT = 3
-        LARGE_ATTACHMENT_CHAR_BUDGET = 500_000
+        # Raised from 500_000 (2026-12-01). Above this the answer is written
+        # from 8 chunks of 15k picked by similarity to the question: for
+        # "Provide me this in short" on one big bundle that is about a fifth
+        # of the file, chosen by resemblance to those words. Reading every
+        # scanned page took a 390-page petition from 406k to 594k chars and a
+        # 532-page scan to ~600k, both over the old line. Measured on Hindi +
+        # English OCR text: 2.86 chars/token, so 1M chars is ~350k tokens of
+        # gemini-3.8-flash's 1M; a 204k-token summary took 87 s, and a call
+        # that runs long falls to the compact retry (generation_timeout_s).
+        LARGE_ATTACHMENT_CHAR_BUDGET = 1_000_000
         _agg_chars = sum(len(d.page_content) for d in retrieved_docs)
         _use_mmr = (
             len(coll_list) > LARGE_ATTACHMENT_FILE_COUNT
@@ -788,23 +935,71 @@ async def document_node(state: LegalAgentState) -> dict:
 
         # Step 3: Generate answer (off-thread; LLM call)
         intent_obj_chromadb = state.get("user_intent")
-        with log_time(log, "Document QA generation"):
-            answer, tokens = await asyncio.wait_for(
-                asyncio.to_thread(
-                    _generate_from_docs,
-                    query,
-                    retrieved_docs,
-                    history_text,
-                    user_language,
-                    intent_obj_chromadb,
-                ),
-                timeout=TIMEOUT_CHROMADB_SEC,
-            )
-        # Note: chat history is saved by the gateway after the full graph run,
-        # not by the document agent. No duplicate save needed here.
-
+        # Tell the user what is happening BEFORE the long call, not after it
+        # (these two lines used to follow the await, so a 90 s summary of a
+        # large file showed no progress at all).
         progress("document", f"Found {len(retrieved_docs)} relevant passages", found=len(retrieved_docs), substep=True, step="search")
         progress("document", "Generating answer from documents...", step="generate")
+        _gen_timeout = generation_timeout_s()
+        _first_timeout = first_attempt_timeout_s(_gen_timeout)
+        _source_chars = sum(len(d.page_content) for d in retrieved_docs)
+        log.info("Document generation budget",
+                 timeout_s=round(_gen_timeout, 1),
+                 first_attempt_s=round(_first_timeout, 1),
+                 floor_s=TIMEOUT_CHROMADB_SEC,
+                 deadline_remaining_s=(round(_deadline.remaining(), 1)
+                                       if _deadline.remaining() is not None else None),
+                 source_chars=_source_chars)
+        try:
+            with log_time(log, "Document QA generation"):
+                answer, tokens = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        _generate_from_docs,
+                        query,
+                        retrieved_docs,
+                        history_text,
+                        user_language,
+                        intent_obj_chromadb,
+                    ),
+                    timeout=_first_timeout,
+                )
+        except asyncio.TimeoutError:
+            # Full-length attempt lost the race. Spend what is left on a
+            # compact summary rather than hand the user nothing; the first
+            # call's thread cannot be cancelled and finishes on its own.
+            _rem = _deadline.remaining()
+            _retry_budget = (TIMEOUT_CHROMADB_SEC if _rem is None
+                             else _rem - _GENERATION_TAIL_RESERVE_S)
+            if _retry_budget < _BRIEF_RETRY_MIN_S:
+                log.error("Document generation timed out with no time left for "
+                          "a compact retry",
+                          first_attempt_s=round(_first_timeout, 1),
+                          deadline_remaining_s=(round(_rem, 1) if _rem is not None else None),
+                          source_chars=_source_chars)
+                raise
+            log.warning("Document generation timed out — retrying for a compact summary",
+                        first_attempt_s=round(_first_timeout, 1),
+                        retry_budget_s=round(_retry_budget, 1),
+                        source_chars=_source_chars)
+            progress("document", "Taking longer than expected — preparing a shorter summary...",
+                     step="generate", substep=True)
+            with log_time(log, "Document QA generation (compact retry)"):
+                answer, tokens = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        _generate_from_docs,
+                        query,
+                        retrieved_docs,
+                        history_text,
+                        user_language,
+                        intent_obj_chromadb,
+                        brief=True,
+                    ),
+                    timeout=_retry_budget,
+                )
+        if _unread_note and (answer or "").strip():
+            answer = _unread_note + answer
+        # Note: chat history is saved by the gateway after the full graph run,
+        # not by the document agent. No duplicate save needed here.
         log.info("Agent completed",
                  collection=unique_string,
                  response_len=len(answer), tokens=tokens)

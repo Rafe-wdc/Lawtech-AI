@@ -92,8 +92,12 @@ def test_threshold_logic() -> tuple[int, int, list[str]]:
     """Re-implements the exact threshold rule from agents/document.py and
     verifies it matches expectations across representative bundle shapes.
     """
-    LARGE_ATTACHMENT_FILE_COUNT = 3
-    LARGE_ATTACHMENT_CHAR_BUDGET = 500_000
+    import re as _re
+    _src = (_REPO_ROOT / "agents" / "document.py").read_text(encoding="utf-8")
+    LARGE_ATTACHMENT_FILE_COUNT = int(
+        _re.search(r"LARGE_ATTACHMENT_FILE_COUNT = (\d+)", _src).group(1))
+    LARGE_ATTACHMENT_CHAR_BUDGET = int(
+        _re.search(r"LARGE_ATTACHMENT_CHAR_BUDGET = ([\d_]+)", _src).group(1).replace("_", ""))
 
     def should_use_mmr(n_files: int, agg_chars: int) -> bool:
         return (
@@ -106,7 +110,11 @@ def test_threshold_logic() -> tuple[int, int, list[str]]:
         (1, 50_000, False, "single small file"),
         (2, 100_000, False, "two small files"),
         (3, 200_000, False, "3 files @ 200K -> full doc"),
-        (3, 600_000, True, "3 files but aggregate over budget"),
+        # 2026-12-01: one fully read 390-page petition / 532-page scan
+        # must be summarised from the whole file, not 8 chunks.
+        (1, 594_000, False, "one 390-page bundle, every page read"),
+        (1, 672_000, False, "one 532-page scan, every page read"),
+        (3, 1_200_000, True, "3 files but aggregate over budget"),
         (4, 100_000, True, "4 files (over count threshold)"),
         (10, 100_000, True, "10 files (obvious MMR case)"),
         (20, 2_000_000, True, "20 files + huge aggregate"),

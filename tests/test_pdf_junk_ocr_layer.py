@@ -385,10 +385,14 @@ def _stub_chat_store():
 
 def _run_pdf(pdf_path: str, ocr_text: str, *, force_ocr: bool = False,
              page_ocr: dict[int, str] | None = None):
-    """Run process_files on one PDF with whole-file Vision OCR stubbed to
-    `ocr_text` and selective page OCR stubbed to `page_ocr`.
-    Returns (events, stored_texts, ocr_calls, file_context); `ocr_calls`
-    records ("whole", page_count) and ("pages", [indexes]) entries."""
+    """Run process_files on one PDF with Vision OCR stubbed.
+
+    Page OCR returns `page_ocr[i]` when `page_ocr` is given; otherwise the
+    first page asked for reads as `ocr_text` and the rest as blank (a whole
+    scanned file is now read page by page, so this stands in for the old
+    whole-file result). Returns (events, stored_texts, ocr_calls,
+    file_context); `ocr_calls` records ("whole", page_count) - which must no
+    longer happen - and ("pages", [indexes]) entries."""
     from core import file_processor
 
     events: list[dict] = []
@@ -399,9 +403,12 @@ def _run_pdf(pdf_path: str, ocr_text: str, *, force_ocr: bool = False,
         ocr_calls.append(("whole", page_count))
         return ocr_text
 
-    def fake_page_ocr(path, pages, emit, name):
-        ocr_calls.append(("pages", list(pages)))
-        return {i: (page_ocr or {}).get(i, "") for i in pages}
+    def fake_page_ocr(path, pages, emit, name, **kw):
+        pages = list(pages)
+        ocr_calls.append(("pages", pages))
+        if page_ocr is not None:
+            return {i: page_ocr.get(i, "") for i in pages}
+        return {i: (ocr_text if n == 0 else "") for n, i in enumerate(pages)}
 
     async def _inner():
         with (
@@ -440,8 +447,8 @@ class TestPdfBranch:
             events, stored, ocr_calls, fc = _run_pdf(p, good)
             rejected = [e for e in events if e.get("stage") == "pdf_layer_rejected"]
             assert rejected and rejected[0]["scope"] == "document"
-            assert ocr_calls == [("whole", 2)]
-            assert stored and stored[0] == good      # OCR text, not the layer
+            assert ocr_calls == [("pages", [0, 1])]  # page by page, never whole-file
+            assert stored and stored[0] == "--- Page 1 ---\n" + good  # OCR text, not the layer
             assert fc.files[0].ocr_status != OCR_STATUS_UNREADABLE
 
     def test_minority_junk_pages_are_re_read_selectively(self):
@@ -474,7 +481,8 @@ class TestPdfBranch:
             warn = [e for e in events if e.get("stage") == "partial_read_warning"]
             assert warn and warn[0]["unread_pages"] == [2]
             assert len(stored) == 1 and "viwimen" not in stored[0]
-            assert "--- Page 2 ---" not in stored[0]   # blank, not junk
+            # the page is named as unread, never passed off as junk or dropped
+            assert "--- Page 2 ---\n[This scanned page could not be read.]" in stored[0]
 
     def test_clean_layer_never_calls_vision_ocr(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -495,7 +503,7 @@ class TestPdfBranch:
             assert warn, _stages(events)
             assert warn[0]["illegible_markers"] == 6
             assert "statement.pdf" in warn[0]["message"]
-            assert stored and stored[0] == holey   # still used, just flagged
+            assert stored and stored[0] == "--- Page 1 ---\n" + holey   # still used, just flagged
 
     def test_two_markers_on_one_page_do_not_warn(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -526,7 +534,7 @@ class TestPdfBranch:
             assert stored == []
             events, stored, *_ = _run_pdf(p, loop, force_ocr=True)
             assert "unreadable_warning" not in _stages(events)
-            assert stored == [loop]
+            assert stored == ["--- Page 1 ---\n" + loop]
 
     def test_scanned_pdf_without_layer_gets_the_same_gate(self):
         """No text layer at all (the common scan) now reaches the gate too."""
@@ -573,7 +581,10 @@ class TestSelectivePageOcr:
             out2 = self._run(p, [0, 2], batch, os.path.join(tmp, "cache"))
             assert out2 == out and calls == []
 
-    def test_thin_page_escalates_to_high_dpi_and_is_not_cached(self):
+    def test_thin_page_escalates_to_high_dpi_and_is_cached(self):
+        """A short page is still that page's text: it is cached so a resend
+        of the bundle does not read it again (it used to be re-read on
+        every upload)."""
         calls = []
 
         def batch(llm, imgs, start):
@@ -586,8 +597,9 @@ class TestSelectivePageOcr:
             out = self._run(p, [0], batch, os.path.join(tmp, "cache"))
             assert out == {0: "stamp"}
             assert calls == [0, 0]                 # low-DPI pass, then high-DPI
-            assert not os.path.exists(os.path.join(tmp, "cache")) or \
-                not os.listdir(os.path.join(tmp, "cache"))
+            calls.clear()
+            assert self._run(p, [0], batch, os.path.join(tmp, "cache")) == {0: "stamp"}
+            assert calls == []                     # served from the cache
 
     def test_failed_page_is_empty_not_raised(self):
         def batch(llm, imgs, start):
@@ -818,8 +830,8 @@ class TestTypedGujaratiLatinSoup:
             events, stored, ocr_calls, fc = _run_pdf(p, good)
             rejected = [e for e in events if e.get("stage") == "pdf_layer_rejected"]
             assert rejected and rejected[0]["scope"] == "document"
-            assert ocr_calls == [("whole", 3)]
-            assert stored and stored[0] == good
+            assert ocr_calls == [("pages", [0, 1, 2])]
+            assert stored and stored[0] == "--- Page 1 ---\n" + good.strip()
 
 
 if __name__ == "__main__":

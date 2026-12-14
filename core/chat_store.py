@@ -992,6 +992,39 @@ class _SqliteChatHistoryStore:
             finally:
                 conn.close()
 
+    def _replace_file_text_sync(
+        self, thread_id: str, file_id: str, extracted_text: str,
+        chromadb_collection: str, ocr_status: str,
+    ) -> bool:
+        """Swap in a file's text and collection after its remaining pages
+        were read in the background (core/file_ocr_jobs.py). False when the
+        file record is gone (thread deleted)."""
+        self._ensure_schema()
+        with self._write_lock:
+            conn = self._get_connection()
+            try:
+                cur = conn.execute("""
+                    UPDATE thread_files
+                    SET extracted_text = ?, chromadb_collection = ?, ocr_status = ?
+                    WHERE thread_id = ? AND file_id = ?
+                """, (_pg_safe_str(extracted_text), chromadb_collection, ocr_status,
+                      thread_id, file_id))
+                conn.commit()
+                return (cur.rowcount or 0) > 0
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    async def replace_file_text(
+        self, thread_id: str, file_id: str, extracted_text: str,
+        chromadb_collection: str, ocr_status: str,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self._replace_file_text_sync, thread_id, file_id, extracted_text,
+            chromadb_collection, ocr_status)
+
     async def update_ocr_status(
         self, thread_id: str, file_id: str, status: str, error: str = "",
     ) -> None:
@@ -2616,6 +2649,31 @@ class _PostgresChatHistoryStore:
                     WHERE thread_id = %s AND file_id = %s
                 """, (status, thread_id, file_id))
             conn.commit()
+
+    def _replace_file_text_sync(
+        self, thread_id: str, file_id: str, extracted_text: str,
+        chromadb_collection: str, ocr_status: str,
+    ) -> bool:
+        self._ensure_schema()
+        from psycopg.rows import dict_row
+        with self._get_pool().connection() as conn:
+            conn.row_factory = dict_row
+            cur = conn.execute("""
+                UPDATE thread_files
+                SET extracted_text = %s, chromadb_collection = %s, ocr_status = %s
+                WHERE thread_id = %s AND file_id = %s
+            """, (_pg_safe_str(extracted_text), chromadb_collection, ocr_status,
+                  thread_id, file_id))
+            conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def replace_file_text(
+        self, thread_id: str, file_id: str, extracted_text: str,
+        chromadb_collection: str, ocr_status: str,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self._replace_file_text_sync, thread_id, file_id, extracted_text,
+            chromadb_collection, ocr_status)
 
     async def update_ocr_status(
         self, thread_id: str, file_id: str, status: str, error: str = "",

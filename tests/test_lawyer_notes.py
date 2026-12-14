@@ -56,9 +56,18 @@ def test_markers_match_the_code_that_writes_the_notes():
     from core.added_facts import NOTE_MARKER
     assert NOTE_MARKER in ln.DRAFT_NOTE_MARKERS
     assert d._UNRESOLVED_REVIEW_BANNER_MARKER in ln.DRAFT_NOTE_MARKERS
-    src = inspect.getsource(d)
+    import agents.document as doc
+    from core import page_status as ps
+    src = inspect.getsource(d) + inspect.getsource(doc)
+    pages_note = ps.pages_not_read_note([ps.PageStatus("a.pdf", 2, late=[2])])
     for marker in ln.DRAFT_NOTE_MARKERS[2:]:
-        assert f"> ⚠ {marker}" in src, marker
+        assert f"> ⚠ {marker}" in src or (
+            # agents/document builds its note from the lead constant
+            marker == doc._BRIEF_LEAD and doc._BRIEF_NOTE.startswith(f"> ⚠ {marker}")
+        ) or (
+            # answers and drafts get the pages-not-read note from core/page_status
+            marker == ps.NOTE_LEAD and pages_note.startswith(f"> ⚠ {marker}")
+        ), marker
     banner = _missing_sources_banner({"SCI_Judgment": "timeout", "Judgment": "error"})
     assert ln.strip_from_markdown(banner + BODY, is_draft=True).startswith("**IN THE COURT")
 

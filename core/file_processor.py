@@ -87,9 +87,16 @@ _PAGE_OCR_MIN_BUDGET_S = 0.0
 # the bookkeeping that follows (file record save, events). 5 s was not
 # enough in a live three-file upload (2026-12-01).
 _STEP_MARGIN_S = 10.0
-# Written in place of a scanned page that could not be read, so the agents
-# know the page exists and say so instead of answering as if the file ended.
-UNREAD_PAGE_NOTE = "[This scanned page could not be read.]"
+# Written in place of a page that was not read, so the agents know the page
+# exists and say so instead of answering as if the file ended. Three kinds:
+# could not be read (failed), not read in time (late), queued for reading in
+# the background (pending). Defined in core.page_status, shared with agents.
+from core.page_status import (  # noqa: E402
+    LATE_PAGE_NOTE,
+    PENDING_PAGE_NOTE,
+    UNREAD_PAGE_NOTE,
+    page_ranges as _status_page_ranges,
+)
 # A page with NO text at all is read when an image covers this much of it.
 # Lower than `_SCANNER_LAYER_MIN_COVERAGE`: there is no layer to lose, and a
 # scan cropped to its margins measured 0.71 on the same writ petition. A
@@ -244,6 +251,17 @@ class ProcessedFile:
     # for legacy rows (pre-migration); those fall back to the timestamp
     # path in the restore code.
     batch_id: str = ""
+    # Reading status of a PDF's pages, 1-based (core/page_status.py). Set by
+    # the page-by-page OCR paths in `process_files`: pages that could not be
+    # read, pages not reached in the time the request had, and (when a
+    # background reader took the late pages over) pages still being read.
+    pages_failed: list[int] = field(default_factory=list)
+    pages_late: list[int] = field(default_factory=list)
+    pages_pending: list[int] = field(default_factory=list)
+    # The copy of the PDF the OCR read (the compressed one when compression
+    # ran): the per-page OCR cache is keyed by its hash, so whoever reads the
+    # remaining pages later must read this file, not the original.
+    ocr_path: str = ""
 
 
 @dataclass
@@ -270,7 +288,7 @@ class FileContext:
     def to_dict(self) -> dict:
         """Serialize for LangGraph state (JSON-serializable)."""
         extracted_texts = [
-            {"name": pf.original_name, "text": pf.extracted_text}
+            _extracted_text_entry(pf)
             for pf in self.files
             if pf.extracted_text
         ]
@@ -293,6 +311,42 @@ class FileContext:
             "extracted_texts": extracted_texts,
             "file_kinds": file_kinds,
         }
+
+
+def _extracted_text_entry(pf: ProcessedFile) -> dict:
+    """One `extracted_texts` entry. A PDF also carries its page count and
+    which pages are not in the text (core.page_status.status_from_entry), so
+    an agent can say what it has not seen without re-reading the markers."""
+    entry: dict = {"name": pf.original_name, "text": pf.extracted_text}
+    if pf.file_type == "pdf":
+        entry["page_count"] = pf.page_count
+        entry["pages_failed"] = list(pf.pages_failed)
+        entry["pages_late"] = list(pf.pages_late)
+        entry["pages_pending"] = list(pf.pages_pending)
+    return entry
+
+
+def _unread_pages_message(name: str, page_count: int, failed, late,
+                          pending=()) -> str:
+    """The `partial_read_warning` text for pages missing from a PDF (page
+    numbers 1-based). Says which pages, why, and what the user can do."""
+    of = f" of {page_count}" if page_count else ""
+    bits: list[str] = []
+    if pending:
+        bits.append(f"{len(pending)}{of} pages of \"{name}\" are still being "
+                    f"read (pages {_status_page_ranges(pending)}). My answer "
+                    f"covers only the pages read so far; ask again in a few "
+                    f"minutes to include the rest.")
+    if late:
+        bits.append(f"{len(late)}{of} pages of \"{name}\" were not read in "
+                    f"time (pages {_status_page_ranges(late)}). My answer "
+                    f"covers the other pages. Send the file again to include "
+                    f"the rest; the pages already read are kept.")
+    if failed:
+        bits.append(f"{len(failed)}{of} pages of \"{name}\" could not be "
+                    f"read (pages {_status_page_ranges(failed)}). A clearer "
+                    f"copy would fill the gaps.")
+    return " ".join(bits)
 
 
 # --- Validation ---
@@ -1638,13 +1692,14 @@ def _assemble_ocr_pages(
     page_count: int,
     results: dict[int, str],
     failed: set,
+    late: set = frozenset(),
 ) -> tuple[str, list[int]]:
     """Join page-by-page OCR results into the `--- Page N ---` text.
 
-    A page with text uses it. A page that errored or ran out of time gets
-    `UNREAD_PAGE_NOTE` and is returned in the unread list. A page OCR read
-    as empty is a blank sheet and is left out. Returns (text,
-    unread_pages), pages 0-based.
+    A page with text uses it. A page that errored gets `UNREAD_PAGE_NOTE`, a
+    page the time ran out on gets `LATE_PAGE_NOTE`; both are returned in the
+    unread list. A page OCR read as empty is a blank sheet and is left out.
+    Returns (text, unread_pages), pages 0-based.
     """
     parts: list[str] = []
     unread: list[int] = []
@@ -1652,6 +1707,9 @@ def _assemble_ocr_pages(
         t = (results.get(i) or "").strip()
         if t:
             parts.append(f"--- Page {i + 1} ---\n{t}")
+        elif i in late:
+            unread.append(i)
+            parts.append(f"--- Page {i + 1} ---\n{LATE_PAGE_NOTE}")
         elif i in failed:
             unread.append(i)
             parts.append(f"--- Page {i + 1} ---\n{UNREAD_PAGE_NOTE}")
@@ -1660,20 +1718,7 @@ def _assemble_ocr_pages(
 
 def _page_ranges(pages: list[int]) -> str:
     """1-based page numbers as compact ranges: [3,4,5,9] -> '3-5, 9'."""
-    nums = sorted(set(pages))
-    out: list[str] = []
-    start = prev = None
-    for n in nums:
-        if start is None:
-            start = prev = n
-        elif n == prev + 1:
-            prev = n
-        else:
-            out.append(f"{start}-{prev}" if prev != start else str(start))
-            start = prev = n
-    if start is not None:
-        out.append(f"{start}-{prev}" if prev != start else str(start))
-    return ", ".join(out)
+    return _status_page_ranges(pages)
 
 
 _OCR_PAGE_HEADER_RE = re.compile(r"^--- Pages \d+-\d+ ---\n?")
@@ -1710,6 +1755,7 @@ def _vision_ocr_pdf_pages(
     file_name: str = "",
     budget_s: Optional[float] = None,
     failed: Optional[set] = None,
+    timed_out: Optional[set] = None,
 ) -> dict[int, str]:
     """Vision OCR for a SUBSET of a PDF's pages.
 
@@ -1730,6 +1776,9 @@ def _vision_ocr_pdf_pages(
     large bundle costs the request its unread pages and not the whole file.
     `failed`, when passed, receives the pages that errored or ran out of
     time - "" alone cannot tell those from a page that is simply blank.
+    `timed_out`, when passed, receives the pages the time ran out on instead
+    (they are not in `failed` then): those can still be read later, the
+    errored ones need a clearer copy.
     """
     import contextvars as _ctxvars
     from core.clients import get_gemini_vision
@@ -1864,7 +1913,9 @@ def _vision_ocr_pdf_pages(
                                 page_numbers=[i + 1 for i in _left][:40])
                     for future in pending:
                         future.cancel()
-                    if failed is not None:
+                    if timed_out is not None:
+                        timed_out.update(_left)
+                    elif failed is not None:
                         failed.update(_left)
             finally:
                 # Never wait here for calls already in flight: the caller's
@@ -1872,6 +1923,11 @@ def _vision_ocr_pdf_pages(
                 executor.shutdown(wait=False, cancel_futures=True)
     except Exception as e:
         log.error("Selective Vision OCR failed", file=label, error=str(e)[:200])
+        # Nothing read these pages (the reader could not start, or broke
+        # mid-run): they are failures, not blank sheets.
+        if failed is not None:
+            _out = timed_out if timed_out is not None else set()
+            failed.update(i for i in todo if i not in results and i not in _out)
         if emit:
             emit({
                 "type": "file_processing",
@@ -3329,12 +3385,15 @@ async def process_files(
                             })
                         _ocr_budget, _ocr_wait = _page_ocr_budget(_fp_deadline, len(_targets))
                         _failed: set = set()
+                        _late: set = set()
+                        pf.ocr_path = local_path
                         try:
                             _fixed = await asyncio.wait_for(
                                 asyncio.to_thread(
                                     _vision_ocr_pdf_pages, local_path, _targets,
                                     emit, pf.original_name,
                                     budget_s=_ocr_budget, failed=_failed,
+                                    timed_out=_late,
                                 ),
                                 timeout=_ocr_wait,
                             )
@@ -3342,7 +3401,8 @@ async def process_files(
                             log.error("Selective Vision OCR timed out",
                                       file=pf.original_name, pages=len(_targets))
                             _fixed = {}
-                            _failed = set(_targets)
+                            _failed = set()
+                            _late = set(_targets)
                         _unread: list[int] = []
                         for _i in _bad:
                             _t = (_fixed.get(_i) or "").strip()
@@ -3354,7 +3414,7 @@ async def process_files(
                         for _i in _blank:
                             _t = (_fixed.get(_i) or "").strip()
                             _had = per_page_texts[_i].strip()
-                            if _i in _failed and not _t:
+                            if (_i in _failed or _i in _late) and not _t:
                                 # Not read. A page that had nothing is
                                 # reported; a thin layer (page number,
                                 # stamp) is kept as it was.
@@ -3366,12 +3426,21 @@ async def process_files(
                             # else: a blank page, or the layer already
                             # held all there is to read.
                         _unread_set = set(_unread)
+                        # A junk page whose reader returned nothing without
+                        # an error was read as blank; it is still reported
+                        # (its text is gone), as could-not-be-read.
+                        _late_unread = {i for i in _unread_set if i in _late}
                         text = "\n\n".join(
                             f"--- Page {i + 1} ---\n"
-                            + (UNREAD_PAGE_NOTE if i in _unread_set else t.strip())
+                            + ((LATE_PAGE_NOTE if i in _late_unread
+                                else UNREAD_PAGE_NOTE)
+                               if i in _unread_set else t.strip())
                             for i, t in enumerate(per_page_texts)
                             if t.strip() or i in _unread_set
                         )
+                        pf.pages_late = sorted(i + 1 for i in _late_unread)
+                        pf.pages_failed = sorted(
+                            i + 1 for i in _unread_set - _late_unread)
                         _ill = sum(count_illegible_markers(per_page_texts[_i])
                                    for _i in _targets)
                         log.info("Selective OCR spliced into text layer",
@@ -3381,18 +3450,22 @@ async def process_files(
                                  chars=len(text))
                         if _unread or _ill >= _ILLEGIBLE_WARN_THRESHOLD * len(_targets):
                             _unread.sort()
+                            _msg = _unread_pages_message(
+                                pf.original_name, page_count,
+                                pf.pages_failed, pf.pages_late)
+                            if _ill >= _ILLEGIBLE_WARN_THRESHOLD * len(_targets):
+                                _msg = (_msg + " " if _msg else "") + (
+                                    f"{_ill} passages on the pages read are "
+                                    f"illegible; a clearer scan would fill "
+                                    f"the gaps.")
                             emit({
                                 "type": "file_processing",
                                 "stage": "partial_read_warning",
-                                "message": (
-                                    f"Parts of \"{pf.original_name}\" could not be "
-                                    f"read ({len(_unread)} page(s) unreadable, "
-                                    f"{_ill} illegible passages). My answer will "
-                                    f"be based on the rest — a clearer scan would "
-                                    f"fill the gaps."
-                                ),
+                                "message": _msg,
                                 "file": pf.original_name,
                                 "unread_pages": [i + 1 for i in _unread],
+                                "pages_failed": list(pf.pages_failed),
+                                "pages_late": list(pf.pages_late),
                                 "illegible_markers": _ill,
                                 "page_count": page_count,
                             })
@@ -3445,11 +3518,15 @@ async def process_files(
                             _g_budget, _g_wait = _page_ocr_budget(
                                 _fp_deadline, len(_g_first) + len(_g_rest))
                             _g_failed: set = set()
+                            pf.ocr_path = local_path
                             _g_pages = await asyncio.wait_for(
                                 asyncio.to_thread(
                                     _vision_ocr_pdf_pages, local_path,
                                     _g_first + _g_rest, emit, pf.original_name,
                                     budget_s=_g_budget, failed=_g_failed,
+                                    # Not read in time or not read at all:
+                                    # either way the page keeps its layer.
+                                    timed_out=_g_failed,
                                 ),
                                 timeout=_g_wait,
                             )
@@ -3537,12 +3614,15 @@ async def process_files(
                     # reads only what is missing.
                     _scan_budget, _scan_wait = _page_ocr_budget(_fp_deadline, page_count)
                     _scan_failed: set = set()
+                    _scan_late: set = set()
+                    pf.ocr_path = local_path
                     try:
                         _scan_pages = await asyncio.wait_for(
                             asyncio.to_thread(
                                 _vision_ocr_pdf_pages, local_path,
                                 list(range(page_count)), emit, pf.original_name,
                                 budget_s=_scan_budget, failed=_scan_failed,
+                                timed_out=_scan_late,
                             ),
                             timeout=_scan_wait,
                         )
@@ -3550,9 +3630,14 @@ async def process_files(
                         log.error("Vision OCR timed out for scanned/garbled PDF",
                                   file=pf.original_name, page_count=page_count)
                         _scan_pages = {}
-                        _scan_failed = set(range(page_count))
+                        _scan_failed = set()
+                        _scan_late = set(range(page_count))
                     text, _scan_unread = _assemble_ocr_pages(
-                        page_count, _scan_pages, _scan_failed)
+                        page_count, _scan_pages, _scan_failed, _scan_late)
+                    pf.pages_late = sorted(i + 1 for i in _scan_unread
+                                           if i in _scan_late)
+                    pf.pages_failed = sorted(i + 1 for i in _scan_unread
+                                             if i not in _scan_late)
                     _scan_read = sum(1 for _t in _scan_pages.values() if (_t or "").strip())
                     log.info("Scanned PDF read page by page",
                              file=pf.original_name, pages=page_count,
@@ -3589,16 +3674,13 @@ async def process_files(
                         emit({
                             "type": "file_processing",
                             "stage": "partial_read_warning",
-                            "message": (
-                                f"{len(_scan_unread)} of {page_count} pages of "
-                                f"\"{pf.original_name}\" could not be read in time "
-                                f"(pages {_page_ranges([i + 1 for i in _scan_unread])}). "
-                                f"My answer covers the other pages. Send the file "
-                                f"again to include the rest; the pages already "
-                                f"read are kept."
-                            ),
+                            "message": _unread_pages_message(
+                                pf.original_name, page_count,
+                                pf.pages_failed, pf.pages_late),
                             "file": pf.original_name,
                             "unread_pages": [i + 1 for i in _scan_unread],
+                            "pages_failed": list(pf.pages_failed),
+                            "pages_late": list(pf.pages_late),
                             "page_count": page_count,
                         })
 

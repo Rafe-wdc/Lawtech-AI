@@ -19,6 +19,7 @@ import asyncio
 import os
 import re
 from datetime import date
+from typing import Optional
 
 from langchain_core.messages import SystemMessage
 from langchain_core.prompts import ChatPromptTemplate
@@ -220,52 +221,41 @@ def _source_size_note(src_chars: int) -> str:
         note += f" Minimum by section: {split}."
     return note
 
-# Must match core.file_processor.UNREAD_PAGE_NOTE (checked by a test; not
-# imported, to keep the PDF stack out of this module's import graph).
-_UNREAD_PAGE_RE = re.compile(
-    r"--- Page (\d+) ---\s*\n\s*\[This scanned page could not be read\.\]")
-
-
-def _page_ranges(pages: list[int]) -> str:
-    """[3, 4, 5, 9] -> '3-5, 9'."""
-    nums = sorted(set(pages))
-    out: list[str] = []
-    i = 0
-    while i < len(nums):
-        j = i
-        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
-            j += 1
-        out.append(f"{nums[i]}-{nums[j]}" if j > i else str(nums[i]))
-        i = j + 1
-    return ", ".join(out)
-
-
-def unread_pages_note(docs: list[Document]) -> str:
-    """Opening note for an answer whose source has pages the file processor
-    could not read (marked with UNREAD_PAGE_NOTE). Empty when every page was
+def unread_pages_note(docs: list[Document],
+                      page_counts: Optional[dict[str, int]] = None) -> str:
+    """Opening note for an answer whose source has pages that are not in the
+    text: still being read in the background, not read in time, or
+    unreadable (core/page_status.py markers). Empty when every page was
     read. The screen gets a file_processing warning too, but the answer is
-    what a lawyer reads and forwards, so it must say it does not cover
-    those pages. Same shape as the other notes (`> ⚠` + registered bold
-    lead + `---`), so Word / PDF export removes it.
+    what a lawyer reads and forwards, so it must say it is not a complete
+    review. Same shape as the other notes (`> ⚠` + registered bold lead +
+    `---`), so Word / PDF export removes it.
     """
-    parts: list[str] = []
-    total = 0
+    from core.page_status import pages_not_read_note, status_from_text
+    counts = page_counts or {}
+    statuses = []
     for d in docs:
-        pages = [int(m) for m in _UNREAD_PAGE_RE.findall(d.page_content or "")]
-        if not pages:
-            continue
-        total += len(set(pages))
         name = (d.metadata or {}).get("source") or "the attached file"
-        parts.append(f"{len(set(pages))} page(s) of \"{name}\" "
-                     f"(pages {_page_ranges(pages)})")
-    if not parts:
-        return ""
-    return (
-        f"> ⚠ **Pages not read.** {'; '.join(parts)} could not be read, so this "
-        f"answer does not cover {'it' if total == 1 else 'them'}. Send the file "
-        f"again to include {'it' if total == 1 else 'them'}; the pages already "
-        f"read are kept.\n\n---\n\n"
-    )
+        statuses.append(status_from_text(name, d.page_content or "",
+                                         counts.get(name, 0)))
+    return pages_not_read_note(statuses, kind="answer")
+
+
+def _with_reading_status(docs: list[Document],
+                         page_counts: Optional[dict[str, int]] = None) -> list[Document]:
+    """Each whole document with a first line telling the model which of its
+    pages are not in the text, so the answer does not present the file as
+    fully reviewed or guess what the missing pages say."""
+    from core.page_status import reading_status_header, status_from_text
+    counts = page_counts or {}
+    out: list[Document] = []
+    for d in docs:
+        name = (d.metadata or {}).get("source") or "the attached file"
+        header = reading_status_header(
+            status_from_text(name, d.page_content or "", counts.get(name, 0)))
+        out.append(Document(page_content=f"{header}\n{d.page_content}",
+                            metadata=d.metadata) if header else d)
+    return out
 
 
 def _generate_from_docs(
@@ -827,10 +817,15 @@ async def document_node(state: LegalAgentState) -> dict:
 
         # Read off the whole files, before any chunk retrieval below can
         # drop the marked pages from view.
-        _unread_note = unread_pages_note(retrieved_docs)
+        _page_counts = {
+            (e.get("name") or ""): int(e.get("page_count") or 0)
+            for e in ((fc.extracted_texts if fc else None) or [])
+        }
+        _unread_note = unread_pages_note(retrieved_docs, _page_counts)
         if _unread_note:
             log.info("Answer will open with an unread-pages note",
                      note=_unread_note[:200])
+            retrieved_docs = _with_reading_status(retrieved_docs, _page_counts)
 
         # --- Gap #5: large-attachment MMR router ---
         #

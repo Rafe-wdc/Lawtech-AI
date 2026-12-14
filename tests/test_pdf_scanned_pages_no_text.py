@@ -195,7 +195,8 @@ class TestProcessFiles:
             assert "आवेदक" in stored[0]
             warn = [e for e in events if e.get("stage") == "partial_read_warning"]
             assert warn and warn[0]["unread_pages"] == [3]
-            assert "1 page(s) unreadable" in warn[0]["message"]
+            assert warn[0]["pages_failed"] == [3] and warn[0]["pages_late"] == []
+            assert "1 of 3 pages of \"wp.pdf\" could not be read (pages 3)" in warn[0]["message"]
 
     def test_thin_layer_is_replaced_only_by_a_longer_read(self):
         thin = ["Page 14", "EXHIBIT C"]

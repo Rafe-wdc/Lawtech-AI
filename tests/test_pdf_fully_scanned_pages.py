@@ -40,6 +40,7 @@ from langchain_core.documents import Document  # noqa: E402
 
 from core import file_processor  # noqa: E402
 from core.file_processor import (  # noqa: E402
+    LATE_PAGE_NOTE,
     OCR_STATUS_UNREADABLE,
     UNREAD_PAGE_NOTE,
     _POST_OCR_RESERVE_S,
@@ -63,10 +64,12 @@ CLEAN = clean_english_layer().splitlines()
 
 
 def _run(pdf_path: str, page_ocr: dict[int, str], *, failed: set | None = None,
-         time_budget_s: float | None = None, garble: dict | None = None):
+         time_budget_s: float | None = None, garble: dict | None = None,
+         late: set | None = None):
     """process_files on one PDF with page OCR stubbed to `page_ocr`; pages in
-    `failed` are reported as not read. `garble`, when given, is what
-    `_detect_garbled_pdf` returns. Returns (events, stored, calls, fc)."""
+    `failed` are reported as not read, pages in `late` as out of time.
+    `garble`, when given, is what `_detect_garbled_pdf` returns. Returns
+    (events, stored, calls, fc)."""
     events: list[dict] = []
     stored: list[str] = []
     calls: list[tuple] = []
@@ -80,10 +83,15 @@ def _run(pdf_path: str, page_ocr: dict[int, str], *, failed: set | None = None,
         calls.append(("pages", pages, budget_s))
         if failed is not None:
             failed.update(i for i in pages if i in (_failed or set()))
-        return {i: ("" if i in (_failed or set()) else page_ocr.get(i, ""))
-                for i in pages}
+        timed_out = kw.get("timed_out")
+        _out = timed_out if timed_out is not None else failed
+        if _out is not None:
+            _out.update(i for i in pages if i in (_late or set()))
+        gone = (_failed or set()) | (_late or set())
+        return {i: ("" if i in gone else page_ocr.get(i, "")) for i in pages}
 
     _failed = failed
+    _late = late
 
     async def _inner():
         patches = [
@@ -146,17 +154,43 @@ class TestFullyScanned:
             p = os.path.join(tmp, "bundle.pdf")
             _make_scanner_pdf(p, None, pages=5)
             events, stored, _, fc = _run(
-                p, {i: OCR_TEXT for i in range(5)}, failed={3, 4},
+                p, {i: OCR_TEXT for i in range(5)}, late={3, 4},
                 time_budget_s=240.0)
             assert len(stored) == 1
             assert stored[0].count(OCR_TEXT.strip()[:40]) == 3
-            assert f"--- Page 4 ---\n{UNREAD_PAGE_NOTE}" in stored[0]
-            assert f"--- Page 5 ---\n{UNREAD_PAGE_NOTE}" in stored[0]
+            assert f"--- Page 4 ---\n{LATE_PAGE_NOTE}" in stored[0]
+            assert f"--- Page 5 ---\n{LATE_PAGE_NOTE}" in stored[0]
+            assert UNREAD_PAGE_NOTE not in stored[0]
             warn = [e for e in events if e.get("stage") == "partial_read_warning"]
             assert warn and warn[0]["unread_pages"] == [4, 5]
-            assert "pages 4-5" in warn[0]["message"] and "again" in warn[0]["message"]
+            assert warn[0]["pages_late"] == [4, 5] and warn[0]["pages_failed"] == []
+            assert "not read in time (pages 4-5)" in warn[0]["message"]
+            assert "again" in warn[0]["message"]
             assert "unreadable_warning" not in _stages(events)
             assert fc.files[0].ocr_status != OCR_STATUS_UNREADABLE
+            entry = fc.to_dict()["extracted_texts"][0]
+            assert entry["page_count"] == 5
+            assert entry["pages_late"] == [4, 5] and entry["pages_failed"] == []
+            assert fc.files[0].ocr_path
+
+    def test_unreadable_and_late_pages_are_told_apart(self):
+        """A page whose OCR call failed needs a clearer copy; a page the time
+        ran out on only needs another try. The text, the warning and the
+        file context say which is which."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "bundle.pdf")
+            _make_scanner_pdf(p, None, pages=5)
+            events, stored, _, fc = _run(
+                p, {i: OCR_TEXT for i in range(5)}, failed={1}, late={3, 4},
+                time_budget_s=240.0)
+            assert f"--- Page 2 ---\n{UNREAD_PAGE_NOTE}" in stored[0]
+            assert f"--- Page 4 ---\n{LATE_PAGE_NOTE}" in stored[0]
+            warn = [e for e in events if e.get("stage") == "partial_read_warning"][0]
+            assert warn["pages_failed"] == [2] and warn["pages_late"] == [4, 5]
+            assert "could not be read (pages 2)" in warn["message"]
+            assert "not read in time (pages 4-5)" in warn["message"]
+            entry = fc.to_dict()["extracted_texts"][0]
+            assert entry["pages_failed"] == [2] and entry["pages_late"] == [4, 5]
 
     def test_blank_sheet_is_left_out_quietly(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -175,10 +209,10 @@ class TestFullyScanned:
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "bundle.pdf")
             _make_scanner_pdf(p, None, pages=2)
-            events, stored, _, fc = _run(p, {}, failed={0, 1}, time_budget_s=240.0)
+            events, stored, _, fc = _run(p, {}, late={0, 1}, time_budget_s=240.0)
             assert stored == []                         # markers are not embedded
             kept = fc.to_dict()["extracted_texts"][0]["text"]
-            assert kept.count(UNREAD_PAGE_NOTE) == 2
+            assert kept.count(LATE_PAGE_NOTE) == 2
             failed_evt = [e for e in events if e.get("stage") == "ocr_failed"]
             assert failed_evt and "in time" in failed_evt[0]["message"]
             assert "unreadable_warning" not in _stages(events)
@@ -376,6 +410,30 @@ class TestPageReaderCache:
             assert calls == []                          # both pages from the cache
             assert out2[1].startswith("The petitioner")
 
+    def test_out_of_time_pages_go_to_timed_out_when_asked(self):
+        """With `timed_out`, a page the budget ran out on is reported there
+        (it can be read later), and a page whose call failed in `failed`."""
+        long_text = clean_english_layer()
+
+        def batch(llm, imgs, start):
+            if start == 1:
+                raise RuntimeError("vision 500")
+            if start == 2:
+                time.sleep(1.2)
+            return f"--- Pages {start + 1}-{start + 1} ---\n{long_text}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "s.pdf")
+            _make_scanner_pdf(p, None, pages=3)
+            cache = os.path.join(tmp, "cache")
+            failed: set = set()
+            timed_out: set = set()
+            out = _reader(p, [0, 1, 2], batch, cache, budget_s=0.6,
+                          failed=failed, timed_out=timed_out)
+            assert out[0].startswith("The petitioner")
+            assert failed == {1}
+            assert timed_out == {2}
+
     def test_page_cached_by_another_request_meanwhile_is_not_read_again(self):
         """A resend while the first request is still reading: each page
         checks the cache just before it is read."""
@@ -427,6 +485,13 @@ class TestHelpers:
         assert text == ("--- Page 1 ---\na\n\n--- Page 3 ---\n"
                         f"{UNREAD_PAGE_NOTE}\n\n--- Page 4 ---\nd")
 
+    def test_assemble_marks_late_pages_apart(self):
+        text, unread = _assemble_ocr_pages(
+            4, {0: "a", 1: "", 2: "", 3: ""}, {2}, {3})
+        assert unread == [2, 3]
+        assert text == ("--- Page 1 ---\na\n\n--- Page 3 ---\n"
+                        f"{UNREAD_PAGE_NOTE}\n\n--- Page 4 ---\n{LATE_PAGE_NOTE}")
+
     def test_page_ranges(self):
         assert _page_ranges([9, 3, 4, 5, 11, 12]) == "3-5, 9, 11-12"
         assert _page_ranges([7]) == "7" and _page_ranges([]) == ""
@@ -467,8 +532,9 @@ class TestUnreadPagesNote:
         return Document(page_content=text, metadata={"source": name})
 
     def test_marker_matches_the_file_processor(self):
-        from agents.document import _UNREAD_PAGE_RE
-        assert _UNREAD_PAGE_RE.search(f"--- Page 7 ---\n{UNREAD_PAGE_NOTE}")
+        from core import page_status
+        assert file_processor.UNREAD_PAGE_NOTE == page_status.UNREAD_PAGE_NOTE
+        assert page_status.scan_text(f"--- Page 7 ---\n{UNREAD_PAGE_NOTE}") == ([7], [], [])
 
     def test_no_unread_pages_no_note(self):
         from agents.document import unread_pages_note
@@ -480,9 +546,22 @@ class TestUnreadPagesNote:
             [f"--- Page {i} ---\nread" for i in (1, 2)]
             + [f"--- Page {i} ---\n{UNREAD_PAGE_NOTE}" for i in (3, 4, 5, 9)])
         note = unread_pages_note([self._doc(text), self._doc("--- Page 1 ---\nok", "b.pdf")])
-        assert note.startswith("> ⚠ **Pages not read.** 4 page(s) of \"bundle.pdf\" (pages 3-5, 9)")
+        assert note.startswith("> ⚠ **Pages not read.** This answer is not a "
+                               "complete review of the documents")
+        assert "\"bundle.pdf\": 4 pages could not be read (pages 3-5, 9)" in note
         assert "b.pdf" not in note
         assert note.rstrip().endswith("---")
+
+    def test_note_tells_late_pages_from_unreadable_ones(self):
+        from agents.document import unread_pages_note
+        text = "\n\n".join(
+            ["--- Page 1 ---\nread",
+             f"--- Page 2 ---\n{UNREAD_PAGE_NOTE}"]
+            + [f"--- Page {i} ---\n{LATE_PAGE_NOTE}" for i in range(3, 11)])
+        note = unread_pages_note([self._doc(text)], {"bundle.pdf": 10})
+        assert "8 of 10 pages not read in time (pages 3-10)" in note
+        assert "1 of 10 pages could not be read (page 2)" in note
+        assert "Send the file again" in note and "clearer copy" in note
 
     def test_export_removes_the_note(self):
         from agents.document import unread_pages_note
@@ -538,8 +617,33 @@ class TestUnreadPagesNote:
         with patch.object(doc, "_generate_from_docs", lambda *a, **k: ("SUMMARY BODY", 5)):
             out = asyncio.run(doc.document_node(state))
         content = out["agent_results"]["Document"].content
-        assert content.startswith("> ⚠ **Pages not read.** 1 page(s) of \"bundle.pdf\" (pages 2)")
+        assert content.startswith("> ⚠ **Pages not read.** This answer is not a "
+                                  "complete review")
+        assert "\"bundle.pdf\": 1 page could not be read (page 2)" in content
         assert content.endswith("SUMMARY BODY")
+
+    def test_model_is_told_which_pages_it_has_not_seen(self):
+        from agents import document as doc
+        text = f"--- Page 1 ---\n{OCR_TEXT}\n\n--- Page 2 ---\n{LATE_PAGE_NOTE}"
+        seen: list = []
+        state = {
+            "query": "Provide me this in short",
+            "original_query": "Provide me this in short",
+            "chat_history": [],
+            "file_context": {"extracted_texts": [
+                {"name": "bundle.pdf", "text": text, "page_count": 2,
+                 "pages_failed": [], "pages_late": [2], "pages_pending": []}]},
+        }
+
+        def fake_generate(query, docs, *a, **k):
+            seen.extend(docs)
+            return "SUMMARY BODY", 5
+
+        with patch.object(doc, "_generate_from_docs", fake_generate):
+            asyncio.run(doc.document_node(state))
+        assert seen[0].page_content.startswith(
+            "[READING STATUS: 1 of 2 pages of this document is NOT in the text")
+        assert "page 2 was not read in time" in seen[0].page_content
 
 
 if __name__ == "__main__":

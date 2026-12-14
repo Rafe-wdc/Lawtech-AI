@@ -5544,6 +5544,23 @@ async def drafting_node(state: LegalAgentState) -> dict:
     fact_blocks: list[str] = []
     seen_names: set[str] = set()
     facts_source = "none"   # "extracted" | "chroma" | "mixed" | "none"
+    # Pages of each document that are not in its text (still being read in
+    # the background, not read in time, or unreadable). Each block tells the
+    # model which pages it has not seen, and the draft opens with a note
+    # saying it is not a complete review (core/page_status.py).
+    from core.page_status import (
+        reading_status_header as _reading_header,
+        status_from_entry as _status_from_entry,
+        status_from_text as _status_from_text,
+        with_pages_note as _with_pages_note,
+    )
+    page_statuses = []
+
+    def _fact_block(name: str, text: str, status) -> str:
+        header = _reading_header(status)
+        page_statuses.append(status)
+        return (f"[Uploaded document — {name}]\n"
+                + (f"{header}\n" if header else "") + text)
 
     if fc and fc.extracted_texts:
         for entry in fc.extracted_texts:
@@ -5551,7 +5568,7 @@ async def drafting_node(state: LegalAgentState) -> dict:
             name = entry.get("name") or "attached"
             if not text:
                 continue
-            fact_blocks.append(f"[Uploaded document — {name}]\n{text}")
+            fact_blocks.append(_fact_block(name, text, _status_from_entry(entry)))
             seen_names.add(name)
         if fact_blocks:
             facts_source = "extracted"
@@ -5565,9 +5582,9 @@ async def drafting_node(state: LegalAgentState) -> dict:
                 full_text = (attached or {}).get("full_text", "")
                 source_file = (attached or {}).get("source_file") or "attached"
                 if full_text and source_file not in seen_names:
-                    fact_blocks.append(
-                        f"[Uploaded document — {source_file}]\n{full_text}"
-                    )
+                    fact_blocks.append(_fact_block(
+                        source_file, full_text,
+                        _status_from_text(source_file, full_text)))
                     seen_names.add(source_file)
                     chroma_added = True
             except Exception as e:
@@ -5701,7 +5718,11 @@ async def drafting_node(state: LegalAgentState) -> dict:
         # detection. On empty fast-path output falls through to the existing
         # pipeline unchanged.
         _prev_kind = state.get("previous_artifact_kind", "") or ""
-        _prev_content = state.get("previous_artifact_content", "") or ""
+        # Without the pages-not-read note: it is about this turn's reading
+        # status, and is put back below only if pages are still missing.
+        from core.page_status import strip_pages_note as _strip_pages_note
+        _prev_content = _strip_pages_note(
+            state.get("previous_artifact_content", "") or "")
         _new_upload_this_turn = bool(fc and fc.has_content)
         _edit_scope = (
             _followup_edit_scope(
@@ -5730,6 +5751,7 @@ async def drafting_node(state: LegalAgentState) -> dict:
             if edited is not None:
                 edited_text, edit_meta = edited
                 edited_text, edit_warnings = validate_draft(edited_text)
+                edited_text = _with_pages_note(edited_text, page_statuses)
                 return {"agent_results": {"Drafting": AgentResult(
                     agent_name="Drafting",
                     content=edited_text,
@@ -5769,6 +5791,7 @@ async def drafting_node(state: LegalAgentState) -> dict:
                 # here reliably triggers destructive-shrink guards (see
                 # core/self_refine.py:1709) or wholesale rewrites.
                 fast_draft, fast_warnings = validate_draft(fast_draft)
+                fast_draft = _with_pages_note(fast_draft, page_statuses)
                 log.info(
                     "Fast path succeeded — bypassing full pipeline",
                     modified_len=len(fast_draft),
@@ -6204,6 +6227,20 @@ async def drafting_node(state: LegalAgentState) -> dict:
         # by LLM passes against the client's own account, taken out word by
         # word in code. Why the critic cannot carry it: core/added_facts.py.
         draft = await _take_out_added_facts(draft, user_facts, original_query, state)
+
+        # --- 8b. Pages the draft was not built on ----------------------------
+        # A scanned bundle too large to read inside the request is drafted
+        # from the pages read so far. The draft must not pass for a review of
+        # the whole file: it opens with how many pages of each document are
+        # still being read, were not read in time, or could not be read.
+        # A lawyer's note (core/lawyer_notes.py), so export removes it.
+        if any(st.incomplete for st in page_statuses):
+            log.info("Draft opens with a pages-not-read note",
+                     files=sum(1 for st in page_statuses if st.incomplete),
+                     pages_failed=sum(len(st.failed) for st in page_statuses),
+                     pages_late=sum(len(st.late) for st in page_statuses),
+                     pages_pending=sum(len(st.pending) for st in page_statuses))
+        draft = _with_pages_note(draft, page_statuses)
 
         # --- 9. Build AgentResult with source attribution ---
         if reference_kind == "es":

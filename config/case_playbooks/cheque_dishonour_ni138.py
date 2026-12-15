@@ -336,6 +336,7 @@ PLAYBOOK: dict = {
             "flags": ["The complaint date is after the computed window (condonation may be sought)."],
             "derived_from": {"deadline": "payment_15_days", "offset_days": 1},
             "check_against": "complaint_filed_date",
+            "court_filing": True,
             "element": "complaint_in_time",
             "status": "confirmed",
         },

@@ -115,6 +115,7 @@ class Deadline(BaseModel):
     derived_from: Optional[dict] = None          # {"deadline": id, "offset_days": n}
     check_against: Optional[str] = None          # anchor compared with the computed date
     check_fallback: Optional[str] = None         # proxy for check_against when it is unknown
+    court_filing: bool = False                   # the last day is a day in court: flag a Sunday
     element: str
     status: Status
 
@@ -299,8 +300,9 @@ def _by_matter_type() -> dict[str, Playbook]:
 def load_playbook(matter_type: Optional[str]) -> Optional[Playbook]:
     """The playbook for a case's ``matter_type`` slug, or None (no checklist).
 
-    None is a real answer: the brief then drops the missing-documents section
-    and says that no checklist exists for this type (decision A2).
+    None is a real answer: the brief then has no missing documents, no evidence
+    table and no deadlines, and each of the three says that no checklist exists
+    for this type (the advocate's answer A2; ``core/case_brief_filter.py``).
     """
     if not matter_type:
         return None

@@ -53,6 +53,7 @@ from .metrics import METRICS
 from .quality import score_response as _score_response
 from .response_cache import response_cache, CacheEntry
 from .auth import require_user_key, require_admin_key, get_key_identifier, _ADMIN_API_KEY
+from .lawyer_directory import DirectoryUnavailable, RecommendRequest, RecommendResponse, recommend
 from . import run_api as _run_api
 
 log = get_logger("Gateway")
@@ -3582,6 +3583,17 @@ async def submit_feedback(data: FeedbackRequest, request: Request):
     except Exception as e:
         log.error("Failed to save feedback", error=str(e))
         raise HTTPException(status_code=500, detail="Failed to save feedback")
+
+
+@app.post("/pyapi/lawyers/recommend", response_model=RecommendResponse,
+          dependencies=[Depends(require_user_key)])
+@limiter.limit(_get_limit_for_request)
+async def recommend_lawyers(data: RecommendRequest, request: Request):
+    """Lawyers for a case type and the pin code of the case, nearest first."""
+    try:
+        return recommend(data)
+    except DirectoryUnavailable:
+        raise HTTPException(status_code=503, detail="The lawyer list is not connected yet.")
 
 
 # --- Entrypoint ---

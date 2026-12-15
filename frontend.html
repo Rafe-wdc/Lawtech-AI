@@ -1101,6 +1101,30 @@
   }
   .followup-chip:hover { background: rgba(200,146,12,0.2); border-color: var(--accent); }
 
+  /* --- After-answer questions: lawyer or not, recommend a lawyer --- */
+  .ask-card {
+    margin-top: 14px; padding: 14px 16px; max-width: 480px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  }
+  .ask-card.needs-answer { border-color: var(--accent); }
+  .ask-question { font-size: 14px; font-weight: 600; color: var(--text); }
+  .ask-options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .ask-note { margin-top: 10px; font-size: 13px; line-height: 1.5; color: var(--text2); }
+  .ask-field { margin-top: 12px; }
+  .ask-field label { display: block; margin-bottom: 5px; font-size: 13px; font-weight: 600; color: var(--text); }
+  .ask-field select, .ask-field input {
+    width: 100%; box-sizing: border-box; padding: 9px 10px; font: inherit; font-size: 14px;
+    color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  }
+  .ask-field .ask-inline { display: flex; align-items: center; gap: 8px; margin: 8px 0 0; font-weight: 400; }
+  .ask-field .ask-inline input { width: auto; margin: 0; }
+  .ask-card [hidden] { display: none; }
+  .lawyer-list { list-style: none; margin: 10px 0 0; padding: 0; }
+  .lawyer-list li { padding: 10px 0; border-top: 1px solid var(--border); }
+  .lawyer-name { font-size: 14px; font-weight: 600; color: var(--text); }
+  .lawyer-meta { margin-top: 3px; font-size: 12px; line-height: 1.45; color: var(--text2); }
+  .ask-error { min-height: 18px; margin-top: 4px; font-size: 12px; color: var(--red); }
+
   /* --- Continue Draft Button --- */
   .continue-draft-section {
     margin-top: 14px; padding: 12px 16px;
@@ -1693,6 +1717,7 @@ async function restoreSession(threadId, totalTurns) {
 // Legal Q&A Chat
 // ============================================================
 function newChat() {
+  setPendingRoleCard(null);
   persistThread(null);
   document.getElementById('threadId').value = '';
   document.getElementById('chatMessages').innerHTML =
@@ -1952,6 +1977,11 @@ async function sendChat() {
   const input = document.getElementById('chatInput');
   const query = input.value.trim();
   if (!query) return;
+  if (pendingRoleCard) {           // lawyer or non-lawyer has to be answered first
+    pendingRoleCard.classList.add('needs-answer');
+    pendingRoleCard.scrollIntoView({ block: 'center' });
+    return;
+  }
   lastQuery = query;
 
   const streaming = document.getElementById('streamToggle').checked;
@@ -1990,7 +2020,7 @@ async function sendChat() {
     addLog('error', `Chat error: ${e.message}`);
   }
 
-  btn.disabled = false;
+  btn.disabled = !!pendingRoleCard;
   btn.textContent = 'Send';
   loadSessionList(); // refresh sidebar
 }
@@ -2005,6 +2035,7 @@ async function sendChatWithFiles(query, threadId) {
   if (threadId) formData.append('globalThreadId', threadId);
   const lang = getPreferredLang();
   if (lang && lang !== 'auto') formData.append('preferred_language', lang);
+  if (getUserRole()) formData.append('user_role', getUserRole());
   // Integration JWT — backend ignores when not present
   const intToken = getIntegrationToken();
   if (intToken) formData.append('integration_token', intToken);
@@ -2126,6 +2157,10 @@ async function sendChatWithFiles(query, threadId) {
           sugDiv.innerHTML = renderFollowupSuggestions(evt.data);
           msgDiv.appendChild(sugDiv);
           scrollChat();
+        } else if (evt.type === 'role_question') {
+          showRoleQuestion(msgDiv, evt.data);
+        } else if (evt.type === 'lawyer_offer') {
+          showLawyerOffer(msgDiv, evt.data);
         } else if (evt.type === 'drafting_progress') {
           statusEl.innerHTML = `<span class="typing-indicator"></span> Drafting section ${evt.section}/${evt.total}: ${evt.title}`;
         } else if (evt.type === 'draft_incomplete') {
@@ -2209,6 +2244,7 @@ async function sendChatStream(query, threadId) {
   if (threadId) payload.globalThreadId = threadId;
   const lang = getPreferredLang();
   if (lang && lang !== 'auto') payload.preferred_language = lang;
+  if (getUserRole()) payload.user_role = getUserRole();
   // Integration JWT enables Google Docs / Notion URL extraction. If the user
   // hasn't configured one, the backend just ignores the field — no harm.
   const intToken = getIntegrationToken();
@@ -2674,6 +2710,12 @@ async function sendChatStream(query, threadId) {
             scrollChat();
           }
           addLog('info', `Received ${sugData.length} follow-up suggestions`);
+
+        } else if (event.type === 'role_question') {
+          showRoleQuestion(msgDiv, event.data);
+
+        } else if (event.type === 'lawyer_offer') {
+          showLawyerOffer(msgDiv, event.data);
 
         } else if (event.type === 'done') {
           agents = event.agents_used || [];
@@ -3854,6 +3896,173 @@ function sendFollowup(chip) {
   sendChat();
 }
 
+
+// ============================================================
+// After-answer questions: lawyer or not, then recommend a lawyer.
+// In the real app the role is saved on the user's profile; this test page
+// keeps it in localStorage. To be asked again: localStorage.removeItem('user_role')
+// To try the card with a pin code on the profile: localStorage.setItem('pin_code', '411001')
+// ============================================================
+let pendingRoleCard = null;          // set while the mandatory question is unanswered
+const offerAnswered = new Set();     // chats where the offer was answered
+
+function getUserRole() { return localStorage.getItem('user_role') || ''; }
+
+function setPendingRoleCard(card) {
+  pendingRoleCard = card;
+  document.getElementById('chatSendBtn').disabled = !!card;
+}
+
+function askCard(msgDiv, question, options, onPick) {
+  const card = document.createElement('div');
+  card.className = 'ask-card';
+  const q = document.createElement('div');
+  q.className = 'ask-question';
+  q.textContent = question;
+  const row = document.createElement('div');
+  row.className = 'ask-options';
+  options.forEach(o => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn btn-secondary';
+    b.textContent = o.label;
+    b.onclick = () => { row.remove(); onPick(o, card); };
+    row.appendChild(b);
+  });
+  card.append(q, row);
+  msgDiv.appendChild(card);
+  scrollChat();
+  return card;
+}
+
+function askNote(card, text) {
+  const n = document.createElement('div');
+  n.className = 'ask-note';
+  n.textContent = text;
+  card.appendChild(n);
+  scrollChat();
+}
+
+function showRoleQuestion(msgDiv, data) {
+  if (getUserRole()) return;
+  setPendingRoleCard(askCard(msgDiv, data.question, data.options, (picked, card) => {
+    localStorage.setItem('user_role', picked.value);
+    setPendingRoleCard(null);
+    askNote(card, 'You answered: ' + picked.label);
+    if (picked.value === 'non_lawyer' && data.if_non_lawyer) showLawyerOffer(msgDiv, data.if_non_lawyer);
+  }));
+}
+
+async function showLawyers(card, caseType, pinCode) {
+  let data;
+  try {
+    const r = await fetch(getBase() + '/pyapi/lawyers/recommend', {
+      method: 'POST', headers: authHeaders(),
+      body: JSON.stringify({ case_type: caseType, pin_code: pinCode }),
+    });
+    data = await r.json();
+    if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Error ' + r.status);
+  } catch (e) {
+    askNote(card, 'Could not get the lawyers: ' + e.message);
+    return;
+  }
+  if (data.mock) askNote(card, 'Sample data: these are not real lawyers.');
+  if (data.message) askNote(card, data.message);
+  const list = document.createElement('ul');
+  list.className = 'lawyer-list';
+  data.lawyers.forEach(l => {
+    const row = document.createElement('li');
+    const add = (cls, text) => {
+      const d = document.createElement('div');
+      d.className = cls; d.textContent = text; row.appendChild(d);
+    };
+    add('lawyer-name', l.name);
+    add('lawyer-meta', [l.city, l.nearness_label,
+      l.years_experience ? l.years_experience + ' years of experience' : ''].filter(Boolean).join(' · '));
+    add('lawyer-meta', 'Handles: ' + l.practice_areas.map(a => a.split(' (')[0]).join(', '));
+    if (l.languages.length) add('lawyer-meta', 'Speaks: ' + l.languages.join(', '));
+    list.appendChild(row);
+  });
+  card.appendChild(list);
+  scrollChat();
+}
+
+function showLawyerOffer(msgDiv, data) {
+  const chat = currentThreadId;
+  if (offerAnswered.has(chat)) return;
+  askCard(msgDiv, data.question, data.options, (picked, card) => {
+    if (picked.value !== 'yes') {
+      offerAnswered.add(chat);
+      askNote(card, 'You answered: ' + picked.label);
+      return;
+    }
+    const form = document.createElement('form');
+    form.noValidate = true;
+    form.innerHTML =
+      '<div class="ask-field"><label for="offerCase"></label><select id="offerCase"></select></div>' +
+      '<div class="ask-note"></div>' +
+      '<div class="ask-field" id="offerArea" hidden></div>' +
+      '<div class="ask-field"><label for="offerPin"></label>' +
+        '<input id="offerPin" inputmode="numeric" maxlength="6" autocomplete="postal-code">' +
+        '<div class="ask-error" role="alert"></div></div>' +
+      '<button type="submit" class="btn btn-primary"></button>';
+    const [caseLabel, pinLabel] = form.querySelectorAll('label');
+    const select = form.querySelector('select');
+    const pin = form.querySelector('#offerPin');
+    const area = form.querySelector('#offerArea');
+    const error = form.querySelector('.ask-error');
+    caseLabel.textContent = data.case_type.label;
+    pinLabel.textContent = data.pin_code.label;
+    form.querySelector('.ask-note').textContent = data.pin_code.help;
+    form.querySelector('button').textContent = data.submit_label;
+    select.add(new Option('Choose one', ''));
+    data.case_type.options.forEach(o => select.add(new Option(o.label, o.value)));
+    select.value = data.case_type.suggested || '';
+
+    // A pin code on the profile is confirmed, not assumed: the case may be elsewhere.
+    const profilePin = localStorage.getItem('pin_code') || '';
+    const confirm = data.pin_code.from_profile;
+    const inArea = () => { const r = area.querySelector('input:checked'); return r ? r.value : ''; };
+    if (profilePin) {
+      form.querySelector('.ask-note').textContent = confirm.help;
+      const title = document.createElement('div');
+      title.className = 'ask-question';
+      title.textContent = `${confirm.label}: ${profilePin}. ${confirm.question}`;
+      area.appendChild(title);
+      confirm.options.forEach(o => {
+        const l = document.createElement('label');
+        l.className = 'ask-inline';
+        const r = document.createElement('input');
+        r.type = 'radio'; r.name = 'offerInArea'; r.value = o.value;
+        r.onchange = () => {
+          error.textContent = '';
+          pin.hidden = pinLabel.hidden = r.value !== 'no';
+          if (r.value === 'no') pin.focus();
+        };
+        l.append(r, o.label);
+        area.appendChild(l);
+      });
+      area.hidden = false;
+      pinLabel.textContent = confirm.other_label;
+      pin.hidden = pinLabel.hidden = true;
+    }
+    form.onsubmit = e => {
+      e.preventDefault();
+      const casePin = profilePin && inArea() === 'yes' ? profilePin : pin.value.trim();
+      error.textContent = !select.value ? 'Choose what your case is about.'
+        : profilePin && !inArea() ? confirm.error
+        : !new RegExp(data.pin_code.pattern).test(casePin) ? data.pin_code.error : '';
+      if (error.textContent) return;
+      offerAnswered.add(chat);
+      const chosen = select.selectedOptions[0].textContent;
+      form.remove();
+      askNote(card, `${chosen} · pin code ${casePin}`);
+      showLawyers(card, select.value, casePin);
+    };
+    card.appendChild(form);
+    scrollChat();
+  });
+}
 
 // ============================================================
 // Retry on Error

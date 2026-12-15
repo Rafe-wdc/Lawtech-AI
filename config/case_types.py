@@ -60,5 +60,27 @@ SIDES: list[tuple[str, str]] = [
 ]
 
 
+# The same question for people who are not lawyers: plain words, shown as the
+# dropdown of the lawyer recommendation card (core/lawyer_offer.py). These
+# values will be matched to the practice areas on the platform's lawyer
+# profiles.
+CLIENT_CASE_TYPES: list[tuple[str, str]] = [
+    ("criminal", "Criminal (police, FIR, arrest, bail)"),
+    ("family", "Marriage and family (divorce, maintenance, child custody)"),
+    ("property", "Property (land, house, rent, builder)"),
+    ("bank_loan_cheque", "Bank, loan or cheque bounce"),
+    ("money_recovery", "Money not paid back"),
+    ("cyber_fraud", "Online fraud or cyber crime"),
+    ("consumer", "Consumer complaint (product, service, insurance)"),
+    ("job", "Job and salary"),
+    ("accident", "Accident compensation"),
+    ("will_inheritance", "Will and inheritance"),
+    ("business", "Business, company or contract"),
+    ("tax_gst", "Tax or GST"),
+    ("government", "Government department or public authority"),
+    ("other", "Something else / not sure"),
+]
+
+
 def as_suggestions(pairs: list[tuple[str, str]]) -> list[dict]:
     return [{"value": v, "label": l} for v, l in pairs]

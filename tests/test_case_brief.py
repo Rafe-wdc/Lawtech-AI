@@ -29,8 +29,6 @@ from workers.case_worker import CaseWorker
 
 TODAY = date(2026, 6, 1)
 U1 = auth_headers("u1")
-ADV = auth_headers("u1", role="advocate")
-ASSOC = auth_headers("u1", role="associate")
 
 
 # ----------------------------------------------------------------- fixtures
@@ -557,7 +555,7 @@ def test_brief_needs_a_ready_document_and_an_existing_case(env):
     assert env.client.post(f"/pyapi/cases/{uuid.uuid4()}/brief", headers=U1).status_code == 404
 
 
-def test_approval_queue_roles(env):
+def test_the_owner_decides_on_every_suggestion(env):
     cid = _ready_case(env)
     env.client.post(f"/pyapi/cases/{cid}/brief", headers=U1)
     assert env.worker.run_once() == "done"
@@ -570,23 +568,17 @@ def test_approval_queue_roles(env):
     plain = next(s for s in by_kind["next_step"] if not s["involves_filing_or_deadline"])
     md = by_kind["missing_document"][0]
     base = f"/pyapi/cases/{cid}/suggestions"
-    # no role claim -> 403 role_required
+    # the owner's ordinary token is enough: no role claim anywhere
     r = env.client.post(f"{base}/{md['suggestion_id']}/approve", headers=U1)
-    assert r.status_code == 403 and r.json()["detail"]["code"] == "role_required"
-    # associate may approve a missing document and a plain step
-    r = env.client.post(f"{base}/{md['suggestion_id']}/approve", headers=ASSOC)
-    assert r.status_code == 200 and r.json()["status"] == "approved" and r.json()["decided_role"] == "associate"
-    r = env.client.post(f"{base}/{plain['suggestion_id']}/approve", headers=ASSOC, json={"note": "ask the client"})
+    assert r.status_code == 200 and r.json()["status"] == "approved"
+    assert r.json()["decided_by"] == "u1" and r.json()["decided_role"] is None
+    r = env.client.post(f"{base}/{plain['suggestion_id']}/approve", headers=U1, json={"note": "ask the client"})
     assert r.status_code == 200 and r.json()["decision_note"] == "ask the client"
-    # ... but not a filing step (E1: advocate only)
-    r = env.client.post(f"{base}/{filing['suggestion_id']}/approve", headers=ASSOC)
-    assert r.status_code == 403 and r.json()["detail"]["code"] == "role_not_allowed"
-    assert env.client.post(f"{base}/{filing['suggestion_id']}/reject", headers=ASSOC).status_code == 403
-    r = env.client.post(f"{base}/{filing['suggestion_id']}/reject", headers=ADV)
-    assert r.status_code == 200 and r.json()["status"] == "rejected" and r.json()["decided_role"] == "advocate"
-    # unknown roles are no role
-    r = env.client.post(f"{base}/{md['suggestion_id']}/approve", headers=auth_headers("u1", role="partner"))
-    assert r.status_code == 403 and r.json()["detail"]["code"] == "role_required"
+    # a filing step too; it keeps its mark so the screen can ask twice
+    r = env.client.post(f"{base}/{filing['suggestion_id']}/reject", headers=U1)
+    assert r.status_code == 200 and r.json()["status"] == "rejected"
+    assert r.json()["involves_filing_or_deadline"] is True
+    assert env.client.post(f"{base}/{uuid.uuid4()}/approve", headers=U1).status_code == 404
     # filters + counts
     pend = env.client.get(f"{base}?status=pending", headers=U1).json()
     assert pend["total"] == 1 and pend["counts"] == {"approved": 2, "rejected": 1, "pending": 1}
@@ -594,7 +586,7 @@ def test_approval_queue_roles(env):
     # another owner sees nothing
     assert env.client.get(base, headers=auth_headers("u2")).status_code == 404
     assert env.client.post(f"{base}/{md['suggestion_id']}/approve",
-                           headers=auth_headers("u2", role="advocate")).status_code == 404
+                           headers=auth_headers("u2")).status_code == 404
     assert env.client.get(f"/pyapi/cases/{cid}/status", headers=U1).json()["suggestions_pending"] == 1
     actions = [a["action"] for a in env.store.audit]
     assert "suggestion_approve" in actions and "suggestion_reject" in actions
@@ -606,7 +598,7 @@ def test_second_brief_keeps_earlier_decisions(env):
     assert env.worker.run_once() == "done"
     base = f"/pyapi/cases/{cid}/suggestions"
     md = env.client.get(f"{base}?kind=missing_document", headers=U1).json()["items"][0]
-    env.client.post(f"{base}/{md['suggestion_id']}/reject", headers=ADV, json={"note": "have it"})
+    env.client.post(f"{base}/{md['suggestion_id']}/reject", headers=U1, json={"note": "have it"})
     r = env.client.post(f"/pyapi/cases/{cid}/brief", headers=U1)
     assert r.status_code == 202 and r.json()["version"] == 2
     assert env.worker.run_once() == "done"

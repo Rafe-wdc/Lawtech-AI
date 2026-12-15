@@ -578,7 +578,7 @@ class FakeCaseStore:
         s = self.suggestions.get(suggestion_id)
         return dict(s) if s and s["case_id"] == case_id else None
 
-    async def decide_suggestion(self, case_id, suggestion_id, owner_user_id, *, status, decided_by, decided_role,
+    async def decide_suggestion(self, case_id, suggestion_id, owner_user_id, *, status, decided_by, decided_role=None,
                                 note=None):
         if status not in ("approved", "rejected") or not self._case(case_id, owner_user_id):
             return None

@@ -23,10 +23,9 @@ Logging rule: ids, sizes, codes and outcomes only. Never a filename.
 Slice 4: ``POST /{case_id}/brief`` queues one brief (202; 409 while one is
 in flight or when no document is ready), the worker fills it, ``GET
 /{case_id}/brief`` returns the latest with its status. Suggestions (missing
-documents, next steps, client questions) are ``pending`` until an advocate or
-associate approves or rejects them; who may do what per kind comes from
-``config/case_rules.py`` (E1) and the caller's role from the JWT's role
-claim (``CASE_JWT_ROLE_CLAIM``). No role claim -> 403 ``role_required``.
+documents, next steps, client questions) are ``pending`` until the case's
+owner approves or rejects them. There are no roles: a case is visible to its
+owner only, so ownership is the whole check (product decision, 15 Dec 2026).
 
 The router is built by a factory so the gateway can pass its slowapi limiter
 (defined in ``core/gateway.py``; importing it here would be circular and would
@@ -44,7 +43,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from config.case_types import MATTER_TYPES, SIDES, STAGES, as_suggestions
 from core import settings as _settings
 from core.auth import require_user_key
-from core.case_auth import resolve_case_role, resolve_case_user
+from core.case_auth import resolve_case_user
 from core.case_models import (
     CASE_NUMBER_MAX, CNR_MAX, FILENAME_MAX, OBJECTIVE_MAX, SHORT_MAX, SLUG_MAX, TITLE_MAX,
     BriefListOut, BriefOut, BriefRequestOut,
@@ -52,7 +51,6 @@ from core.case_models import (
     DocumentCompleteOut, DocumentDeleteOut, DocumentListOut, DocumentOut, DocumentPresignIn,
     DocumentPresignOut, DownloadOut, SuggestionDecisionIn, SuggestionListOut, SuggestionOut,
 )
-from core.case_rules import load_rules
 from core.case_s3 import get_case_s3, raw_key
 from core.case_sniff import SNIFF_BYTES, SUPPORTED_TYPES, canonical_mime, is_media_ext, matches, sanitise_filename
 from core.case_store import (
@@ -510,7 +508,7 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         await store.record_view(brief["case_id"], user_id, _req_id(request), _view_window_sec())
         return brief
 
-    # ---- slice 4: suggestions (E1 approval queue) ---------------------------
+    # ---- slice 4: suggestions (approval queue) ------------------------------
 
     @router.get("/{case_id}/suggestions", response_model=SuggestionListOut)
     @_rl
@@ -534,26 +532,10 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         return SuggestionListOut(items=items, total=len(items), counts=counts)
 
     async def _decide(request: Request, case_id: str, suggestion_id: str, body: Optional[SuggestionDecisionIn],
-                      user_id: str, role: str, store: CaseStoreProtocol, *, approve: bool):
-        sg = await store.get_suggestion(case_id, suggestion_id, user_id)
-        if sg is None:
-            raise _not_found("Suggestion")
-        if not role:
-            raise HTTPException(status_code=403, detail={"code": "role_required",
-                                                         "roles": list(load_rules().roles)})
-        rules = load_rules()
-        try:
-            allowed = (rules.can_approve if approve else rules.can_reject)(
-                sg["kind"], role, bool(sg.get("involves_filing_or_deadline")))
-        except KeyError:
-            allowed = False
-        if not allowed:
-            raise HTTPException(status_code=403, detail={
-                "code": "role_not_allowed", "role": role, "kind": sg["kind"],
-                "involves_filing_or_deadline": bool(sg.get("involves_filing_or_deadline"))})
+                      user_id: str, store: CaseStoreProtocol, *, approve: bool):
         new_status = SUGGESTION_APPROVED if approve else SUGGESTION_REJECTED
         out = await store.decide_suggestion(case_id, suggestion_id, user_id, status=new_status, decided_by=user_id,
-                                            decided_role=role, note=body.note if body else None)
+                                            note=body.note if body else None)
         if out is None:
             raise _not_found("Suggestion")
         await store.record_audit(out["case_id"], user_id,
@@ -569,10 +551,9 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         suggestion_id: str,
         body: Optional[SuggestionDecisionIn] = None,
         user_id: str = Depends(resolve_case_user),
-        role: str = Depends(resolve_case_role),
         store: CaseStoreProtocol = Depends(get_case_store),
     ):
-        return await _decide(request, case_id, suggestion_id, body, user_id, role, store, approve=True)
+        return await _decide(request, case_id, suggestion_id, body, user_id, store, approve=True)
 
     @router.post("/{case_id}/suggestions/{suggestion_id}/reject", response_model=SuggestionOut)
     @_rl
@@ -582,9 +563,8 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         suggestion_id: str,
         body: Optional[SuggestionDecisionIn] = None,
         user_id: str = Depends(resolve_case_user),
-        role: str = Depends(resolve_case_role),
         store: CaseStoreProtocol = Depends(get_case_store),
     ):
-        return await _decide(request, case_id, suggestion_id, body, user_id, role, store, approve=False)
+        return await _decide(request, case_id, suggestion_id, body, user_id, store, approve=False)
 
     return router

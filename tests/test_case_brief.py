@@ -769,3 +769,34 @@ def test_missing_evidence_reads_as_one_clean_phrase():
                        playbook=load_playbook("cheque_dishonour_ni138"), today=TODAY)
     assert _section(out, "issues")["items"][0]["evidence_lack"] == [
         "Report signed by the technician: Not found in the uploaded documents"]
+
+
+@pytest.mark.parametrize("text", [
+    "The accused may contend that the notice was never served, or was sent to a wrong address.",
+    "The drawer may argue that the debt did not exist.",
+])
+def test_an_argument_is_never_turned_into_its_opposite(text):
+    """15 Dec live brief: "never served" came out as "Proof that ... was served: Not found ..."."""
+    d = _draft(issues=[{"issue": "Service of the notice", "our_position": text, "their_likely_position": text,
+                        "evidence_have": [], "evidence_lack": []}])
+    out = apply_filter(d, pack=_pack(THREE_DOCS, THREE_SIDECARS), rules=load_rules(),
+                       playbook=load_playbook("cheque_dishonour_ni138"), today=TODAY)
+    i = _section(out, "issues")["items"][0]
+    assert i["their_likely_position"] == text and i["our_position"] == text
+
+
+@pytest.mark.parametrize("text,kept", [
+    ("The complainant alleges that the notice was never received.", True),
+    ("The reply states the amount was never paid.", True),
+    ("The notice was never received.", False),
+    ("The claim was never filed.", False),
+    ("The notice was never received, the accused says.", False),       # the attribution must come first
+])
+def test_row_3_still_rewrites_the_systems_own_statements(text, kept):
+    d = _draft(strengths_and_risks=[{"kind": "risk", "point": text, "cites": [{"doc": "D2", "page": 1}]}])
+    out = apply_filter(d, pack=_pack(THREE_DOCS, THREE_SIDECARS), rules=load_rules(),
+                       playbook=load_playbook("cheque_dishonour_ni138"), today=TODAY)
+    point = _section(out, "strengths_and_risks")["items"][0]["point"]
+    assert (point == text) is kept
+    if not kept:
+        assert "never" not in point and "Not found in the uploaded documents" in point

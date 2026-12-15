@@ -53,6 +53,13 @@ _RE_PICK = re.compile(r"\b(is|was|are|were)\s+(correct|right|accurate|reliable|w
 _RE_NEVER_EVENT = re.compile(r"^(?P<lead>.*?)\b(?P<aux>was|were|has|have|had)\s+never\s+(?P<verb>delivered|sent|served|"
                              r"received|issued|paid|presented|signed|given|made|filed)\b(?P<tail>.*)$", re.I | re.S)
 _RE_NEVER_SHORT = re.compile(r"\bnever\s+(delivered|sent|served|received|issued|paid|presented|signed|filed)\b", re.I)
+# Someone's argument or account ("the accused may contend that the notice was
+# never served") is not the system saying that a thing did not happen. Row 3
+# leaves it alone: rewriting it reversed its meaning in a live brief (15 Dec).
+_RE_ARGUED = re.compile(
+    r"\b(alleg\w*|contend\w*|contention|argu(?:e|es|ed|ing|ment)|claim(?:s|ed|ing)? that|(?:may|might|could|will) claim|"
+    r"den(?:y|ies|ied|ying)|disput\w*|aver(?:s|red|ment|ments)?|assert\w*|plead\w*|submit(?:s|ted)? that|"
+    r"stat(?:e|es|ed|ing)(?: that)?|says?|said|according to)\b", re.I)
 _RE_NOT_EXIST = re.compile(r"\b(does not|did not|do not|doesn't|didn't)\s+exist\b|\bnon-?existent\b", re.I)
 _RE_DEFECT = re.compile(r"\b(is|are|was|were)\s+(invalid|bad in law|not maintainable|time[- ]barred|"
                         r"barred by limitation|void|illegal|not valid|fatal(?:ly)? defective)\b", re.I)
@@ -210,23 +217,25 @@ class _Ctx:
             self.move_unverified(t, section, "the text of this provision was not retrieved")
             return None, flags
         new = t
-        m = _RE_NEVER_EVENT.search(new)
+        absent = _RE_NEVER_SHORT.search(t) or _RE_NOT_EXIST.search(t)
+        argued = allow_positions or bool(absent and _RE_ARGUED.search(t[:absent.start()]))
+        m = None if argued else _RE_NEVER_EVENT.search(new)
         phrase = self.rules.phrases["absent_document"]
         if m:
             subject = (m.group("lead") or "").strip().rstrip(",;:") or "This"
             new = f"Proof that {subject[0].lower() + subject[1:] if subject[:1].isupper() and not subject.isupper() else subject} " \
                   f"{m.group('aux').lower()} {m.group('verb').lower()}{m.group('tail').rstrip('. ')}: {phrase}."
             self.check("d1_03", "rewritten", section, "absence stated as non-occurrence")
-        elif _RE_NEVER_SHORT.search(new):
+        elif not argued and _RE_NEVER_SHORT.search(new):
             # "X never received Y." -> "Proof that X received Y: <D3 phrase>."
             stmt = _RE_NEVER_SHORT.sub(lambda m: m.group(1), new, count=1).strip().rstrip(".!")
             stmt = stmt[0].lower() + stmt[1:] if stmt[:1].isupper() and not stmt.isupper() else stmt
             new = f"Proof that {stmt}: {phrase}."
             self.check("d1_03", "rewritten", section, "absence stated as non-occurrence")
-        elif _RE_NOT_EXIST.search(new):
+        elif not argued and _RE_NOT_EXIST.search(new):
             new = _RE_NOT_EXIST.sub("is not found in the uploaded documents", new)
             self.check("d1_03", "rewritten", section, "absence stated as non-occurrence")
-        for bad in self.rules.never_say_absent_as:
+        for bad in () if argued else self.rules.never_say_absent_as:
             if bad in new.lower():
                 new = re.sub(re.escape(bad), "is not found in the uploaded documents", new, flags=re.I)
                 self.check("d1_03", "rewritten", section, f"banned wording: {bad}")

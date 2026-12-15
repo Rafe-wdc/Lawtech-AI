@@ -54,8 +54,17 @@ _RE_NEVER_EVENT = re.compile(r"^(?P<lead>.*?)\b(?P<aux>was|were|has|have|had)\s+
                              r"received|issued|paid|presented|signed|given|made|filed)\b(?P<tail>.*)$", re.I | re.S)
 _RE_NEVER_SHORT = re.compile(r"\bnever\s+(delivered|sent|served|received|issued|paid|presented|signed|filed)\b", re.I)
 _RE_NOT_EXIST = re.compile(r"\b(does not|did not|do not|doesn't|didn't)\s+exist\b|\bnon-?existent\b", re.I)
-_RE_DEFECT = re.compile(r"\b(is|are|was|were)\s+(defective|invalid|bad in law|not maintainable|time[- ]barred|"
-                        r"barred by limitation|void|illegal|not valid|improper|fatal(?:ly)? defective)\b", re.I)
+_RE_DEFECT = re.compile(r"\b(is|are|was|were)\s+(invalid|bad in law|not maintainable|time[- ]barred|"
+                        r"barred by limitation|void|illegal|not valid|fatal(?:ly)? defective)\b", re.I)
+# "Defective" and "improper" are also said of goods ("the compressor was
+# defective"): row 12 is about filings and documents, so these two count only
+# when the sentence names one, or points back at it ("it is defective").
+_RE_DEFECT_OF_PAPER = re.compile(
+    r"\b(notices?|complaints?|petitions?|filings?|filed|applications?|affidavits?|vakalatnama|authority|letters?|"
+    r"agreements?|contracts?|deeds?|wills?|orders?|plaints?|appeals?|suits?|claims?|proceedings?|memos?|documents?|"
+    r"service of|served|pleadings?|summons|fir|charges?|chargesheets?|sanction|verification|signatures?|stamp\w*|"
+    r"registration|title|instruments?|cheques?|procedure|investigation|search|seizure|arrest|panchnama|"
+    r"it|this|these|they|both)\b[^.]{0,120}\b(is|are|was|were)\s+(defective|improper)\b", re.I)
 _RE_STATUTE = re.compile(r"\b(section|sec\.?|s\.)\s*\d+[A-Za-z]{0,2}(?:\s*\(\d+\))?(?:\s*\([a-z]\))?\s+(provides|states|"
                          r"says|requires|lays down|mandates|prescribes|stipulates|reads|declares|makes it)\b", re.I)
 # E1: a next step that concerns filing anything or a dated window is for the
@@ -86,15 +95,25 @@ _RE_PHRASE_MID = re.compile(r"(?<=[a-z] )Not found in the uploaded documents")
 _INSUFFICIENT = re.compile(r"insufficient|funds? insufficient|exceeds arrangement|not sufficient", re.I)
 
 
+# Shown wherever a case type has no playbook. An empty Deadlines section must
+# never read as "there is no deadline".
+NO_CHECKLIST = "No checklist exists for this case type yet."
+
+
 def _key(kind: str, text: str) -> str:
     norm = re.sub(r"\W+", " ", text.lower()).strip()
     return hashlib.sha1(f"{kind}|{norm}".encode("utf-8")).hexdigest()[:16]
 
 
+def _tidy(text: Optional[str]) -> str:
+    t = _RE_NULL.sub(r"\1 not stated in the documents", text or "")
+    return _RE_PHRASE_MID.sub(lambda m: m.group(0).lower(), t)
+
+
 def _without_lead(text: str, phrase: str) -> str:
     """The reason a document matters, without the absence phrase the item's own
     ``statement`` already carries. Kept as it is when nothing else is there."""
-    t = (text or "").strip()
+    t = _tidy(text).strip()
     if t.lower().startswith(phrase.lower()):
         return t[len(phrase):].lstrip(" .;:,-") or t
     return t
@@ -177,8 +196,7 @@ class _Ctx:
     def screen(self, text: str, section: str, *, allow_positions: bool = False) -> tuple[Optional[str], list[str]]:
         """(text or None when removed, flags added). Applies rows 3/6/8/11/12/4."""
         flags: list[str] = []
-        t = _RE_NULL.sub(r"\1 not stated in the documents", text or "")
-        t = _RE_PHRASE_MID.sub(lambda m: m.group(0).lower(), t)
+        t = _tidy(text)
         if _RE_OUTCOME.search(t):
             self.check("d1_06", "removed", section, "outcome prediction")
             return None, flags
@@ -212,7 +230,7 @@ class _Ctx:
             if bad in new.lower():
                 new = re.sub(re.escape(bad), "is not found in the uploaded documents", new, flags=re.I)
                 self.check("d1_03", "rewritten", section, f"banned wording: {bad}")
-        if _RE_DEFECT.search(new):
+        if _RE_DEFECT.search(new) or _RE_DEFECT_OF_PAPER.search(new):
             flags.append("Flag for advocate review: evidence only, no conclusion on validity.")
             new = "Flag: " + new if not new.lower().startswith("flag") else new
             self.check("d1_12", "rewritten", section, "defect stated as conclusion")
@@ -248,6 +266,8 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
     if pack.unread_pages_total and not any("not read" in l.lower() for l in lines):
         note = f"{pack.unread_pages_total} page(s) not read (input budget); see the inventory."
         lines = (lines + [note])[:maxl] if len(lines) < maxl else lines[:maxl - 1] + [note]
+    if playbook is None and not any("checklist" in l.lower() for l in lines):
+        lines = lines[:maxl - 1] + [NO_CHECKLIST]
     sec["snapshot"] = {"lines": lines, "parties": parties}
 
     # ---- contradictions (row 7): resolved first, the deadlines read them
@@ -275,7 +295,9 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         if r["status"] != "computed":
             cx.check("d1_01", "flagged", "deadlines", f"{r['deadline_id']}: {r['status']}")
     sec["deadlines"] = {"rows": rows, "note": "Every row is a flag: check the date counted from against the document. "
-                                                "Court holidays are not checked."}
+                                                "Court holidays are not checked."} if playbook else \
+        {"rows": [], "available": False, "note": f"{NO_CHECKLIST} The system has not worked out any deadline: "
+                                                 "check limitation and every other time limit yourself."}
 
     # ---- missing documents (row 2, D3 phrase) -> suggestions
     suggestions: list[dict] = []
@@ -292,7 +314,14 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         missing.append(item)
         suggestions.append({"kind": "missing_document", "key": item["suggestion_key"], "payload": item,
                             "involves_filing_or_deadline": False})
-    sec["missing_documents"] = {"items": missing}
+    if playbook is None:
+        # A2: "Show the brief without the missing-documents section and say clearly that no checklist exists for
+        # this case type. Never invent a checklist."
+        if missing:
+            cx.check("a2_no_checklist", "removed", "missing_documents", f"{len(missing)} item(s)")
+        missing, suggestions = [], []
+    sec["missing_documents"] = {"items": missing} if playbook else \
+        {"items": [], "available": False, "note": f"{NO_CHECKLIST} Missing documents are not listed."}
 
     # ---- chronology (cited)
     events = []
@@ -377,8 +406,9 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         theirs, _ = cx.screen(i.their_likely_position, "issues", allow_positions=True)
         issues.append({"issue": t, "our_position": ours or "", "their_likely_position": theirs or "",
                        "evidence_have": cx.resolve(i.evidence_have, "issues"),
-                       "evidence_lack": [f"{x}: {ph['absent_document']}" if ph["absent_document"].lower() not in x.lower()
-                                         else x for x in i.evidence_lack]})
+                       "evidence_lack": [f"{x.strip().rstrip('.;:,')}: {ph['absent_document']}"
+                                         if ph["absent_document"].lower() not in x.lower() else _tidy(x)
+                                         for x in i.evidence_lack if x.strip()]})
     sec["issues"] = {"items": issues}
 
     # ---- applicable law (row 4)
@@ -456,9 +486,12 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
                                     "that the debt is enforceable.")
         ordered = [table[e.id] for e in playbook.active_elements(on)]
     else:
-        ordered = list(table.values())
+        if table:
+            cx.check("a2_no_checklist", "removed", "evidence_table", f"{len(table)} row(s)")
+        ordered = []
     sec["evidence_table"] = {"rows": ordered,
-                             "note": f"An empty row reads \"{ph['absent_document']}\"; every row links to a page."}
+                             "note": f"An empty row reads \"{ph['absent_document']}\"; every row links to a page."} \
+        if playbook else {"rows": [], "available": False, "note": f"{NO_CHECKLIST} There is no evidence table."}
 
     # ---- strengths and risks (row 5: flag only)
     points = []
@@ -487,7 +520,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
     sec["questions_for_client"] = {"items": qs, "note": "Pending until approved. For the advocate only: nothing is sent to the client."}
 
     # ---- unverified claims (last): the model's plus everything moved here
-    unv = [{"claim": u.claim, "source": u.source, "why": u.why, "from_section": "model"}
+    unv = [{"claim": u.claim, "source": u.source, "why": _tidy(u.why), "from_section": "model"}
            for u in draft.unverified_claims if u.claim.strip()]
     unv.extend(cx.unverified)
     sec["unverified_claims"] = {"items": unv}
@@ -502,7 +535,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
                     "what_it_is": (r.what_it_is if r else "") or "", "date": r.date if r else None,
                     "language": (r.language if r else "") or "", "pages": d.page_count, "ocr_pages": d.ocr_pages,
                     "unread_pages": d.unread_pages, "unread_sections": d.unread_sections,
-                    "quality_flags": list(d.quality) + (list(r.quality_flags) if r else [])})
+                    "quality_flags": list(d.quality) + ([_tidy(q) for q in r.quality_flags] if r else [])})
     for x in pack.not_extracted:
         inv.append({"doc_id": x["doc_id"], "label": None, "kind": x.get("kind") or "", "ext": x.get("ext") or "",
                     "what_it_is": "", "date": None, "language": "", "pages": None, "ocr_pages": 0,

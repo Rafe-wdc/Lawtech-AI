@@ -722,3 +722,50 @@ def test_wording_leaks_are_repaired_and_a_bare_month_is_flagged():
     md = _section(out, "missing_documents")["items"]
     assert [m["why_it_matters"] for m in md] == ["Shows the loans.", "Not found in the uploaded documents."]
     assert md[0]["statement"] == "Ledger: Not found in the uploaded documents"
+
+
+def test_a_case_type_without_a_checklist_says_so_and_invents_nothing():
+    """Advocate's answer A2. An empty Deadlines list alone would read as "no deadline"."""
+    rules = load_rules()
+    out = apply_filter(_draft(), pack=_pack(THREE_DOCS, THREE_SIDECARS), rules=rules, playbook=None, today=TODAY)
+    for sid, key in (("missing_documents", "items"), ("evidence_table", "rows"), ("deadlines", "rows")):
+        s = _section(out, sid)
+        assert s[key] == [] and s["available"] is False
+        assert s["note"].startswith("No checklist exists for this case type yet.")
+    assert "check limitation" in _section(out, "deadlines")["note"]
+    assert not [s for s in out["suggestions"] if s["kind"] == "missing_document"]
+    assert [s for s in out["suggestions"] if s["kind"] == "next_step"]                 # the rest of the brief stays
+    assert _section(out, "chronology")["events"] and _section(out, "executive_summary")["text"]
+    lines = _section(out, "snapshot")["lines"]
+    assert any("No checklist exists" in l for l in lines) and len(lines) <= 5
+    assert {c["section"] for c in _rules(out, "a2_no_checklist")} == {"missing_documents", "evidence_table"}
+
+
+def test_a_case_type_with_a_checklist_is_not_marked_unavailable(filtered):
+    for sid in ("missing_documents", "evidence_table", "deadlines"):
+        assert "available" not in _section(filtered, sid)
+
+
+@pytest.mark.parametrize("text,flagged", [
+    ("The technician said the compressor was defective.", False),
+    ("The brakes were improper and defective.", False),
+    ("The notice dated 2 June was defective.", True),
+    ("The notice does not state the amount. It is defective.", True),
+    ("Service of the summons was improper.", True),
+    ("The sale is void.", True),
+    ("The claim is time-barred.", True),
+])
+def test_the_defect_rule_is_about_papers_not_goods(text, flagged):
+    d = _draft(strengths_and_risks=[{"kind": "risk", "point": text, "cites": [{"doc": "D2", "page": 1}]}])
+    out = apply_filter(d, pack=_pack(THREE_DOCS, THREE_SIDECARS), rules=load_rules(),
+                       playbook=load_playbook("cheque_dishonour_ni138"), today=TODAY)
+    assert _section(out, "strengths_and_risks")["items"][0]["point"].startswith("Flag:") is flagged
+
+
+def test_missing_evidence_reads_as_one_clean_phrase():
+    d = _draft(issues=[{"issue": "Cause of the fault", "our_position": "", "their_likely_position": "",
+                        "evidence_have": [], "evidence_lack": ["Report signed by the technician."]}])
+    out = apply_filter(d, pack=_pack(THREE_DOCS, THREE_SIDECARS), rules=load_rules(),
+                       playbook=load_playbook("cheque_dishonour_ni138"), today=TODAY)
+    assert _section(out, "issues")["items"][0]["evidence_lack"] == [
+        "Report signed by the technician: Not found in the uploaded documents"]

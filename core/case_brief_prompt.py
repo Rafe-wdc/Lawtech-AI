@@ -307,9 +307,8 @@ def build_prompt(*, case: dict, rules: Rules, playbook: Optional[Playbook], pack
     if playbook is not None:
         parts.append(_playbook_block(playbook, rules, case.get("stage") or ""))
     else:
-        parts.append("No checklist exists for this matter type. Do not invent one: leave evidence_table and "
-                     "missing_documents to what the documents themselves make obvious, and say in the snapshot "
-                     "that no checklist applies.")
+        parts.append("No checklist exists for this matter type. Do not invent one: return evidence_table and "
+                     "missing_documents as empty lists, and say in the snapshot that no checklist applies.")
     if statute_texts:
         parts.append("RETRIEVED STATUTE TEXT (the only text you may rely on for what the law says):\n" +
                      "\n".join(f"- {k}: {v}" for k, v in statute_texts.items()))

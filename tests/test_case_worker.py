@@ -138,6 +138,8 @@ def test_same_etag_and_size_but_different_bytes_are_both_extracted(env):
     """The user's rule: never skip extraction on ETag + size alone."""
     cid = _case(env)
     a_bytes, b_bytes = make_pdf(["ALPHA content"]), make_pdf(["BRAVO content"])
+    size = max(len(a_bytes), len(b_bytes))              # the random /ID in a PDF can differ by a byte
+    a_bytes, b_bytes = a_bytes.ljust(size, b"\n"), b_bytes.ljust(size, b"\n")
     assert len(a_bytes) == len(b_bytes) and a_bytes != b_bytes
     a = _upload(env, cid, "a.pdf", a_bytes, etag="collide")
     b = _upload(env, cid, "b.pdf", b_bytes, etag="collide")

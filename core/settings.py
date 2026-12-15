@@ -552,6 +552,15 @@ CASE_CLIENT_UPLOAD_ENABLED = _truthy_env("CASE_CLIENT_UPLOAD_ENABLED", "0")
 CASE_CLIENT_LINK_DAYS = int(os.getenv("CASE_CLIENT_LINK_DAYS", "14") or 14)
 CASE_CLIENT_LINK_MAX_FILES = int(os.getenv("CASE_CLIENT_LINK_MAX_FILES", "100") or 100)
 CASE_CLIENT_LINK_MAX_GB = float(os.getenv("CASE_CLIENT_LINK_MAX_GB", "2") or 2)
+# "Send link": the link goes to the client by email (core/case_email.py), from a
+# Lawttorney mailbox on Outlook (Microsoft 365). Off, or with a setting missing,
+# the lawyer can still copy the link.
+CASE_CLIENT_EMAIL_ENABLED = _truthy_env("CASE_CLIENT_EMAIL_ENABLED", "0")
+CASE_CLIENT_UPLOAD_PAGE_URL = os.getenv("CASE_CLIENT_UPLOAD_PAGE_URL", "").strip()       # the app's upload page, https
+CASE_EMAIL_USER = os.getenv("CASE_EMAIL_USER", "").strip()                               # the mailbox: login and sender
+CASE_EMAIL_PASSWORD = _MaskedStr(os.getenv("CASE_EMAIL_PASSWORD", "").strip())           # its app password
+CASE_EMAIL_HOST = os.getenv("CASE_EMAIL_HOST", "").strip() or "smtp.office365.com"
+CASE_EMAIL_PORT = int(os.getenv("CASE_EMAIL_PORT", "587") or 587)                        # must offer STARTTLS
 CASE_JOB_MAX_ATTEMPTS = int(os.getenv("CASE_JOB_MAX_ATTEMPTS", "4") or 4)     # ingest jobs created at complete
 
 # Slice 3: the queue worker (workers/case_worker.py), ingestion and purge.

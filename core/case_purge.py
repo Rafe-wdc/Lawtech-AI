@@ -3,8 +3,8 @@
 For a document: every version and delete marker of its raw object and of its
 ``extracted/{doc_id}/`` folder is deleted, then ``filename`` is blanked on
 the tombstoned row. For a case: everything under ``cases/{case_id}/`` goes,
-then ``title``, ``client_name``, ``case_number``, ``cnr`` and ``objective``
-are blanked on the case row and ``filename`` on every tombstoned document.
+then ``title``, the parties, the client's email and phone, ``case_number``, ``cnr``
+and ``objective`` are blanked on the case row and ``filename`` on every tombstoned document.
 
 A purge never touches a live row: ``purge_target_sync`` returns nothing
 unless the row is ``deleted``, and the S3 wrapper refuses any prefix that is

@@ -1,8 +1,9 @@
 """The client's side of an upload link: ``/pyapi/case-upload``.
 
-The lawyer makes a link for a case (``POST /pyapi/cases/{id}/upload-link``) and
-sends it to the client from their own email or WhatsApp. The client opens our
-page and sends documents into that one case. They have no account.
+The lawyer has us email a link to the client (``POST
+/pyapi/cases/{id}/upload-link/send``, ``core/case_email.py``), or makes one
+(``.../upload-link``) and passes it on themselves. The client opens our page and
+sends documents into that one case. They have no account.
 
 **The code is the whole key.** 32 random bytes, shown to the lawyer once; only
 its SHA-256 is stored, so a lost link is replaced, not recovered. The page

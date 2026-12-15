@@ -108,10 +108,10 @@ def test_suggestions_carry_decisions_across_briefs_and_purge_blanks_them(store):
     s1 = items[0]
     assert run(store.get_suggestion(cid, s1["suggestion_id"], "u2")) is None
     dec = run(store.decide_suggestion(cid, s1["suggestion_id"], "u1", status="rejected", decided_by="u1",
-                                      decided_role="advocate", note="have it"))
-    assert dec["status"] == "rejected" and dec["decided_role"] == "advocate" and dec["decided_at"]
+                                      note="have it"))
+    assert dec["status"] == "rejected" and dec["decided_role"] is None and dec["decided_at"]
     assert run(store.decide_suggestion(cid, s1["suggestion_id"], "u1", status="bogus", decided_by="u1",
-                                       decided_role="advocate", note=None)) is None
+                                       note=None)) is None
     store.finish_brief_sync(b1["brief_id"], cid, status="failed", error_code="model_error", error_detail="x")
     with pytest.raises(CaseLimitError) as ei:                                   # the job is still queued
         run(store.request_brief(cid, "u1", max_attempts=3))

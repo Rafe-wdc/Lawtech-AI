@@ -176,6 +176,9 @@ NEVER_SAY_ABSENT_AS: list[str] = ["does not exist", "was never delivered"]
 
 # ------------------------------------------------------------------ E1
 SUGGESTION_KINDS: list[str] = ["missing_document", "next_step", "client_question"]
+# The advocate's answer on who may approve what. Recorded, NOT enforced: on
+# 15 Dec 2026 the product owner dropped roles, so the case's owner decides on
+# every suggestion. Use this again if cases are ever shared between people.
 APPROVALS: list[dict] = [
     {"kind": "missing_document", "approve": ["advocate", "associate"],
      "reject": ["advocate", "associate"],

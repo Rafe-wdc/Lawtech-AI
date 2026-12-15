@@ -97,10 +97,6 @@ def jwt_claims() -> tuple[str, ...]:
     return tuple(c.strip() for c in raw.split(",") if c.strip()) or ("userId",)
 
 
-def jwt_role_claim() -> str:
-    return getattr(_settings, "CASE_JWT_ROLE_CLAIM", "role") or "role"
-
-
 def jwt_leeway_s() -> float:
     try:
         return max(0.0, float(getattr(_settings, "CASE_JWT_LEEWAY_S", 30)))
@@ -338,10 +334,6 @@ def resolve_case_user(request: Request) -> str:
         log.warning("Case identity resolution failed", error=short_err(e))
         user_id, status = "", AUTH_INVALID
     if status == AUTH_OK and user_id:
-        try:
-            request.state.case_user_id = user_id
-        except Exception:
-            pass
         return user_id
     if status == AUTH_OFF:
         raise HTTPException(status_code=403, detail="Case workspace is not enabled on this server")
@@ -361,55 +353,3 @@ def resolve_case_user(request: Request) -> str:
                                                      "message": "Sign-in check unavailable; retry shortly"})
     code, message = _401.get(status, _401[AUTH_INVALID])
     raise HTTPException(status_code=401, detail={"code": code, "message": message})
-
-
-# ---------------------------------------------------------------- role (E1)
-
-def _bearer_token(headers: Mapping[str, str]) -> str:
-    auth = _header(headers, "Authorization")
-    return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-
-
-def role_from_token(token: str, claim: str) -> str:
-    """The role claim of an ALREADY VERIFIED token, lower-cased, or ''.
-
-    Called only after the same token was verified (here in jwt mode, by Node in
-    node mode), so reading the payload without re-checking the signature is
-    safe. Unknown values are returned as-is for the caller to reject; nothing is
-    inferred."""
-    payload = _payload(token)
-    if payload is None:
-        return ""
-    v = payload.get(claim)
-    if v is None or isinstance(v, bool):
-        return ""
-    return str(v).strip().lower()
-
-
-def verify_case_role(headers: Mapping[str, str]) -> str:
-    """The verified caller's role (``advocate`` | ``associate``) or ''. A missing
-    or unknown role is '' (the approval routes answer 403 for it); it never
-    defaults to a role."""
-    user_id, status = verify_case_bearer(headers)
-    if status != AUTH_OK or not user_id:
-        return ""
-    return _known_role(_bearer_token(headers))
-
-
-def _known_role(token: str) -> str:
-    from config.case_rules import ROLES
-    role = role_from_token(token, jwt_role_claim())
-    return role if role in ROLES else ""
-
-
-def resolve_case_role(request: Request) -> str:
-    """FastAPI dependency: the caller's role or ''. Use after ``resolve_case_user``
-    (which has already turned an invalid token into 401/403/503 and recorded the
-    verified user on ``request.state``, so the token is not checked twice)."""
-    try:
-        if getattr(request.state, "case_user_id", ""):
-            return _known_role(_bearer_token(request.headers))
-        return verify_case_role(request.headers)
-    except Exception as e:  # defensive: never 500 on a header
-        log.warning("Case role resolution failed", error=short_err(e))
-        return ""

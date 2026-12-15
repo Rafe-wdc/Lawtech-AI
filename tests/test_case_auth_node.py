@@ -215,22 +215,6 @@ def test_x_user_id_hint_must_match(node):
     assert case_auth.verify_case_bearer({**_bearer(tok), "X-User-Id": "43"})[1] == case_auth.AUTH_INVALID
 
 
-# ----------------------------------------------------------- role
-
-def test_role_is_read_from_the_node_confirmed_token(node):
-    tok = mint(42, secret="node-only-secret", role="Advocate")
-    req = _request(_bearer(tok))
-    assert case_auth.resolve_case_user(req) == "42"
-    assert case_auth.resolve_case_role(req) == "advocate"
-    assert len(node.calls) == 1                          # the role step did not ask again
-
-
-def test_no_role_when_node_refuses(node):
-    node.status, node.body = 401, {"status": False, "code": "INVALID_TOKEN", "message": "x"}
-    tok = mint(42, secret="node-only-secret", role="advocate")
-    assert case_auth.verify_case_role(_bearer(tok)) == ""
-
-
 # ----------------------------------------------------------- routes + logs
 
 def test_routes_use_node_mode(node):

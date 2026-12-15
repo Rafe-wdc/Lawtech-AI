@@ -570,5 +570,3 @@ CASE_BRIEF_TIMEOUT_SEC = int(os.getenv("CASE_BRIEF_TIMEOUT_SEC", "900") or 900) 
 CASE_BRIEF_MAX_INPUT_CHARS = int(os.getenv("CASE_BRIEF_MAX_INPUT_CHARS", "600000") or 600000)  # evidence pack cap; the rest is "unread"
 CASE_BRIEF_MAX_OUTPUT_TOKENS = int(os.getenv("CASE_BRIEF_MAX_OUTPUT_TOKENS", "65535") or 65535)
 CASE_BRIEF_MAX_ATTEMPTS = int(os.getenv("CASE_BRIEF_MAX_ATTEMPTS", "3") or 3)
-# Role claim in the same JWT as userId ("advocate" | "associate"); approvals need it (E1).
-CASE_JWT_ROLE_CLAIM = os.getenv("CASE_JWT_ROLE_CLAIM", "role").strip() or "role"

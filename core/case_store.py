@@ -286,7 +286,8 @@ class CaseStoreProtocol(Protocol):
                                kind: Optional[str]) -> Optional[list[dict]]: ...
     async def get_suggestion(self, case_id: str, suggestion_id: str, owner_user_id: str) -> Optional[dict]: ...
     async def decide_suggestion(self, case_id: str, suggestion_id: str, owner_user_id: str, *, status: str,
-                                decided_by: str, decided_role: str, note: Optional[str]) -> Optional[dict]: ...
+                                decided_by: str, decided_role: Optional[str] = None,
+                                note: Optional[str] = None) -> Optional[dict]: ...
 
 
 def _as_uuid(value: str) -> Optional[uuid.UUID]:
@@ -1611,7 +1612,8 @@ class CaseStore:
         return await asyncio.to_thread(self._get_suggestion_sync, case_id, suggestion_id, owner_user_id)
 
     def _decide_suggestion_sync(self, case_id: str, suggestion_id: str, owner_user_id: str, *, status: str,
-                                decided_by: str, decided_role: str, note: Optional[str]) -> Optional[dict]:
+                                decided_by: str, decided_role: Optional[str] = None,
+                                note: Optional[str] = None) -> Optional[dict]:
         if status not in (SUGGESTION_APPROVED, SUGGESTION_REJECTED):
             return None
         cid, sid = _as_uuid(case_id), _as_uuid(suggestion_id)
@@ -1630,12 +1632,12 @@ class CaseStore:
                 (status, decided_by, decided_role, (note or "")[:500] or None, sid, cid, owner_user_id)).fetchone()
             conn.commit()
         if row:
-            log.info("Suggestion decided", case=str(cid)[:8], suggestion=str(sid)[:8], status=status,
-                     role=decided_role)
+            log.info("Suggestion decided", case=str(cid)[:8], suggestion=str(sid)[:8], status=status)
         return _row_to_suggestion(row) if row else None
 
     async def decide_suggestion(self, case_id: str, suggestion_id: str, owner_user_id: str, *, status: str,
-                                decided_by: str, decided_role: str, note: Optional[str] = None) -> Optional[dict]:
+                                decided_by: str, decided_role: Optional[str] = None,
+                                note: Optional[str] = None) -> Optional[dict]:
         return await asyncio.to_thread(
             lambda: self._decide_suggestion_sync(case_id, suggestion_id, owner_user_id, status=status,
                                                  decided_by=decided_by, decided_role=decided_role, note=note))

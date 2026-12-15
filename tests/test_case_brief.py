@@ -276,7 +276,7 @@ def test_defect_conclusions_become_flags_and_predictions_vanish(filtered):
     texts = [p["point"] for p in pts]
     assert not any("chances of conviction" in t for t in texts)
     defect = next(p for p in pts if "defective" in p["point"])
-    assert defect["point"].startswith("Flag:") and any("D1 row 12" in f for f in defect["flags"])
+    assert defect["point"].startswith("Flag:") and any("no conclusion on validity" in f for f in defect["flags"])
     assert all(p["mode"] == "flag" for p in pts)
 
 
@@ -338,7 +338,7 @@ def test_suggestions_are_pending_and_filing_steps_are_marked(filtered):
 
 def test_applicable_law_is_references_only_without_retrieved_text(filtered):
     law = _section(filtered, "applicable_law")["items"]
-    assert all(not l["text_retrieved"] and "D1 row 4" in l["note"] for l in law)
+    assert all(not l["text_retrieved"] and "not retrieved" in l["note"] for l in law)
 
 
 def test_summary_length_is_noted_not_rewritten(filtered):
@@ -661,3 +661,64 @@ def test_case_purge_blanks_brief_and_suggestion_text(env):
     b = env.store.briefs[bid]
     assert b["brief"] is None and b["checks"] == [] and b["purged_at"]
     assert all(s["payload"] == {} for s in env.store.suggestions.values() if s["case_id"] == cid)
+
+
+# ---- what a reader of the first live brief tripped over (15 Dec 2026)
+
+def _strings(o):
+    if isinstance(o, dict):
+        for v in o.values():
+            yield from _strings(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from _strings(v)
+    elif isinstance(o, str):
+        yield o
+
+
+def test_rule_codes_never_reach_the_brief(filtered):
+    """"D1" is also a document label: "(D1 row 7)" reads like a page reference."""
+    import re
+    shown = list(_strings(filtered["sections"])) + list(_strings(filtered["suggestions"]))
+    bad = [s for s in shown if re.search(r"\bD\d rows?\b|\(E\d\)|\bB1a\b", s)]
+    assert bad == []
+
+
+def test_contradicting_delivery_dates_reach_the_deadline_rows():
+    rules, pb = load_rules(), load_playbook("cheque_dishonour_ni138")
+    cite = [{"doc": "D2", "page": 1}]
+    d = _draft(anchors=[{"kind": "notice_receipt_date", "date": "2026-03-17", "cites": cite}],
+               contradictions=[{"topic": "Delivery of the notice",
+                                "source_a": {"statement": "Delivered to the addressee on 17.03.2026.", "cites": cite},
+                                "source_b": {"statement": "Returned to sender, refused, on 21.03.2026.", "cites": cite}}])
+    out = apply_filter(d, pack=_pack(THREE_DOCS, THREE_SIDECARS), rules=rules, playbook=pb, today=TODAY)
+    rows = {r["deadline_id"]: r for r in _section(out, "deadlines")["rows"]}
+    assert rows["payment_15_days"]["status"] == "computed_uncertain"
+    assert any("21 Mar 2026" in f and "D2 p.1" in f for f in rows["payment_15_days"]["flags"])
+    assert rows["complaint_1_month"]["status"] == "computed_uncertain"
+    assert "Court holidays are not checked." in _section(out, "deadlines")["note"]
+    assert len(_section(out, "facts")["contradictions"]) == 1
+    assert {c["detail"].split(":")[0] for c in _rules(out, "d1_01")} >= {"payment_15_days", "complaint_1_month"}
+
+
+def test_wording_leaks_are_repaired_and_a_bare_month_is_flagged():
+    rules, pb = load_rules(), load_playbook("cheque_dishonour_ni138")
+    cite = [{"doc": "D2", "page": 1}]
+    d = _draft(
+        chronology=[{"date": "2025-08-01", "event": "Loans were paid between August 2025 and September 2025.", "cites": cite},
+                    {"date": "2025-10-01", "event": "The cheque was handed over on 01.10.2025.", "cites": cite}],
+        strengths_and_risks=[{"kind": "risk", "point": "The original cheque and memo are Not found in the uploaded documents.",
+                              "cites": cite},
+                             {"kind": "risk", "point": "The filing date is null.", "cites": cite}],
+        missing_documents=[{"name": "Ledger", "why_it_matters": "Not found in the uploaded documents. Shows the loans."},
+                           {"name": "Receipt", "why_it_matters": "Not found in the uploaded documents."}])
+    out = apply_filter(d, pack=_pack(THREE_DOCS, THREE_SIDECARS), rules=rules, playbook=pb, today=TODAY)
+    ev = _section(out, "chronology")["events"]
+    assert "The papers give only the month, not the day." in ev[0]["flags"]
+    assert not any("only the month" in f for f in ev[1]["flags"])
+    pts = [p["point"] for p in _section(out, "strengths_and_risks")["items"]]
+    assert pts == ["The original cheque and memo are not found in the uploaded documents.",
+                   "The filing date is not stated in the documents."]
+    md = _section(out, "missing_documents")["items"]
+    assert [m["why_it_matters"] for m in md] == ["Shows the loans.", "Not found in the uploaded documents."]
+    assert md[0]["statement"] == "Ledger: Not found in the uploaded documents"

@@ -115,6 +115,7 @@ class Deadline(BaseModel):
     derived_from: Optional[dict] = None          # {"deadline": id, "offset_days": n}
     check_against: Optional[str] = None          # anchor compared with the computed date
     check_fallback: Optional[str] = None         # proxy for check_against when it is unknown
+    court_filing: bool = False                   # the last day is a day in court: flag a Sunday
     element: str
     status: Status
 

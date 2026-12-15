@@ -31,7 +31,7 @@ from typing import Any, Optional
 
 from core.case_brief_prompt import Pack
 from core.case_brief_schema import BriefDraft, Check, Cite
-from core.case_deadlines import compute_deadlines
+from core.case_deadlines import compute_deadlines, month_only, parse_iso_date
 from core.case_playbook import Playbook
 from core.case_rules import Rules
 
@@ -79,12 +79,25 @@ _ABBREV = frozenset({
     "vol", "ch", "regd", "a.d", "j", "jj", "cr", "crl", "c.c", "ex", "exh", "mob", "tel", "fig",
 })
 _RE_LAST_WORD = re.compile(r"([A-Za-z][A-Za-z.'/]*)$")
+# Wording leaks seen in live briefs: a field value ("Filing date is null") and
+# the D3 phrase pasted with its capital inside a sentence ("are Not found in").
+_RE_NULL = re.compile(r"\b(is|are|was|were) null\b", re.I)
+_RE_PHRASE_MID = re.compile(r"(?<=[a-z] )Not found in the uploaded documents")
 _INSUFFICIENT = re.compile(r"insufficient|funds? insufficient|exceeds arrangement|not sufficient", re.I)
 
 
 def _key(kind: str, text: str) -> str:
     norm = re.sub(r"\W+", " ", text.lower()).strip()
     return hashlib.sha1(f"{kind}|{norm}".encode("utf-8")).hexdigest()[:16]
+
+
+def _without_lead(text: str, phrase: str) -> str:
+    """The reason a document matters, without the absence phrase the item's own
+    ``statement`` already carries. Kept as it is when nothing else is there."""
+    t = (text or "").strip()
+    if t.lower().startswith(phrase.lower()):
+        return t[len(phrase):].lstrip(" .;:,-") or t
+    return t
 
 
 def split_sentences(text: str) -> list[str]:
@@ -164,7 +177,8 @@ class _Ctx:
     def screen(self, text: str, section: str, *, allow_positions: bool = False) -> tuple[Optional[str], list[str]]:
         """(text or None when removed, flags added). Applies rows 3/6/8/11/12/4."""
         flags: list[str] = []
-        t = text or ""
+        t = _RE_NULL.sub(r"\1 not stated in the documents", text or "")
+        t = _RE_PHRASE_MID.sub(lambda m: m.group(0).lower(), t)
         if _RE_OUTCOME.search(t):
             self.check("d1_06", "removed", section, "outcome prediction")
             return None, flags
@@ -175,7 +189,7 @@ class _Ctx:
             self.check("d1_08", "removed", section, "picked between contradicting sources")
             return None, flags
         if _RE_STATUTE.search(t) and not self.statute_ok:
-            self.move_unverified(t, section, "statute text not retrieved (D1 row 4)")
+            self.move_unverified(t, section, "the text of this provision was not retrieved")
             return None, flags
         new = t
         m = _RE_NEVER_EVENT.search(new)
@@ -199,7 +213,7 @@ class _Ctx:
                 new = re.sub(re.escape(bad), "is not found in the uploaded documents", new, flags=re.I)
                 self.check("d1_03", "rewritten", section, f"banned wording: {bad}")
         if _RE_DEFECT.search(new):
-            flags.append("Flag for advocate review: evidence only, no conclusion on validity (D1 row 12).")
+            flags.append("Flag for advocate review: evidence only, no conclusion on validity.")
             new = "Flag: " + new if not new.lower().startswith("flag") else new
             self.check("d1_12", "rewritten", section, "defect stated as conclusion")
         return new, flags
@@ -236,16 +250,32 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         lines = (lines + [note])[:maxl] if len(lines) < maxl else lines[:maxl - 1] + [note]
     sec["snapshot"] = {"lines": lines, "parties": parties}
 
+    # ---- contradictions (row 7): resolved first, the deadlines read them
+    contradictions = []
+    for c in draft.contradictions:
+        a = cx.resolve(c.source_a.cites, "contradictions")
+        b = cx.resolve(c.source_b.cites, "contradictions")
+        ta, _ = cx.screen(c.source_a.statement, "contradictions")
+        tb, _ = cx.screen(c.source_b.statement, "contradictions")
+        if not (a and b and ta and tb):
+            cx.move_unverified(f"{c.topic}: {c.source_a.statement} / {c.source_b.statement}", "contradictions",
+                               "both sources must be shown with pages")
+            continue
+        contradictions.append({"topic": c.topic, "source_a": {"statement": ta, "cites": a},
+                               "source_b": {"statement": tb, "cites": b},
+                               "flag": "Two sources disagree; the advocate decides which to rely on."})
+
     # ---- deadlines (row 1): code counts from the model's anchors
     anchors = []
     for a in draft.anchors:
         anchors.append({"kind": a.kind, "date": a.date, "certainty": a.certainty, "basis": a.basis,
                         "cites": cx.resolve(a.cites, "deadlines")})
-    rows = [r.model_dump() for r in compute_deadlines(playbook, anchors, today)] if playbook else []
+    rows = [r.model_dump() for r in compute_deadlines(playbook, anchors, today, contradictions)] if playbook else []
     for r in rows:
         if r["status"] != "computed":
             cx.check("d1_01", "flagged", "deadlines", f"{r['deadline_id']}: {r['status']}")
-    sec["deadlines"] = {"rows": rows, "note": "Every row is a flag: check the date counted from against the document."}
+    sec["deadlines"] = {"rows": rows, "note": "Every row is a flag: check the date counted from against the document. "
+                                                "Court holidays are not checked."}
 
     # ---- missing documents (row 2, D3 phrase) -> suggestions
     suggestions: list[dict] = []
@@ -257,7 +287,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
             continue
         el = m.element if m.element in known_elements else None
         item = {"name": name, "statement": f"{name}: {ph['absent_document']}", "element": el,
-                "why_it_matters": m.why_it_matters, "who_can_supply": m.who_can_supply, "priority": m.priority,
+                "why_it_matters": _without_lead(m.why_it_matters, ph["absent_document"]), "who_can_supply": m.who_can_supply, "priority": m.priority,
                 "approval_status": "pending", "suggestion_key": _key("missing_document", name)}
         missing.append(item)
         suggestions.append({"kind": "missing_document", "key": item["suggestion_key"], "payload": item,
@@ -277,6 +307,8 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         f = cx.ocr_flag(cites)
         if f:
             flags.append(f)
+        if month_only(parse_iso_date(ev.date), " ".join([ev.event] + [c.get("quote") or "" for c in cites])):
+            flags.append("The papers give only the month, not the day.")
         events.append({"date": ev.date, "event": t, "cites": cites, "flags": flags})
     events.sort(key=lambda e: (e["date"] is None, e["date"] or ""))
     sec["chronology"] = {"events": events}
@@ -317,19 +349,6 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         "client_word_only": [{**x, "flags": x["flags"] + ["Client's word only: nothing in the file behind it."]}
                              for x in _facts(draft.facts.client_word_only, "facts.client_word_only", False)],
     }
-    contradictions = []
-    for c in draft.contradictions:
-        a = cx.resolve(c.source_a.cites, "contradictions")
-        b = cx.resolve(c.source_b.cites, "contradictions")
-        ta, _ = cx.screen(c.source_a.statement, "contradictions")
-        tb, _ = cx.screen(c.source_b.statement, "contradictions")
-        if not (a and b and ta and tb):
-            cx.move_unverified(f"{c.topic}: {c.source_a.statement} / {c.source_b.statement}", "contradictions",
-                               "both sources must be shown with pages (D1 row 7)")
-            continue
-        contradictions.append({"topic": c.topic, "source_a": {"statement": ta, "cites": a},
-                               "source_b": {"statement": tb, "cites": b},
-                               "flag": "Two sources disagree; the advocate decides which to rely on (D1 rows 7, 8)."})
     facts["contradictions"] = contradictions
     sec["facts"] = facts
 
@@ -346,7 +365,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         steps.append(item)
         suggestions.append({"kind": "next_step", "key": item["suggestion_key"], "payload": item,
                             "involves_filing_or_deadline": filing})
-    sec["next_steps"] = {"items": steps, "note": "Every step is pending until approved (D1 row 9)."}
+    sec["next_steps"] = {"items": steps, "note": "Every step is pending until approved."}
 
     # ---- issues (positions allowed; evidence cited)
     issues = []
@@ -368,7 +387,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         prov = l.provision.strip()
         text = (statute_texts or {}).get(prov)
         law.append({"provision": prov, "why_relevant": l.why_relevant, "text_retrieved": bool(text),
-                    "text": text, "note": None if text else "Reference only: statute text not retrieved (D1 row 4)."})
+                    "text": text, "note": None if text else "Reference only: the text of this provision was not retrieved."})
     sec["applicable_law"] = {"items": law, "note": "Only retrieved statute text is quoted; everything else is a reference."}
 
     # ---- evidence table (playbook coverage, B1a, advocate-review rows)
@@ -420,7 +439,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
                                                 "the advocate; the system takes no view.")
                         else:
                             row["status"], row["gap"] = "gap", "Dishonour for a reason other than insufficient funds: " \
-                                                               "reported as a gap (B1a option A)."
+                                                               "reported as a gap."
                     elif row["status"] == "gap" and (row["documents"] or cites):
                         row["status"] = "met"
                     if cites and not row["documents"]:
@@ -449,7 +468,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
             continue
         points.append({"kind": p.kind, "point": t, "cites": cx.resolve(p.cites, "strengths_and_risks"),
                        "mode": "flag", "flags": flags})
-    sec["strengths_and_risks"] = {"items": points, "note": "Flags for the advocate, not assessments (D1 row 5). "
+    sec["strengths_and_risks"] = {"items": points, "note": "Flags for the advocate, not assessments. "
                                                              "The other side's arguments are under Issues."}
 
     # ---- questions for the client (row 10) -> suggestions
@@ -465,7 +484,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         qs.append(item)
         suggestions.append({"kind": "client_question", "key": item["suggestion_key"], "payload": item,
                             "involves_filing_or_deadline": False})
-    sec["questions_for_client"] = {"items": qs, "note": "Pending until approved (D1 row 10); internal only (E3)."}
+    sec["questions_for_client"] = {"items": qs, "note": "Pending until approved. For the advocate only: nothing is sent to the client."}
 
     # ---- unverified claims (last): the model's plus everything moved here
     unv = [{"claim": u.claim, "source": u.source, "why": u.why, "from_section": "model"}

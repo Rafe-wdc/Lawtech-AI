@@ -15,6 +15,7 @@ on:
       - "config/case_types.py"
       - "config/case_rules.py"
       - "config/case_client_consent.py"
+      - "config/case_client_email.py"
       - "config/case_playbooks/**"
       - "workers/**"
       - "tests/test_case_*.py"
@@ -69,7 +70,7 @@ jobs:
           tests/test_case_sniff.py tests/test_case_s3.py tests/test_case_documents.py
           tests/test_case_extract.py tests/test_case_worker.py
           tests/test_case_playbook.py tests/test_case_rules.py tests/test_case_deadlines.py tests/test_case_brief.py
-          tests/test_case_screens.py tests/test_case_client_upload.py
+          tests/test_case_screens.py tests/test_case_client_upload.py tests/test_case_send_link.py
           tests/test_case_store_pg.py tests/test_case_store_pg_docs.py tests/test_case_store_pg_jobs.py
           tests/test_case_store_pg_briefs.py tests/test_case_store_pg_links.py
           -q -p no:cacheprovider

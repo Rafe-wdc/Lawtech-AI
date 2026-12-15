@@ -27,8 +27,8 @@ from core.case_s3 import HeadResult, content_disposition, get_case_s3, purge_pre
 from core.case_deadlines import india_today, next_open_deadline
 from core.case_store import (
     ATTENTION_DAYS, BRIEF_COLUMNS, CASE_EDITABLE, DOC_COLUMNS, DOC_DEDUPE_TARGETS, DOC_STORED, DOC_UPLOADING,
-    JOB_BRIEF, JOB_INGEST, JOB_PURGE, LINK_ATTEMPTS_PER_FILE, LINK_COLUMNS, SUGGESTION_COLUMNS, CaseLimitError, cnr_pattern, get_case_store,
-    rework_brief,
+    JOB_BRIEF, JOB_INGEST, JOB_PURGE, LINK_ATTEMPTS_PER_FILE, LINK_COLUMNS, LINK_EMAIL_GAP_SEC, LINK_EMAILS_PER_CASE,
+    LINK_EMAILS_PER_OWNER, SUGGESTION_COLUMNS, CaseLimitError, cnr_pattern, get_case_store, rework_brief,
 )
 from core.jwt_auth import mint_hs256
 
@@ -282,19 +282,35 @@ class FakeCaseStore:
                 "last_received_at": max((d["created_at"] for d in got), default=None),
                 "files_reserved": len(held), "bytes_reserved": sum(d["size_bytes"] for d in held)}
 
-    async def create_upload_link(self, case_id, owner_user_id, *, token_hash, from_name, days, max_files, max_bytes):
+    async def create_upload_link(self, case_id, owner_user_id, *, token_hash, from_name, days, max_files, max_bytes,
+                                 send_to=""):
         c = self._case(case_id, owner_user_id)
         if not c:
             return None
         if c["status"] != "active":
             raise CaseLimitError("case_not_active")
+        if send_to:
+            emailed = [x for x in self.links if x["owner_user_id"] == owner_user_id and x["sent_to"]
+                       and x["created_at"] > self._now() - timedelta(days=1)]
+            mine = [x for x in emailed if x["case_id"] == case_id]
+            if any(x["sent_to"] == send_to and not x["send_error"] and x["revoked_at"] is None
+                   and x["created_at"] > self._now() - timedelta(seconds=LINK_EMAIL_GAP_SEC) for x in mine):
+                raise CaseLimitError("just_sent")
+            if len(mine) >= LINK_EMAILS_PER_CASE or len(emailed) >= LINK_EMAILS_PER_OWNER:
+                raise CaseLimitError("email_limit")
         self._end_links(case_id)
         now = self._now()
         self.links.append({"link_id": str(uuid.uuid4()), "case_id": case_id, "owner_user_id": owner_user_id,
                            "token_hash": token_hash, "from_name": from_name, "max_files": max_files,
                            "max_bytes": max_bytes, "created_at": now, "expires_at": now + timedelta(days=days),
-                           "revoked_at": None, "first_opened_at": None, "consent_at": None, "consent_version": None})
+                           "revoked_at": None, "first_opened_at": None, "consent_at": None, "consent_version": None,
+                           "sent_to": send_to, "sent_at": None, "send_error": None})
         return self._link_out(self.links[-1])
+
+    async def mark_link_sent(self, link_id, *, error=None):
+        x = self._link(link_id)
+        x.update(sent_at=None if error else self._now(), send_error=error)
+        return self._link_out(x)
 
     async def get_upload_link(self, case_id, owner_user_id):
         mine = [x for x in self.links if x["case_id"] == case_id] if self._case(case_id, owner_user_id) else []
@@ -919,6 +935,7 @@ def enable_feature(monkeypatch, secret: str = TEST_SECRET, enabled: bool = True)
     monkeypatch.setattr(_settings, "CASE_CLIENT_LINK_DAYS", 14, raising=False)
     monkeypatch.setattr(_settings, "CASE_CLIENT_LINK_MAX_FILES", 100, raising=False)
     monkeypatch.setattr(_settings, "CASE_CLIENT_LINK_MAX_GB", 2, raising=False)
+    monkeypatch.setattr(_settings, "CASE_CLIENT_EMAIL_ENABLED", False, raising=False)      # tests of "Send link" switch it on
 
 
 def make_client(store, s3: Optional[FakeCaseS3] = None, *, mount: bool = True) -> TestClient:

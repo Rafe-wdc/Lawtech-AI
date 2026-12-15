@@ -267,6 +267,15 @@ _SCHEMA_V6: list[str] = [
     "CREATE INDEX IF NOT EXISTS idx_case_documents_link ON case_documents (link_id) WHERE link_id IS NOT NULL",
 ]
 
+_SCHEMA_V7: list[str] = [
+    # How to reach the client, and the email that carried a link to them.
+    "ALTER TABLE cases ADD COLUMN IF NOT EXISTS client_email TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE cases ADD COLUMN IF NOT EXISTS client_phone TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE case_upload_links ADD COLUMN IF NOT EXISTS sent_to TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE case_upload_links ADD COLUMN IF NOT EXISTS sent_at TIMESTAMPTZ",
+    "ALTER TABLE case_upload_links ADD COLUMN IF NOT EXISTS send_error TEXT",
+]
+
 MIGRATIONS: list[tuple[int, list[str]]] = [
     (1, _SCHEMA_V1),
     (2, _SCHEMA_V2),
@@ -274,13 +283,14 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
     (4, _SCHEMA_V4),
     (5, _SCHEMA_V5),
     (6, _SCHEMA_V6),
+    (7, _SCHEMA_V7),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
 # Columns a client may set on a case (create or update). Everything else is server-owned.
 CASE_EDITABLE = (
-    "title", "client_name", "opposite_party", "our_side", "matter_type", "stage",
+    "title", "client_name", "client_email", "client_phone", "opposite_party", "our_side", "matter_type", "stage",
     "forum", "case_number", "cnr", "objective",
 )
 CASE_COLUMNS = (
@@ -322,7 +332,9 @@ class CaseStoreProtocol(Protocol):
     async def case_status(self, case_id: str, owner_user_id: str) -> Optional[dict]: ...
     # client upload link
     async def create_upload_link(self, case_id: str, owner_user_id: str, *, token_hash: str, from_name: str,
-                                 days: int, max_files: int, max_bytes: int) -> Optional[dict]: ...
+                                 days: int, max_files: int, max_bytes: int,
+                                 send_to: str = "") -> Optional[dict]: ...
+    async def mark_link_sent(self, link_id: str, *, error: Optional[str] = None) -> Optional[dict]: ...
     async def get_upload_link(self, case_id: str, owner_user_id: str) -> Optional[dict]: ...
     async def close_upload_link(self, case_id: str, owner_user_id: str) -> Optional[dict]: ...
     async def resolve_upload_link(self, token_hash: str) -> Optional[dict]: ...
@@ -439,6 +451,7 @@ ACTION_DOC_COMPLETE = "doc_complete"
 ACTION_DOC_DOWNLOAD = "doc_download_url"
 ACTION_DOC_DELETE = "doc_delete"
 ACTION_LINK_CREATE = "upload_link_create"
+ACTION_LINK_SEND = "upload_link_send"         # object_id: <link>:sent, or <link>:<why it was not>
 ACTION_LINK_OFF = "upload_link_off"
 # user_id = "client:<link_id>"
 ACTION_LINK_OPEN = "upload_link_open"
@@ -450,6 +463,11 @@ ACTION_CASE_PURGE = "case_purge"
 
 LINK_ACTIVE, LINK_EXPIRED, LINK_OFF = "active", "expired", "off"
 LINK_ATTEMPTS_PER_FILE = 5     # rows a link may ever create, refused ones included, per file it may hold
+# Emails we send for a lawyer, in 24 hours, failed ones included. A second one
+# to the same address within a minute is a double click: it would end the link
+# the first email carries. Another address is a typo put right, and goes.
+LINK_EMAILS_PER_CASE, LINK_EMAILS_PER_OWNER = 10, 100
+LINK_EMAIL_GAP_SEC = 60
 
 # slice 4
 BRIEF_QUEUED = "queued"
@@ -565,7 +583,7 @@ def _row_to_doc(row: dict) -> dict:
 LINK_COLUMNS = (
     "link_id", "case_id", "owner_user_id", "from_name", "state", "max_files", "max_bytes", "created_at", "expires_at",
     "first_opened_at", "consent_at", "consent_version", "files_received", "bytes_received", "last_received_at",
-    "files_reserved", "bytes_reserved",
+    "files_reserved", "bytes_reserved", "sent_to", "sent_at", "send_error",
 )
 
 
@@ -575,7 +593,7 @@ def _row_to_link(row: dict) -> dict:
         out[k] = str(out[k])
     for k in ("files_received", "bytes_received", "files_reserved", "bytes_reserved", "max_files", "max_bytes"):
         out[k] = int(out[k] or 0)
-    for k in ("created_at", "expires_at", "first_opened_at", "consent_at", "last_received_at"):
+    for k in ("created_at", "expires_at", "first_opened_at", "consent_at", "last_received_at", "sent_at"):
         out[k] = _tz(out[k])
     return out
 
@@ -1071,8 +1089,22 @@ class CaseStore:
             return "link_bytes_cap"
         return None
 
+    def _email_refuses(self, conn, case_id, owner_user_id: str, send_to: str) -> Optional[str]:
+        row = conn.execute(
+            """SELECT COUNT(*) AS by_owner, COUNT(*) FILTER (WHERE case_id = %(c)s) AS by_case,
+                      COALESCE(bool_or(case_id = %(c)s AND sent_to = %(to)s AND send_error IS NULL AND revoked_at IS NULL
+                                       AND created_at > now() - %(gap)s * interval '1 second'), FALSE) AS just_sent
+                 FROM case_upload_links
+                WHERE owner_user_id = %(o)s AND sent_to <> '' AND created_at > now() - interval '1 day'""",
+            {"c": case_id, "o": owner_user_id, "to": send_to, "gap": LINK_EMAIL_GAP_SEC}).fetchone()
+        if row["just_sent"]:
+            return "just_sent"
+        if row["by_case"] >= LINK_EMAILS_PER_CASE or row["by_owner"] >= LINK_EMAILS_PER_OWNER:
+            return "email_limit"
+        return None
+
     def _create_upload_link_sync(self, case_id: str, owner_user_id: str, token_hash: str, from_name: str,
-                                 days: int, max_files: int, max_bytes: int) -> Optional[dict]:
+                                 days: int, max_files: int, max_bytes: int, send_to: str) -> Optional[dict]:
         cid = _as_uuid(case_id)
         if cid is None:
             return None
@@ -1089,23 +1121,44 @@ class CaseStore:
             if case["status"] != "active":
                 conn.rollback()
                 raise CaseLimitError("case_not_active")
+            refused = self._email_refuses(conn, cid, owner_user_id, send_to) if send_to else None
+            if refused:
+                conn.rollback()
+                raise CaseLimitError(refused)
             replaced = conn.execute(
                 "UPDATE case_upload_links SET revoked_at = now() WHERE case_id = %s AND revoked_at IS NULL",
                 (cid,)).rowcount
             conn.execute(
                 """INSERT INTO case_upload_links (link_id, case_id, owner_user_id, token_hash, from_name, max_files,
-                                                  max_bytes, expires_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, now() + %s * interval '1 day')""",
-                (lid, cid, owner_user_id, token_hash, from_name or "", int(max_files), int(max_bytes), int(days)))
+                                                  max_bytes, sent_to, expires_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now() + %s * interval '1 day')""",
+                (lid, cid, owner_user_id, token_hash, from_name or "", int(max_files), int(max_bytes), send_to or "",
+                 int(days)))
             row = conn.execute(self._LINK_SQL + " WHERE l.link_id = %s", (lid,)).fetchone()
             conn.commit()
         log.info("Upload link created", case=str(cid)[:8], link=str(lid)[:8], replaced=int(replaced))
         return _row_to_link(row)
 
     async def create_upload_link(self, case_id: str, owner_user_id: str, *, token_hash: str, from_name: str,
-                                 days: int, max_files: int, max_bytes: int) -> Optional[dict]:
+                                 days: int, max_files: int, max_bytes: int, send_to: str = "") -> Optional[dict]:
+        """``send_to``: the address this link is about to be emailed to. The
+        email limits are checked with it, before the old link ends."""
         return await asyncio.to_thread(self._create_upload_link_sync, case_id, owner_user_id, token_hash, from_name,
-                                       days, max_files, max_bytes)
+                                       days, max_files, max_bytes, send_to)
+
+    def _mark_link_sent_sync(self, link_id: str, error: Optional[str]) -> Optional[dict]:
+        lid = _as_uuid(link_id)
+        with self._get_pool().connection() as conn:
+            conn.execute(
+                """UPDATE case_upload_links SET sent_at = CASE WHEN %s::text IS NULL THEN now() END, send_error = %s
+                    WHERE link_id = %s""", (error, error, lid))
+            row = conn.execute(self._LINK_SQL + " WHERE l.link_id = %s", (lid,)).fetchone()
+            conn.commit()
+        return _row_to_link(row) if row else None
+
+    async def mark_link_sent(self, link_id: str, *, error: Optional[str] = None) -> Optional[dict]:
+        """How emailing the link went: taken by the mail service, or why not."""
+        return await asyncio.to_thread(self._mark_link_sent_sync, link_id, error)
 
     def _get_upload_link_sync(self, case_id: str, owner_user_id: str) -> Optional[dict]:
         cid = _as_uuid(case_id)
@@ -1673,15 +1726,16 @@ class CaseStore:
         return n == 1
 
     def purge_case_rows_sync(self, case_id: str, versions_deleted: int = 0) -> dict:
-        """Blank title, client_name, opposite_party, case_number, cnr and objective on the
-        tombstoned case and the filename on every tombstoned document."""
+        """Blank title, client_name, client_email, client_phone, opposite_party, case_number, cnr and
+        objective on the tombstoned case and the filename on every tombstoned document."""
         cid = _as_uuid(case_id)
         if cid is None:
             return {"case": 0, "documents": 0, "briefs": 0, "suggestions": 0}
         self.ensure_schema()
         with self._get_pool().connection() as conn:
             c = conn.execute(
-                """UPDATE cases SET title = '', client_name = '', opposite_party = '', case_number = '', cnr = '', objective = '',
+                """UPDATE cases SET title = '', client_name = '', client_email = '', client_phone = '',
+                                    opposite_party = '', case_number = '', cnr = '', objective = '',
                                     purged_at = now(), updated_at = now()
                     WHERE case_id = %s AND status = %s""", (cid, DOC_DELETED)).rowcount
             d = 0
@@ -1699,7 +1753,7 @@ class CaseStore:
                     """UPDATE case_suggestions SET payload = '{}'::jsonb, decision_note = NULL, purged_at = now(),
                                                    updated_at = now()
                         WHERE case_id = %s AND purged_at IS NULL""", (cid,)).rowcount
-                conn.execute("UPDATE case_upload_links SET from_name = '' WHERE case_id = %s", (cid,))
+                conn.execute("UPDATE case_upload_links SET from_name = '', sent_to = '' WHERE case_id = %s", (cid,))
                 conn.execute(
                     "INSERT INTO case_audit (case_id, user_id, action, object_id) VALUES (%s, %s, %s, %s)",
                     (cid, SYSTEM_USER, ACTION_CASE_PURGE, f"{cid}:{int(versions_deleted)}"))

@@ -7,6 +7,7 @@ suggestions for the UI. Nothing here is a hard-coded enum.
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import datetime
 from typing import Literal, Optional
 
@@ -19,9 +20,15 @@ LIST_MAX_LIMIT = 200
 CASE_NUMBER_MAX = 100
 CNR_MAX = 32
 OBJECTIVE_MAX = 2000
+EMAIL_MAX = 254
+PHONE_MAX = 40                # as typed; stored as +<country><number>, 16 at most
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _CNR_RE = re.compile(r"^[A-Z0-9]{0,32}$")
+_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+EMAIL_RE = re.compile(rf"{_ATOM}(?:\.{_ATOM})*@(?:{_LABEL}\.)+[A-Za-z]{{2,24}}")
+_INDIAN_MOBILE_RE = re.compile(r"[6-9][0-9]{9}")
 
 
 def _strip(v: Optional[str]) -> Optional[str]:
@@ -46,11 +53,46 @@ def _cnr(v: Optional[str]) -> Optional[str]:
     return s
 
 
+def _email(v: Optional[str]) -> Optional[str]:
+    """One address, or empty. The message never repeats what was typed."""
+    if v is None:
+        return None
+    s = str(v).strip()
+    if not s:
+        return ""
+    local, _, domain = s.rpartition("@")
+    if len(s) > EMAIL_MAX or len(local) > 64 or not EMAIL_RE.fullmatch(s):
+        raise ValueError("this is not a valid email address")
+    return f"{local}@{domain.lower()}"
+
+
+def _phone(v: Optional[str]) -> Optional[str]:
+    """A mobile number as ``+919876543210``, or empty. Ten digits are taken as
+    Indian; any other country needs its ``+`` code."""
+    if v is None:
+        return None
+    s = re.sub(r"[\s().\-\u2010-\u2015\u200b-\u200f\u202a-\u202e]", "", str(v))
+    s = "".join(str(unicodedata.decimal(c, c)) for c in s)             # Devanagari digits too
+    if not s:
+        return ""
+    if s.startswith("00"):
+        s = "+" + s[2:]
+    if not s.startswith("+"):
+        for lead in ("", "0", "91"):
+            if s.startswith(lead) and _INDIAN_MOBILE_RE.fullmatch(s[len(lead):]):
+                return "+91" + s[len(lead):]
+    elif (_INDIAN_MOBILE_RE.fullmatch(s[3:]) if s.startswith("+91") else re.fullmatch(r"\+[1-9][0-9]{7,14}", s)):
+        return s
+    raise ValueError("this is not a valid mobile number; outside India, start with + and the country code")
+
+
 class CaseCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(..., min_length=1, max_length=TITLE_MAX)
     client_name: str = Field("", max_length=SHORT_MAX)
+    client_email: str = Field("", max_length=EMAIL_MAX)        # where "Send link" goes
+    client_phone: str = Field("", max_length=PHONE_MAX)        # kept for the later OTP; nothing uses it yet
     opposite_party: str = Field("", max_length=SHORT_MAX)
     our_side: str = Field("", max_length=SLUG_MAX)
     matter_type: str = Field("", max_length=SLUG_MAX)
@@ -64,6 +106,8 @@ class CaseCreate(BaseModel):
                               mode="before")(_strip)
     _v_slug = field_validator("our_side", "matter_type", "stage", mode="before")(_slug)
     _v_cnr = field_validator("cnr", mode="before")(_cnr)
+    _v_email = field_validator("client_email", mode="before")(_email)
+    _v_phone = field_validator("client_phone", mode="before")(_phone)
 
     @field_validator("title")
     @classmethod
@@ -78,6 +122,8 @@ class CaseUpdate(BaseModel):
 
     title: Optional[str] = Field(None, min_length=1, max_length=TITLE_MAX)
     client_name: Optional[str] = Field(None, max_length=SHORT_MAX)
+    client_email: Optional[str] = Field(None, max_length=EMAIL_MAX)        # "" clears it
+    client_phone: Optional[str] = Field(None, max_length=PHONE_MAX)
     opposite_party: Optional[str] = Field(None, max_length=SHORT_MAX)
     our_side: Optional[str] = Field(None, max_length=SLUG_MAX)
     matter_type: Optional[str] = Field(None, max_length=SLUG_MAX)
@@ -92,6 +138,8 @@ class CaseUpdate(BaseModel):
                               mode="before")(_strip)
     _v_slug = field_validator("our_side", "matter_type", "stage", mode="before")(_slug)
     _v_cnr = field_validator("cnr", mode="before")(_cnr)
+    _v_email = field_validator("client_email", mode="before")(_email)
+    _v_phone = field_validator("client_phone", mode="before")(_phone)
 
     def changes(self) -> dict:
         """Only the fields the client actually sent."""
@@ -102,6 +150,8 @@ class CaseOut(BaseModel):
     case_id: str
     title: str
     client_name: str
+    client_email: str = ""
+    client_phone: str = ""
     opposite_party: str
     our_side: str
     matter_type: str
@@ -229,6 +279,16 @@ class UploadLinkIn(BaseModel):
     _v_text = field_validator("from_name", mode="before")(_strip)
 
 
+class UploadLinkSendIn(UploadLinkIn):
+    """``email`` is what the lawyer typed in the pop-up; it is saved on the
+    case unless the mail service refuses it. Left out, the case's own ``client_email`` is used. ``reply_to`` is the
+    lawyer's own address, where the client's reply goes; it is not stored."""
+    email: str = Field("", max_length=EMAIL_MAX)
+    reply_to: str = Field("", max_length=EMAIL_MAX)
+
+    _v_email = field_validator("email", "reply_to", mode="before")(_email)
+
+
 class UploadLinkOut(BaseModel):
     link_id: str
     case_id: str
@@ -243,6 +303,9 @@ class UploadLinkOut(BaseModel):
     last_received_at: Optional[datetime] = None
     first_opened_at: Optional[datetime] = None
     consent_at: Optional[datetime] = None
+    sent_to: str = ""                         # the address we emailed it to; empty: it was never emailed
+    sent_at: Optional[datetime] = None        # when the mail service took it, which is not yet "delivered"
+    send_error: Optional[str] = None          # address_refused | mail_service_error
 
 
 class UploadLinkCreatedOut(UploadLinkOut):

@@ -3573,5 +3573,7 @@ if _CASE_WORKSPACE_ENABLED:
     if _CASE_CLIENT_UPLOAD_ENABLED:
         from .case_client_upload import build_client_upload_router  # noqa: E402
         app.include_router(build_client_upload_router(limiter=limiter))
-        log.info("Client upload router mounted", prefix="/pyapi/case-upload")
+        from .case_email import email_enabled, missing_settings  # noqa: E402
+        log.info("Client upload router mounted", prefix="/pyapi/case-upload", send_by_email=email_enabled(),
+                 email_settings_missing=missing_settings() if email_enabled() else [])
 

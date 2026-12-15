@@ -316,7 +316,7 @@ def test_the_switch_turns_the_whole_thing_off(env, monkeypatch):
     cid = env.case()
     code = env.link(cid)["code"]
     meta = env.client.get("/pyapi/cases/meta", headers=U1).json()["limits"]["client_upload"]
-    assert meta == {"days": 14, "max_files": 100, "max_bytes": 2 * 1024 ** 3}
+    assert meta == {"days": 14, "max_files": 100, "max_bytes": 2 * 1024 ** 3, "email": False}
     monkeypatch.setattr(_settings, "CASE_CLIENT_UPLOAD_ENABLED", False)
     assert env.page(code).status_code == 404
     r = env.client.post(f"/pyapi/cases/{cid}/upload-link", headers=U1, json={})

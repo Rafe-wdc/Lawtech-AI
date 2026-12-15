@@ -48,20 +48,21 @@ from core.case_client_upload import (
     client_upload_enabled, hash_code, link_days, link_max_bytes, link_max_files, new_code,
 )
 from core.case_deadlines import CHOICES, india_today, refresh_days_left
+from core.case_email import ADDRESS_REFUSED, EmailNotSent, LinkMailer, email_ready, get_link_mailer
 from core.case_models import (
-    CASE_NUMBER_MAX, CNR_MAX, FILENAME_MAX, LIST_MAX_LIMIT, OBJECTIVE_MAX, SHORT_MAX, SLUG_MAX, TITLE_MAX,
+    CASE_NUMBER_MAX, CNR_MAX, EMAIL_MAX, FILENAME_MAX, LIST_MAX_LIMIT, OBJECTIVE_MAX, SHORT_MAX, SLUG_MAX, TITLE_MAX,
     BriefListOut, BriefOut, BriefRequestOut,
     CaseCreate, CaseDeleteOut, CaseListOut, CaseMetaOut, CaseOut, CaseSearchIn, CaseStatusOut, CaseUpdate,
     DocumentCompleteOut, DocumentDeleteOut, DocumentListOut, DocumentOut, DocumentPresignIn,
     DocumentPresignOut, DownloadOut, SuggestionDecisionIn, SuggestionListOut, SuggestionOut,
-    UploadLinkCreatedOut, UploadLinkIn, UploadLinkOut,
+    UploadLinkCreatedOut, UploadLinkIn, UploadLinkOut, UploadLinkSendIn,
 )
 from core.case_playbook import load_playbook
 from core.case_s3 import get_case_s3
 from core.case_sniff import SUPPORTED_TYPES, canonical_mime
 from core.case_store import (
     ACTION_BRIEF_REQUEST, ACTION_CASE_CREATE, ACTION_CASE_DELETE, ACTION_CASE_UPDATE,
-    ACTION_DOC_DELETE, ACTION_DOC_DOWNLOAD, ACTION_LINK_CREATE, ACTION_LINK_OFF,
+    ACTION_DOC_DELETE, ACTION_DOC_DOWNLOAD, ACTION_LINK_CREATE, ACTION_LINK_OFF, ACTION_LINK_SEND,
     ACTION_SUGGESTION_APPROVE, ACTION_SUGGESTION_REJECT, ACTION_SUGGESTION_REOPEN, CASE_VIEWS,
     KIND_CONFLICT,
     SUGGESTION_APPROVED, SUGGESTION_PENDING, SUGGESTION_REJECTED, SUGGESTION_STATUSES,
@@ -133,11 +134,12 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
             limits={
                 "title_max": TITLE_MAX, "short_max": SHORT_MAX, "slug_max": SLUG_MAX,
                 "case_number_max": CASE_NUMBER_MAX, "cnr_max": CNR_MAX,
-                "objective_max": OBJECTIVE_MAX, "list_max_limit": LIST_MAX_LIMIT,
+                "objective_max": OBJECTIVE_MAX, "email_max": EMAIL_MAX, "list_max_limit": LIST_MAX_LIMIT,
                 "filename_max": FILENAME_MAX, "max_file_bytes": max_file_bytes(),
                 "max_docs_per_case": max_docs(), "max_bytes_per_case": max_case_bytes(),
                 "supported_extensions": sorted(SUPPORTED_TYPES),
-                "client_upload": ({"days": link_days(), "max_files": link_max_files(), "max_bytes": link_max_bytes()}
+                "client_upload": ({"days": link_days(), "max_files": link_max_files(), "max_bytes": link_max_bytes(),
+                                   "email": email_ready()}                    # False: copy the link, no "Send link"
                                   if client_upload_enabled() else None),
             },
         )
@@ -329,6 +331,59 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
             raise _not_found()
         await store.record_audit(link["case_id"], user_id, ACTION_LINK_CREATE, object_id=link["link_id"],
                                  request_id=_req_id(request))
+        return {**link, "code": code}
+
+    @router.post("/{case_id}/upload-link/send", response_model=UploadLinkCreatedOut,
+                 status_code=status.HTTP_201_CREATED)
+    @_rl
+    async def send_upload_link(
+        request: Request,
+        response: Response,
+        case_id: str,
+        body: UploadLinkSendIn,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+        mailer: Optional[LinkMailer] = Depends(get_link_mailer),
+    ):
+        """"Send link": a new link, emailed to the client. The old link ends,
+        because only its hash is kept and it cannot be sent again. ``code`` is
+        in the answer so the lawyer can also copy the same link."""
+        _client_upload_on()
+        if mailer is None:
+            raise HTTPException(status_code=503, detail={"code": "email_off"})
+        response.headers["Cache-Control"] = "no-store"
+        case = await store.get_case(case_id, user_id)
+        if case is None:
+            raise _not_found()
+        to = body.email or case["client_email"]
+        if not to:
+            raise HTTPException(status_code=422, detail={"code": "email_required"})
+        code = new_code()
+        try:
+            link = await store.create_upload_link(case_id, user_id, token_hash=hash_code(code), from_name=body.from_name,
+                                                  days=link_days(), max_files=link_max_files(),
+                                                  max_bytes=link_max_bytes(), send_to=to)
+        except CaseLimitError as e:
+            raise HTTPException(status_code=429 if e.code == "email_limit" else 409, detail={"code": e.code})
+        if link is None:
+            raise _not_found()
+        audit = {"request_id": _req_id(request)}
+        await store.record_audit(link["case_id"], user_id, ACTION_LINK_CREATE, object_id=link["link_id"], **audit)
+        error = None
+        try:
+            await asyncio.to_thread(mailer.send_link, to=to, code=code, from_name=body.from_name, days=link_days(),
+                                    reply_to=body.reply_to)
+        except EmailNotSent as e:
+            error = str(e)
+        link = await store.mark_link_sent(link["link_id"], error=error) or link
+        await store.record_audit(link["case_id"], user_id, ACTION_LINK_SEND,
+                                 object_id=f"{link['link_id']}:{error or 'sent'}", **audit)
+        if to != case["client_email"] and error != ADDRESS_REFUSED:
+            await store.update_case(case_id, user_id, {"client_email": to})
+            await store.record_audit(link["case_id"], user_id, ACTION_CASE_UPDATE, object_id="client_email", **audit)
+        if error:
+            raise (HTTPException(status_code=422, detail={"code": "email_refused"}) if error == ADDRESS_REFUSED
+                   else HTTPException(status_code=503, detail={"code": "email_not_sent"}))
         return {**link, "code": code}
 
     @router.get("/{case_id}/upload-link", response_model=UploadLinkOut)

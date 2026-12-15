@@ -14,7 +14,9 @@ no date at all is ``unknown`` and carries the playbook's ``when_unknown`` line.
 When the papers show two different dates for the start (two dated anchors of
 one kind, or a contradiction the brief itself reports), the row is
 ``computed_uncertain`` and its flag gives the other date, its page and the last
-date it would lead to. The code does not choose between them (D1 row 8).
+date it would lead to. The code does not choose between them (D1 row 8). When
+the advocate has chosen (``contradiction["choice"]`` is ``a`` or ``b``), the row
+is counted from the chosen date and its flag names the other one.
 
 Counting: "within N days of X" ends on X + N days; "within N months of X" ends
 on the same day-of-month N months on (calendar months, end-of-month clamped).
@@ -23,8 +25,10 @@ The first day is excluded by taking X itself as day zero. A derived start
 """
 from __future__ import annotations
 
+import copy
+import hashlib
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
 from dateutil.relativedelta import relativedelta
@@ -33,6 +37,15 @@ from core.case_brief_schema import ANCHOR_KINDS, DeadlineRow
 from core.case_playbook import Deadline, Playbook
 
 UNCERTAIN = ("inferred", "client_word")
+
+INDIA = timezone(timedelta(hours=5, minutes=30))
+CHOICES = ("a", "b", "both")
+
+
+def india_today() -> date:
+    """The advocate's calendar day. The servers run on UTC, which is still on
+    yesterday until 5:30 in the morning."""
+    return datetime.now(INDIA).date()
 
 # What the advocate reads instead of the anchor's internal name.
 ANCHOR_LABELS = {
@@ -174,6 +187,62 @@ def other_dates(anchors: Iterable[dict], contradictions: Iterable[dict] = ()) ->
     return out
 
 
+def conflict_signature(side: dict) -> str:
+    """What one side of a contradiction says, independent of its wording: its
+    dates and the documents it comes from; its words only when it has no date."""
+    _, days, _ = _side(side)
+    if not days:
+        return re.sub(r"\W+", " ", (side.get("statement") or "").lower()).strip()
+    docs = sorted({c.get("doc_id") or "" for c in side.get("cites") or []})
+    return "+".join(d.isoformat() for d in sorted(days)) + "@" + ",".join(docs)
+
+
+def conflict_key(contradiction: dict) -> str:
+    """One key for the same conflict in every later brief, so the advocate's
+    choice is kept however the next brief words it."""
+    sides = sorted(conflict_signature(contradiction.get(k) or {}) for k in ("source_a", "source_b"))
+    return hashlib.sha1(("conflict|" + "|".join(sides)).encode("utf-8")).hexdigest()[:16]
+
+
+def _settle(anchors: Iterable[dict], contradictions: Iterable[dict]) -> tuple[list[dict], list[dict]]:
+    """Apply the advocate's choices: ``(anchors, contradictions still open)``.
+    A choice moves a start date only when both sides speak about that event and
+    the chosen side gives exactly one date for it. Anything else stays open, so
+    the row keeps its uncertain flag rather than losing it on a guess."""
+    out = [dict(a) for a in anchors or []]
+    still_open: list[dict] = []
+    for c in contradictions or []:
+        if c.get("choice") not in ("a", "b"):
+            still_open.append(c)
+            continue
+        mine, other = (c.get("source_a") or {}, c.get("source_b") or {})
+        if c["choice"] == "b":
+            mine, other = other, mine
+        (tm, dm, _), (to, do, _) = _side(mine), _side(other)
+        applied = False
+        for kind, about in _ABOUT.items():
+            used = {parse_iso_date(a.get("date")) for a in out if a.get("kind") == kind} - {None}
+            if not used or not (about.search(tm) and about.search(to)):
+                continue
+            elsewhere = {parse_iso_date(a.get("date")) for a in out if a.get("kind") != kind} - {None}
+            pick, drop = sorted(dm - do - elsewhere), sorted(do - dm)
+            if len(pick) != 1 or not used & ({pick[0]} | set(drop)):
+                continue
+            where = ", ".join(dict.fromkeys(f"{x['label']} p.{x['page']}" for x in other.get("cites") or []
+                                            if x.get("label") and x.get("page")))
+            said = " and ".join(say_date(d) for d in drop)
+            out = [a for a in out if a.get("kind") != kind or parse_iso_date(a.get("date")) not in {pick[0], *drop}]
+            out.insert(0, {"kind": kind, "date": pick[0].isoformat(), "certainty": "document",
+                           "basis": "the date the advocate chose", "cites": list(mine.get("cites") or []),
+                           "chosen_note": f"Counted from {say_date(pick[0])}, the date you chose"
+                                          + (f". The papers also show {said}{f' ({where})' if where else ''}."
+                                             if said else ".")})
+            applied = True
+        if not applied:
+            still_open.append(c)
+    return out, still_open
+
+
 def _start(dl: Deadline, anchors: dict[str, dict], rows: dict[str, DeadlineRow]) -> tuple[
         Optional[date], Optional[str], str, list[dict], list[str], bool]:
     """(start date, anchor kind used, basis, cites, flags, uncertain)."""
@@ -190,6 +259,8 @@ def _start(dl: Deadline, anchors: dict[str, dict], rows: dict[str, DeadlineRow])
         return start, f"end of {base.deadline_id} + {off} day(s)", dl.counts_from, list(base.counted_from_cites), flags, unc
     a = anchors.get(dl.anchor or "")
     if a and a.get("_date"):
+        if a.get("chosen_note"):
+            flags.append(a["chosen_note"])
         unc = (a.get("certainty") or "document") in UNCERTAIN
         if unc:
             flags.append(f"The start date is uncertain: {ANCHOR_LABELS[dl.anchor]} is "
@@ -207,8 +278,9 @@ def _start(dl: Deadline, anchors: dict[str, dict], rows: dict[str, DeadlineRow])
 def compute_deadlines(playbook: Playbook, anchors: Iterable[dict], today: date,
                       contradictions: Iterable[dict] = ()) -> list[DeadlineRow]:
     """One row per playbook deadline, in playbook order. Pure: no I/O, no model.
-    ``contradictions`` are the brief's own, with resolved cites."""
-    anchors = list(anchors or [])
+    ``contradictions`` are the brief's own, with resolved cites and, once the
+    advocate has decided, a ``choice``."""
+    anchors, contradictions = _settle(anchors, contradictions)
     idx = index_anchors(anchors)
     others = other_dates(anchors, contradictions)
     other_ends: dict[str, list[date]] = {}
@@ -258,6 +330,7 @@ def compute_deadlines(playbook: Playbook, anchors: Iterable[dict], today: date,
                                      f"{ANCHOR_LABELS[chk_kind]} is used as the latest possible date instead.")
                 if row.overrun and dl.flags:
                     row.flags.append(dl.flags[0])
+            row.still_open = bool(dl.check_against) and row.checked_against_date is None
             if dl.court_filing and end.weekday() == 6 and row.overrun is not False:
                 row.flags.append(f"{say_date(end)} is a Sunday. The system does not check court holidays: "
                                  f"confirm the last working day for filing.")
@@ -266,5 +339,51 @@ def compute_deadlines(playbook: Playbook, anchors: Iterable[dict], today: date,
     return out
 
 
-__all__ = ["ANCHOR_LABELS", "add_period", "compute_deadlines", "dates_in", "index_anchors", "month_only",
-           "other_dates", "parse_iso_date", "say_date"]
+def next_open_deadline(rows: Iterable[dict]) -> Optional[dict]:
+    """The earliest last date that the papers do not show as done, for the case
+    list. It may already be past: that is the one the advocate most needs to see."""
+    live = [r for r in rows or [] if r.get("still_open") and parse_iso_date(r.get("computed_date"))]
+    if not live:
+        return None
+    r = min(live, key=lambda x: x["computed_date"])
+    return {"deadline_id": r["deadline_id"], "rule": r["rule"], "date": r["computed_date"],
+            "uncertain": r.get("status") != "computed"}
+
+
+def _section(brief: dict, sid: str) -> dict:
+    return next((s.get("content") or {} for s in brief.get("sections") or [] if isinstance(s, dict)
+                 and s.get("id") == sid), {})
+
+
+def apply_choices(brief: dict, choices: dict[str, str], playbook: Optional[Playbook], today: date) -> dict:
+    """The brief with the advocate's choices on its conflicts, and its deadlines
+    counted again from them. ``choices`` maps a conflict key to ``a``, ``b`` or
+    ``both``; a key that is absent is undecided. A new dict; no model is asked."""
+    out = copy.deepcopy(brief or {})
+    conflicts = _section(out, "facts").get("contradictions") or []
+    for c in conflicts:
+        c["choice"] = choices.get(c.get("suggestion_key") or "")
+    if playbook is not None and conflicts:
+        rows = [r.model_dump() for r in compute_deadlines(playbook, out.get("anchors") or [], today, conflicts)]
+        out["deadlines"] = rows
+        if "rows" in _section(out, "deadlines"):
+            _section(out, "deadlines")["rows"] = copy.deepcopy(rows)
+    return out
+
+
+def refresh_days_left(brief: Optional[dict], today: date) -> Optional[dict]:
+    """``days_left`` as of ``today``. The stored number is from the day the brief
+    was written and would be wrong every day after it."""
+    if not brief:
+        return brief
+    out = copy.deepcopy(brief)
+    for rows in (out.get("deadlines") or [], _section(out, "deadlines").get("rows") or []):
+        for r in rows:
+            end = parse_iso_date(r.get("computed_date"))
+            r["days_left"] = (end - today).days if end else None
+    return out
+
+
+__all__ = ["ANCHOR_LABELS", "CHOICES", "add_period", "apply_choices", "compute_deadlines", "conflict_key",
+           "conflict_signature", "dates_in", "index_anchors", "india_today", "month_only", "next_open_deadline",
+           "other_dates", "parse_iso_date", "refresh_days_left", "say_date"]

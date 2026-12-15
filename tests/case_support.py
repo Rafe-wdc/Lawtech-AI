@@ -23,9 +23,11 @@ from core import settings as _settings
 from core.auth import require_user_key
 from core.case_routes import build_case_router
 from core.case_s3 import HeadResult, content_disposition, get_case_s3, purge_prefix_ok
+from core.case_deadlines import india_today, next_open_deadline
 from core.case_store import (
-    BRIEF_COLUMNS, CASE_EDITABLE, DOC_COLUMNS, DOC_DEDUPE_TARGETS, DOC_STORED, DOC_UPLOADING,
-    JOB_BRIEF, JOB_INGEST, JOB_PURGE, SUGGESTION_COLUMNS, CaseLimitError, get_case_store,
+    ATTENTION_DAYS, BRIEF_COLUMNS, CASE_EDITABLE, DOC_COLUMNS, DOC_DEDUPE_TARGETS, DOC_STORED, DOC_UPLOADING,
+    JOB_BRIEF, JOB_INGEST, JOB_PURGE, SUGGESTION_COLUMNS, CaseLimitError, cnr_pattern, get_case_store,
+    rework_brief,
 )
 from core.jwt_auth import mint_hs256
 
@@ -90,11 +92,44 @@ class FakeCaseStore:
         self.cases[case["case_id"]] = case
         return dict(case)
 
-    async def list_cases(self, owner_user_id: str, limit: int = 50, offset: int = 0):
-        rows = [c for c in self.cases.values()
-                if c["owner_user_id"] == owner_user_id and c["status"] != "deleted"]
+    def _list_item(self, c: dict, today) -> dict:
+        docs = Counter(d["status"] for d in self._case_docs(c["case_id"]))
+        briefs = sorted((b for b in self.briefs.values() if b["case_id"] == c["case_id"]), key=lambda b: b["version"])
+        ready = [b for b in briefs if b["status"] == "ready"]
+        pend = Counter(s["kind"] for s in self.suggestions.values()
+                       if s["case_id"] == c["case_id"] and s["status"] == "pending")
+        dl = next_open_deadline((ready[-1]["brief"] or {}).get("deadlines")) if ready else None
+        if dl:
+            dl["days_left"] = (datetime.fromisoformat(dl["date"]).date() - today).days
+        last = briefs[-1] if briefs else None
+        out = {**c, "brief": ({k: last[k] for k in ("brief_id", "version", "status", "finished_at")} if last else None),
+               "documents_processing": docs["queued"] + docs["processing"], "documents_failed": docs["failed"],
+               "missing_documents_pending": pend["missing_document"], "conflicts_pending": pend["conflict"],
+               "suggestions_pending": sum(pend.values()), "next_deadline": dl}
+        out["needs_attention"] = c["status"] == "active" and bool(
+            pend["missing_document"] or pend["conflict"] or docs["failed"]
+            or (dl and dl["days_left"] <= ATTENTION_DAYS))
+        active = c["status"] == "active"
+        out["_views"] = {"active": active, "archived": c["status"] == "archived",
+                         "needs_attention": out["needs_attention"],
+                         "processing": active and bool(out["documents_processing"]
+                                                       or (last and last["status"] in ("queued", "running"))),
+                         "brief_ready": active and bool(ready)}
+        return out
+
+    async def list_cases(self, owner_user_id: str, limit: int = 50, offset: int = 0, view=None, q=None,
+                         matter_type=None, today=None):
+        text, cnr = " ".join((q or "").split()).lower(), (cnr_pattern(q) or "").strip("%")
+        rows = [self._list_item(c, today or india_today()) for c in self.cases.values()
+                if c["owner_user_id"] == owner_user_id and c["status"] != "deleted"
+                and (not matter_type or c["matter_type"] == matter_type)
+                and (not text or any(text in c[k].lower() for k in ("title", "client_name", "opposite_party",
+                                                                    "case_number")) or (cnr and cnr in c["cnr"]))]
         rows.sort(key=lambda c: c["updated_at"], reverse=True)
-        return [dict(r) for r in rows[offset:offset + limit]], len(rows)
+        counts = {v: sum(r["_views"][v] for r in rows)
+                  for v in ("active", "archived", "needs_attention", "processing", "brief_ready")}
+        rows = [r for r in rows if view is None or r["_views"][view]]
+        return [{k: v for k, v in r.items() if k != "_views"} for r in rows[offset:offset + limit]], len(rows), counts
 
     async def get_case(self, case_id: str, owner_user_id: str) -> Optional[dict]:
         c = self._case(case_id, owner_user_id)
@@ -438,7 +473,7 @@ class FakeCaseStore:
         c = self.cases.get(case_id)
         if not c or c["status"] != "deleted":
             return {"case": 0, "documents": 0, "briefs": 0, "suggestions": 0}
-        for k in ("title", "client_name", "case_number", "cnr", "objective"):
+        for k in ("title", "client_name", "opposite_party", "case_number", "cnr", "objective"):
             c[k] = ""
         c["purged_at"] = self._now()
         n = 0
@@ -553,6 +588,7 @@ class FakeCaseStore:
             if existing:
                 existing.update(payload=dict(sg.get("payload") or {}), brief_id=brief_id,
                                 involves_filing_or_deadline=bool(sg.get("involves_filing_or_deadline")),
+                                status="pending" if existing["status"] == "closed" else existing["status"],
                                 updated_at=now)
                 continue
             sid = str(uuid.uuid4())
@@ -563,7 +599,14 @@ class FakeCaseStore:
                        status="pending", created_at=now, updated_at=now)
             self.suggestions[sid] = row
             new += 1
+        for s in self.suggestions.values():
+            if s["case_id"] == case_id and s["status"] == "pending" and s["brief_id"] != brief_id:
+                s.update(status="closed", updated_at=self._now())
         return new
+
+    def conflict_choices_sync(self, case_id):
+        return {s["key"]: s["choice"] for s in self.suggestions.values()
+                if s["case_id"] == case_id and s["kind"] == "conflict" and s["status"] == "approved" and s["choice"]}
 
     async def list_suggestions(self, case_id, owner_user_id, status=None, kind=None):
         if not self._case(case_id, owner_user_id):
@@ -579,15 +622,23 @@ class FakeCaseStore:
         return dict(s) if s and s["case_id"] == case_id else None
 
     async def decide_suggestion(self, case_id, suggestion_id, owner_user_id, *, status, decided_by, decided_role=None,
-                                note=None):
-        if status not in ("approved", "rejected") or not self._case(case_id, owner_user_id):
+                                note=None, choice=None):
+        if status not in ("approved", "rejected", "pending") or not self._case(case_id, owner_user_id):
             return None
         s = self.suggestions.get(suggestion_id)
         if not s or s["case_id"] != case_id:
             return None
         now = self._now()
-        s.update(status=status, decided_by=decided_by, decided_role=decided_role, decided_at=now,
-                 decision_note=(note or "")[:500] or None, updated_at=now)
+        s.update(status=status, decided_by=decided_by, decided_role=decided_role,
+                 decided_at=None if status == "pending" else now,
+                 decision_note=(note or "")[:500] or None, choice=choice if s["kind"] == "conflict" else None,
+                 updated_at=now)
+        if s["kind"] == "conflict":
+            ready = sorted((b for b in self.briefs.values() if b["case_id"] == case_id and b["status"] == "ready"),
+                           key=lambda b: b["version"])
+            if ready:
+                ready[-1]["brief"] = rework_brief(ready[-1]["brief"], ready[-1]["meta"],
+                                                  self.conflict_choices_sync(case_id))
         return dict(s)
 
     def case_document_keys_sync(self, case_id):

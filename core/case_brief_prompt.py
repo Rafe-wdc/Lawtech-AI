@@ -301,7 +301,7 @@ def build_prompt(*, case: dict, rules: Rules, playbook: Optional[Playbook], pack
         "it. Mark a next step involves_filing_or_deadline=true when it concerns filing anything in court or a "
         "dated window. "
         + ("Client questions: " + "; ".join(f"{k}={v}" for k, v in e4.items()) + "." if e4 else ""))
-    meta = {k: case.get(k) or "" for k in ("title", "client_name", "our_side", "matter_type", "stage", "forum",
+    meta = {k: case.get(k) or "" for k in ("title", "client_name", "opposite_party", "our_side", "matter_type", "stage", "forum",
                                            "case_number", "cnr", "objective")}
     parts.append("CASE:\n" + "\n".join(f"- {k}: {v}" for k, v in meta.items() if v))
     if playbook is not None:

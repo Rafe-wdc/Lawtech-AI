@@ -267,6 +267,19 @@ PLAYBOOK: dict = {
             ],
         },
     ],
+    # Not legal content: how the code recognises the same paper when a later
+    # brief words its name differently, so a decision on it is not asked twice.
+    # First match wins; a name that matches nothing is compared as written.
+    "paper_sorts": [
+        {"id": "presentation_proof", "pattern": r"deposit slip|date of presentation"},
+        {"id": "debt_accounts", "pattern": r"\bledgers?\b|books? of account|account books?|\bdiary\b"
+                                           r"|bank (account )?statements?"},
+        {"id": "returned_cover", "pattern": r"\b(envelopes?|covers?)\b"},
+        {"id": "postal_receipt", "pattern": r"\b(postal|booking|speed post|registered post)( booking)? receipts?\b"},
+        {"id": "return_memo", "pattern": r"\b(return|dishonou?r) memo\b", "reference": r"\b\d{1,2}[./-]\d{1,2}[./-]\d{4}\b"},
+        {"id": "cheque", "pattern": r"^((the|original|physical|scanned|copy|of)\s+)*cheque\b(?!.*\bmemo\b)",
+         "reference": r"\b\d{6}\b"},
+    ],
     # ----------------------------------------------------------------- B3
     # Every deadline shows the date counted from and the computed date, and is
     # flag-only in the brief (D1 row 1). ``when_unknown`` is what the advocate

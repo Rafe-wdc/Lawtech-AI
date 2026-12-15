@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 TITLE_MAX = 200
 SHORT_MAX = 200
 SLUG_MAX = 64
+LIST_MAX_LIMIT = 200
 CASE_NUMBER_MAX = 100
 CNR_MAX = 32
 OBJECTIVE_MAX = 2000
@@ -50,6 +51,7 @@ class CaseCreate(BaseModel):
 
     title: str = Field(..., min_length=1, max_length=TITLE_MAX)
     client_name: str = Field("", max_length=SHORT_MAX)
+    opposite_party: str = Field("", max_length=SHORT_MAX)
     our_side: str = Field("", max_length=SLUG_MAX)
     matter_type: str = Field("", max_length=SLUG_MAX)
     stage: str = Field("", max_length=SLUG_MAX)
@@ -58,7 +60,8 @@ class CaseCreate(BaseModel):
     cnr: str = Field("", max_length=CNR_MAX)
     objective: str = Field("", max_length=OBJECTIVE_MAX)
 
-    _v_text = field_validator("title", "client_name", "forum", "case_number", "objective", mode="before")(_strip)
+    _v_text = field_validator("title", "client_name", "opposite_party", "forum", "case_number", "objective",
+                              mode="before")(_strip)
     _v_slug = field_validator("our_side", "matter_type", "stage", mode="before")(_slug)
     _v_cnr = field_validator("cnr", mode="before")(_cnr)
 
@@ -75,6 +78,7 @@ class CaseUpdate(BaseModel):
 
     title: Optional[str] = Field(None, min_length=1, max_length=TITLE_MAX)
     client_name: Optional[str] = Field(None, max_length=SHORT_MAX)
+    opposite_party: Optional[str] = Field(None, max_length=SHORT_MAX)
     our_side: Optional[str] = Field(None, max_length=SLUG_MAX)
     matter_type: Optional[str] = Field(None, max_length=SLUG_MAX)
     stage: Optional[str] = Field(None, max_length=SLUG_MAX)
@@ -84,7 +88,8 @@ class CaseUpdate(BaseModel):
     objective: Optional[str] = Field(None, max_length=OBJECTIVE_MAX)
     status: Optional[str] = Field(None, pattern=r"^(active|archived)$")
 
-    _v_text = field_validator("title", "client_name", "forum", "case_number", "objective", mode="before")(_strip)
+    _v_text = field_validator("title", "client_name", "opposite_party", "forum", "case_number", "objective",
+                              mode="before")(_strip)
     _v_slug = field_validator("our_side", "matter_type", "stage", mode="before")(_slug)
     _v_cnr = field_validator("cnr", mode="before")(_cnr)
 
@@ -97,6 +102,7 @@ class CaseOut(BaseModel):
     case_id: str
     title: str
     client_name: str
+    opposite_party: str
     our_side: str
     matter_type: str
     stage: str
@@ -111,11 +117,33 @@ class CaseOut(BaseModel):
     updated_at: datetime
 
 
+class CaseListItem(CaseOut):
+    """A case as one row of the list screen."""
+    brief: Optional[dict] = None                  # latest brief {brief_id, version, status, finished_at}
+    documents_processing: int = 0
+    documents_failed: int = 0
+    missing_documents_pending: int = 0
+    conflicts_pending: int = 0
+    suggestions_pending: int = 0                  # every kind, the two above included
+    next_deadline: Optional[dict] = None          # {deadline_id, rule, date, uncertain, days_left}; may be past
+    needs_attention: bool = False
+    has_checklist: bool = False                   # False: no checklist exists for this matter type
+
+
+class CaseSearchIn(BaseModel):
+    q: str = Field("", max_length=SHORT_MAX)
+    view: Optional[str] = Field(None, max_length=20)
+    matter_type: Optional[str] = Field(None, max_length=SLUG_MAX)
+    limit: int = Field(50, ge=1, le=LIST_MAX_LIMIT)
+    offset: int = Field(0, ge=0)
+
+
 class CaseListOut(BaseModel):
-    items: list[CaseOut]
-    total: int
+    items: list[CaseListItem]
+    total: int                                    # cases in the requested view
     limit: int
     offset: int
+    counts: dict[str, int]                        # per view, under the same search and matter type
 
 
 class Suggestion(BaseModel):
@@ -123,8 +151,12 @@ class Suggestion(BaseModel):
     label: str
 
 
+class MatterTypeOut(Suggestion):
+    has_checklist: bool = False                   # False: the brief has no missing documents or deadlines
+
+
 class CaseMetaOut(BaseModel):
-    matter_types: list[Suggestion]
+    matter_types: list[MatterTypeOut]
     stages: list[Suggestion]
     sides: list[Suggestion]
     limits: dict
@@ -279,11 +311,12 @@ class SuggestionOut(BaseModel):
     suggestion_id: str
     case_id: str
     brief_id: str
-    kind: str                                     # missing_document | next_step | client_question
+    kind: str                                     # missing_document | next_step | client_question | conflict
     key: str
     payload: dict
     involves_filing_or_deadline: bool = False
-    status: str                                   # pending | approved | rejected
+    status: str                                   # pending | approved | rejected | closed
+    choice: Optional[str] = None                  # conflict only: a | b | both
     decided_by: Optional[str] = None
     decided_role: Optional[str] = None
     decided_at: Optional[datetime] = None
@@ -299,6 +332,7 @@ class SuggestionListOut(BaseModel):
 
 
 class SuggestionDecisionIn(BaseModel):
+    choice: Optional[Literal["a", "b", "both"]] = None     # required to approve a conflict, refused otherwise
     note: Optional[str] = Field(None, max_length=500)
 
     @field_validator("note")

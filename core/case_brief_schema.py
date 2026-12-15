@@ -229,6 +229,7 @@ class DeadlineRow(BaseModel):
     checked_against_kind: Optional[str] = None
     checked_against_date: Optional[str] = None
     overrun: Optional[bool] = None
+    still_open: bool = False          # the papers do not show this step as done
     status: Literal["computed", "computed_uncertain", "unknown"] = "unknown"
     flags: list[str] = Field(default_factory=list)
     mode: Literal["flag"] = "flag"

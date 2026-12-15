@@ -22,9 +22,10 @@ import asyncio
 import json
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional, Protocol, Sequence
 
+from core.case_deadlines import apply_choices, india_today, next_open_deadline, parse_iso_date
 from core.logger import get_logger, short_err
 
 log = get_logger("CaseStore")
@@ -229,18 +230,29 @@ _SCHEMA_V4: list[str] = [
          ON case_suggestions (case_id, status, created_at)""",
 ]
 
+_SCHEMA_V5: list[str] = [
+    # What the case screens need. ``open_deadline`` is the earliest deadline the
+    # latest papers do not show as done ({deadline_id, rule, date, uncertain}),
+    # copied out of the brief so the case list never reads brief bodies.
+    "ALTER TABLE cases ADD COLUMN IF NOT EXISTS opposite_party TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE case_briefs ADD COLUMN IF NOT EXISTS open_deadline JSONB",
+    # The advocate's pick on a ``conflict`` suggestion: a | b | both.
+    "ALTER TABLE case_suggestions ADD COLUMN IF NOT EXISTS choice TEXT",
+]
+
 MIGRATIONS: list[tuple[int, list[str]]] = [
     (1, _SCHEMA_V1),
     (2, _SCHEMA_V2),
     (3, _SCHEMA_V3),
     (4, _SCHEMA_V4),
+    (5, _SCHEMA_V5),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
 # Columns a client may set on a case (create or update). Everything else is server-owned.
 CASE_EDITABLE = (
-    "title", "client_name", "our_side", "matter_type", "stage",
+    "title", "client_name", "opposite_party", "our_side", "matter_type", "stage",
     "forum", "case_number", "cnr", "objective",
 )
 CASE_COLUMNS = (
@@ -257,7 +269,9 @@ class CaseStoreProtocol(Protocol):
     """What the routes need. ``tests/case_support.py`` has an in-memory fake."""
 
     async def create_case(self, owner_user_id: str, data: dict) -> dict: ...
-    async def list_cases(self, owner_user_id: str, limit: int, offset: int) -> tuple[list[dict], int]: ...
+    async def list_cases(self, owner_user_id: str, limit: int, offset: int, view: Optional[str] = None,
+                         q: Optional[str] = None, matter_type: Optional[str] = None,
+                         today: Optional[date] = None) -> tuple[list[dict], int, dict]: ...
     async def get_case(self, case_id: str, owner_user_id: str) -> Optional[dict]: ...
     async def update_case(self, case_id: str, owner_user_id: str, fields: dict) -> Optional[dict]: ...
     async def record_audit(self, case_id: str, user_id: str, action: str,
@@ -286,8 +300,8 @@ class CaseStoreProtocol(Protocol):
                                kind: Optional[str]) -> Optional[list[dict]]: ...
     async def get_suggestion(self, case_id: str, suggestion_id: str, owner_user_id: str) -> Optional[dict]: ...
     async def decide_suggestion(self, case_id: str, suggestion_id: str, owner_user_id: str, *, status: str,
-                                decided_by: str, decided_role: Optional[str] = None,
-                                note: Optional[str] = None) -> Optional[dict]: ...
+                                decided_by: Optional[str], decided_role: Optional[str] = None,
+                                note: Optional[str] = None, choice: Optional[str] = None) -> Optional[dict]: ...
 
 
 def _as_uuid(value: str) -> Optional[uuid.UUID]:
@@ -295,6 +309,37 @@ def _as_uuid(value: str) -> Optional[uuid.UUID]:
         return uuid.UUID(str(value))
     except (ValueError, AttributeError, TypeError):
         return None
+
+
+CASE_VIEWS = ("active", "needs_attention", "processing", "brief_ready", "archived")
+ATTENTION_DAYS = 15           # an open deadline this close (or past) puts the case under "needs attention"
+
+
+def like_pattern(q: Optional[str]) -> Optional[str]:
+    """A contains-pattern for ILIKE with the user's own % _ \\ taken literally."""
+    t = " ".join((q or "").split())
+    return "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" if t else None
+
+
+def cnr_pattern(q: Optional[str]) -> Optional[str]:
+    """CNR numbers are stored without spaces or dashes; search them the same way."""
+    t = "".join(ch for ch in (q or "").upper() if ch.isascii() and ch.isalnum())
+    return f"%{t}%" if len(t) >= 4 else None
+
+
+def _row_to_list_item(row: dict, today: date) -> dict:
+    out = _row_to_case(row)
+    dl = dict(row.get("open_deadline") or {}) or None
+    if dl:
+        dl["days_left"] = (date.fromisoformat(dl["date"]) - today).days
+    out.update(
+        brief={"brief_id": str(row["b_id"]), "version": int(row["b_version"]), "status": row["b_status"],
+               "finished_at": _tz(row["b_finished"])} if row.get("b_id") else None,
+        documents_processing=int(row["processing"]), documents_failed=int(row["failed"]),
+        missing_documents_pending=int(row["missing"]), conflicts_pending=int(row["conflicts"]),
+        suggestions_pending=int(row["pending"]), next_deadline=dl,
+        needs_attention=bool(row["attention"]) and row["status"] == "active")
+    return out
 
 
 def _row_to_case(row: dict) -> dict:
@@ -374,15 +419,18 @@ BRIEF_COLUMNS = (
 SUGGESTION_PENDING = "pending"
 SUGGESTION_APPROVED = "approved"
 SUGGESTION_REJECTED = "rejected"
-SUGGESTION_STATUSES = (SUGGESTION_PENDING, SUGGESTION_APPROVED, SUGGESTION_REJECTED)
+SUGGESTION_CLOSED = "closed"          # was pending; the latest brief no longer raises it
+SUGGESTION_STATUSES = (SUGGESTION_PENDING, SUGGESTION_APPROVED, SUGGESTION_REJECTED, SUGGESTION_CLOSED)
+KIND_CONFLICT = "conflict"
 SUGGESTION_COLUMNS = (
     "suggestion_id", "case_id", "brief_id", "kind", "key", "payload", "involves_filing_or_deadline",
-    "status", "decided_by", "decided_role", "decided_at", "decision_note", "created_at", "updated_at",
+    "status", "choice", "decided_by", "decided_role", "decided_at", "decision_note", "created_at", "updated_at",
 )
 ACTION_BRIEF_REQUEST = "brief_request"
 ACTION_BRIEF_VIEW = "brief_view"
 ACTION_SUGGESTION_APPROVE = "suggestion_approve"
 ACTION_SUGGESTION_REJECT = "suggestion_reject"
+ACTION_SUGGESTION_REOPEN = "suggestion_reopen"
 SYSTEM_USER = "system"
 
 
@@ -393,6 +441,22 @@ class CaseLimitError(Exception):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+def _open_deadline(brief: Optional[dict]) -> Optional[str]:
+    """The brief's earliest open deadline as JSON for its own column."""
+    d = next_open_deadline((brief or {}).get("deadlines") or [])
+    return json.dumps(d) if d else None
+
+
+def rework_brief(brief: dict, meta: Optional[dict], choices: dict[str, str]) -> dict:
+    """A stored brief with the advocate's current choices on its conflicts and its
+    deadlines counted again, as of the day the brief was written."""
+    from core.case_playbook import load_playbook
+    meta = meta or {}
+    day = parse_iso_date(meta.get("today")) or india_today()
+    playbook = load_playbook(meta.get("matter_type")) if meta.get("playbook_id") else None
+    return apply_choices(brief, choices, playbook, day)
 
 
 def _row_to_job(row: dict) -> dict:
@@ -553,24 +617,75 @@ class CaseStore:
     async def create_case(self, owner_user_id: str, data: dict) -> dict:
         return await asyncio.to_thread(self._create_case_sync, owner_user_id, data)
 
-    def _list_cases_sync(self, owner_user_id: str, limit: int, offset: int) -> tuple[list[dict], int]:
-        self.ensure_schema()
-        with self._get_pool().connection() as conn:
-            total = conn.execute(
-                "SELECT COUNT(*) AS n FROM cases WHERE owner_user_id = %s AND status <> 'deleted'",
-                (owner_user_id,),
-            ).fetchone()["n"]
-            rows = conn.execute(
-                """SELECT * FROM cases
-                    WHERE owner_user_id = %s AND status <> 'deleted'
-                    ORDER BY updated_at DESC, case_id
-                    LIMIT %s OFFSET %s""",
-                (owner_user_id, limit, offset),
-            ).fetchall()
-        return [_row_to_case(r) for r in rows], int(total)
+    # One row per case with what the list screen shows. ``open_deadline`` is kept
+    # on the brief row (written with it), so no brief body is read here.
+    _LIST_SQL = """
+        WITH base AS (
+            SELECT c.*, d.processing, d.failed, lb.brief_id AS b_id, lb.version AS b_version,
+                   lb.status AS b_status, lb.finished_at AS b_finished, rb.brief_id AS ready_id,
+                   rb.open_deadline, s.missing, s.conflicts, s.pending
+              FROM cases c
+              CROSS JOIN LATERAL (
+                   SELECT COUNT(*) FILTER (WHERE status IN ('queued','processing')) AS processing,
+                          COUNT(*) FILTER (WHERE status = 'failed') AS failed
+                     FROM case_documents WHERE case_id = c.case_id AND status <> 'deleted') d
+              LEFT JOIN LATERAL (
+                   SELECT brief_id, version, status, finished_at FROM case_briefs
+                    WHERE case_id = c.case_id ORDER BY version DESC LIMIT 1) lb ON TRUE
+              LEFT JOIN LATERAL (
+                   SELECT brief_id, open_deadline FROM case_briefs
+                    WHERE case_id = c.case_id AND status = 'ready' ORDER BY version DESC LIMIT 1) rb ON TRUE
+              CROSS JOIN LATERAL (
+                   SELECT COUNT(*) FILTER (WHERE kind = 'missing_document') AS missing,
+                          COUNT(*) FILTER (WHERE kind = 'conflict') AS conflicts, COUNT(*) AS pending
+                     FROM case_suggestions WHERE case_id = c.case_id AND status = 'pending') s
+             WHERE c.owner_user_id = %(owner)s AND c.status <> 'deleted'
+               AND (%(matter)s::text IS NULL OR c.matter_type = %(matter)s)
+               AND (%(like)s::text IS NULL OR c.title ILIKE %(like)s OR c.client_name ILIKE %(like)s
+                    OR c.opposite_party ILIKE %(like)s OR c.case_number ILIKE %(like)s
+                    OR (%(cnr)s::text IS NOT NULL AND c.cnr LIKE %(cnr)s))
+        ), seen AS (
+            SELECT *,
+                   (missing > 0 OR conflicts > 0 OR failed > 0
+                    OR (open_deadline->>'date') <= %(soon)s) IS TRUE AS attention,
+                   (processing > 0 OR b_status IN ('queued','running')) IS TRUE AS is_processing,
+                   ready_id IS NOT NULL AS is_ready
+              FROM base
+        )"""
+    _VIEW_WHERE = {
+        None: "TRUE",
+        "active": "status = 'active'",
+        "archived": "status = 'archived'",
+        "needs_attention": "status = 'active' AND attention",
+        "processing": "status = 'active' AND is_processing",
+        "brief_ready": "status = 'active' AND is_ready",
+    }
 
-    async def list_cases(self, owner_user_id: str, limit: int = 50, offset: int = 0) -> tuple[list[dict], int]:
-        return await asyncio.to_thread(self._list_cases_sync, owner_user_id, limit, offset)
+    def _list_cases_sync(self, owner_user_id: str, limit: int, offset: int, view: Optional[str] = None,
+                         q: Optional[str] = None, matter_type: Optional[str] = None,
+                         today: Optional[date] = None) -> tuple[list[dict], int, dict]:
+        self.ensure_schema()
+        today = today or india_today()
+        where = self._VIEW_WHERE[view]
+        params = {"owner": owner_user_id, "matter": matter_type or None, "like": like_pattern(q),
+                  "cnr": cnr_pattern(q), "soon": (today + timedelta(days=ATTENTION_DAYS)).isoformat(),
+                  "limit": int(limit), "offset": int(offset)}
+        with self._get_pool().connection() as conn:
+            n = conn.execute(
+                self._LIST_SQL + " SELECT " + ", ".join(
+                    f"COUNT(*) FILTER (WHERE {cond}) AS {name}" for name, cond in self._VIEW_WHERE.items() if name)
+                + f", COUNT(*) FILTER (WHERE {where}) AS wanted FROM seen", params).fetchone()
+            rows = conn.execute(
+                self._LIST_SQL + f""" SELECT * FROM seen WHERE {where}
+                    ORDER BY updated_at DESC, case_id LIMIT %(limit)s OFFSET %(offset)s""", params).fetchall()
+        counts = {name: int(n[name]) for name in self._VIEW_WHERE if name}
+        return [_row_to_list_item(r, today) for r in rows], int(n["wanted"]), counts
+
+    async def list_cases(self, owner_user_id: str, limit: int = 50, offset: int = 0, view: Optional[str] = None,
+                         q: Optional[str] = None, matter_type: Optional[str] = None,
+                         today: Optional[date] = None) -> tuple[list[dict], int, dict]:
+        return await asyncio.to_thread(self._list_cases_sync, owner_user_id, limit, offset, view, q, matter_type,
+                                       today)
 
     def _get_case_sync(self, case_id: str, owner_user_id: str) -> Optional[dict]:
         cid = _as_uuid(case_id)
@@ -1345,7 +1460,7 @@ class CaseStore:
         return n == 1
 
     def purge_case_rows_sync(self, case_id: str, versions_deleted: int = 0) -> dict:
-        """Blank title, client_name, case_number, cnr and objective on the
+        """Blank title, client_name, opposite_party, case_number, cnr and objective on the
         tombstoned case and the filename on every tombstoned document."""
         cid = _as_uuid(case_id)
         if cid is None:
@@ -1353,7 +1468,7 @@ class CaseStore:
         self.ensure_schema()
         with self._get_pool().connection() as conn:
             c = conn.execute(
-                """UPDATE cases SET title = '', client_name = '', case_number = '', cnr = '', objective = '',
+                """UPDATE cases SET title = '', client_name = '', opposite_party = '', case_number = '', cnr = '', objective = '',
                                     purged_at = now(), updated_at = now()
                     WHERE case_id = %s AND status = %s""", (cid, DOC_DELETED)).rowcount
             d = 0
@@ -1363,7 +1478,8 @@ class CaseStore:
                         WHERE case_id = %s AND status = %s""", (cid, DOC_DELETED)).rowcount
                 b = conn.execute(
                     """UPDATE case_briefs SET brief = NULL, checks = '[]'::jsonb, inputs = '{}'::jsonb,
-                                              meta = '{}'::jsonb, error_detail = NULL, purged_at = now(),
+                                              meta = '{}'::jsonb, open_deadline = NULL, error_detail = NULL,
+                                              purged_at = now(),
                                               updated_at = now()
                         WHERE case_id = %s AND purged_at IS NULL""", (cid,)).rowcount
                 sg = conn.execute(
@@ -1543,18 +1659,23 @@ class CaseStore:
                       SET status = %s, brief = %s, checks = %s, meta = %s,
                           playbook_id = COALESCE(%s, playbook_id), model_requested = COALESCE(%s, model_requested),
                           model_version = COALESCE(%s, model_version),
-                          error_code = %s, error_detail = %s, finished_at = now(), updated_at = now()
+                          error_code = %s, error_detail = %s, open_deadline = %s, finished_at = now(),
+                          updated_at = now()
                     WHERE brief_id = %s AND case_id = %s AND status IN ('queued','running')""",
                 (status, json.dumps(brief) if brief is not None else None, json.dumps(checks or []),
                  json.dumps(meta, default=str), meta.get("playbook_id"), meta.get("model_requested"),
-                 meta.get("model_version"), error_code, (error_detail or "")[:200] or None, bid, cid)).rowcount
+                 meta.get("model_version"), error_code, (error_detail or "")[:200] or None, _open_deadline(brief),
+                 bid, cid)).rowcount
             conn.commit()
         log.info("Brief finished", case=str(cid)[:8], brief=str(bid)[:8], status=status, code=error_code or "")
         return n == 1
 
     def upsert_suggestions_sync(self, case_id: str, brief_id: str, suggestions: list[dict]) -> int:
         """One row per (case, key). A key seen before keeps its decision; only
-        the payload and the brief that last proposed it move. Returns new rows."""
+        the payload and the brief that last proposed it move. A pending row this
+        brief did not raise again is ``closed`` (a missing paper that has since
+        arrived, a question the papers now answer) and opens again if a later
+        brief raises it. Returns new rows."""
         cid, bid = _as_uuid(case_id), _as_uuid(brief_id)
         if cid is None or bid is None:
             return 0
@@ -1569,13 +1690,35 @@ class CaseStore:
                        ON CONFLICT (case_id, key) DO UPDATE
                           SET payload = EXCLUDED.payload, brief_id = EXCLUDED.brief_id,
                               involves_filing_or_deadline = EXCLUDED.involves_filing_or_deadline,
+                              status = CASE WHEN case_suggestions.status = 'closed' THEN 'pending'
+                                            ELSE case_suggestions.status END,
                               updated_at = now()
                        RETURNING (xmax = 0) AS inserted""",
                     (uuid.uuid4(), cid, bid, sg["kind"], sg["key"], json.dumps(sg.get("payload") or {}),
                      bool(sg.get("involves_filing_or_deadline")))).fetchone()
                 new += 1 if row and row["inserted"] else 0
+            conn.execute(
+                """UPDATE case_suggestions SET status = 'closed', updated_at = now()
+                    WHERE case_id = %s AND status = 'pending' AND brief_id <> %s""", (cid, bid))
             conn.commit()
         return new
+
+    def conflict_choices_sync(self, case_id: str) -> dict[str, str]:
+        """Conflict key -> the advocate's choice, for every conflict decided so far."""
+        cid = _as_uuid(case_id)
+        if cid is None:
+            return {}
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            return self._choices(conn, cid)
+
+    @staticmethod
+    def _choices(conn, cid) -> dict[str, str]:
+        rows = conn.execute(
+            """SELECT key, choice FROM case_suggestions
+                WHERE case_id = %s AND kind = %s AND status = 'approved' AND choice IS NOT NULL""",
+            (cid, KIND_CONFLICT)).fetchall()
+        return {r["key"]: r["choice"] for r in rows}
 
     # suggestions, owner side -------------------------------------------------
 
@@ -1612,9 +1755,12 @@ class CaseStore:
         return await asyncio.to_thread(self._get_suggestion_sync, case_id, suggestion_id, owner_user_id)
 
     def _decide_suggestion_sync(self, case_id: str, suggestion_id: str, owner_user_id: str, *, status: str,
-                                decided_by: str, decided_role: Optional[str] = None,
-                                note: Optional[str] = None) -> Optional[dict]:
-        if status not in (SUGGESTION_APPROVED, SUGGESTION_REJECTED):
+                                decided_by: Optional[str], decided_role: Optional[str] = None,
+                                note: Optional[str] = None, choice: Optional[str] = None) -> Optional[dict]:
+        """Record a decision, or take it back (``pending``). A decision on a
+        conflict also counts the latest brief's deadlines again, in the same
+        transaction, so the brief never shows a date the advocate has dropped."""
+        if status not in (SUGGESTION_APPROVED, SUGGESTION_REJECTED, SUGGESTION_PENDING):
             return None
         cid, sid = _as_uuid(case_id), _as_uuid(suggestion_id)
         if cid is None or sid is None:
@@ -1623,24 +1769,41 @@ class CaseStore:
         with self._get_pool().connection() as conn:
             row = conn.execute(
                 """UPDATE case_suggestions s
-                      SET status = %s, decided_by = %s, decided_role = %s, decided_at = now(),
-                          decision_note = %s, updated_at = now()
+                      SET status = %s, decided_by = %s, decided_role = %s,
+                          decided_at = CASE WHEN %s THEN NULL ELSE now() END,
+                          decision_note = %s, choice = CASE WHEN s.kind = 'conflict' THEN %s::text END,
+                          updated_at = now()
                      FROM cases c
                     WHERE s.suggestion_id = %s AND s.case_id = %s AND c.case_id = s.case_id
                       AND c.owner_user_id = %s AND c.status <> 'deleted'
                 RETURNING s.*""",
-                (status, decided_by, decided_role, (note or "")[:500] or None, sid, cid, owner_user_id)).fetchone()
+                (status, decided_by, decided_role, status == SUGGESTION_PENDING, (note or "")[:500] or None,
+                 choice, sid, cid, owner_user_id)).fetchone()
+            if row and row["kind"] == KIND_CONFLICT:
+                self._rework_latest_brief(conn, cid)
             conn.commit()
         if row:
             log.info("Suggestion decided", case=str(cid)[:8], suggestion=str(sid)[:8], status=status)
         return _row_to_suggestion(row) if row else None
 
     async def decide_suggestion(self, case_id: str, suggestion_id: str, owner_user_id: str, *, status: str,
-                                decided_by: str, decided_role: Optional[str] = None,
-                                note: Optional[str] = None) -> Optional[dict]:
+                                decided_by: Optional[str], decided_role: Optional[str] = None,
+                                note: Optional[str] = None, choice: Optional[str] = None) -> Optional[dict]:
         return await asyncio.to_thread(
             lambda: self._decide_suggestion_sync(case_id, suggestion_id, owner_user_id, status=status,
-                                                 decided_by=decided_by, decided_role=decided_role, note=note))
+                                                 decided_by=decided_by, decided_role=decided_role, note=note,
+                                                 choice=choice))
+
+    def _rework_latest_brief(self, conn, cid) -> None:
+        row = conn.execute(
+            """SELECT b.brief_id, b.brief, b.meta, c.matter_type FROM case_briefs b JOIN cases c ON c.case_id = b.case_id
+                WHERE b.case_id = %s AND b.status = 'ready' AND b.brief IS NOT NULL
+                ORDER BY b.version DESC LIMIT 1 FOR UPDATE OF b""", (cid,)).fetchone()
+        if not row:
+            return
+        brief = rework_brief(row["brief"], row["meta"], self._choices(conn, cid))
+        conn.execute("UPDATE case_briefs SET brief = %s, open_deadline = %s, updated_at = now() WHERE brief_id = %s",
+                     (json.dumps(brief), _open_deadline(brief), row["brief_id"]))
 
     def case_document_keys_sync(self, case_id: str) -> list[str]:
         """Raw keys of every document row of a case (any status), for a

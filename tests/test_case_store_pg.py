@@ -74,8 +74,8 @@ def test_create_list_get_update(store):
     uuid.UUID(c["case_id"])
     assert c["status"] == "active" and c["doc_count"] == 0 and c["created_at"].tzinfo is not None
     run(store.create_case("u1", {"title": "Second"}))
-    items, total = run(store.list_cases("u1", limit=1, offset=0))
-    assert total == 2 and len(items) == 1
+    items, total, counts = run(store.list_cases("u1", limit=1, offset=0))
+    assert total == 2 and len(items) == 1 and counts["active"] == 2
     got = run(store.get_case(c["case_id"], "u1"))
     assert got and got["title"] == "Sharma v. Mehta" and got["cnr"] == "MHAU010123452026"
     upd = run(store.update_case(c["case_id"], "u1", {"stage": "filed", "status": "archived", "doc_count": 99}))
@@ -88,8 +88,8 @@ def test_cross_user_access_denied_in_sql(store):
     c = run(store.create_case("owner", {"title": "Private"}))
     assert run(store.get_case(c["case_id"], "intruder")) is None
     assert run(store.update_case(c["case_id"], "intruder", {"title": "Hijack"})) is None
-    items, total = run(store.list_cases("intruder"))
-    assert total == 0 and items == []
+    items, total, counts = run(store.list_cases("intruder"))
+    assert total == 0 and items == [] and not any(counts.values())
     assert run(store.get_case(c["case_id"], "owner"))["title"] == "Private"
 
 

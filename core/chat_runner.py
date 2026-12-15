@@ -135,6 +135,29 @@ def _role_question(i: "ChatRunnerInputs") -> dict | None:
         return None
 
 
+class _AfterAnswerQuestions:
+    """What the app may ask the user after the answer: whether they are a
+    lawyer, and, for a non-lawyer with a case, whether to recommend one (see
+    core.lawyer_offer). Created before the follow-up suggestions are worked
+    out, so the case is read meanwhile; `events` is awaited after them."""
+
+    def __init__(self, i: "ChatRunnerInputs", answer: str, offer: bool = True):
+        self._role_question = _role_question(i)
+        self._card: asyncio.Task | None = None
+        if offer:
+            from core.lawyer_offer import lawyer_offer
+            self._card = asyncio.create_task(lawyer_offer(
+                query=i.query, answer=answer, user_role=i.user_role,
+                role_asked=self._role_question is not None,
+                thread_id=i.thread_id, is_first_turn=i.is_first_turn,
+            ))
+
+    async def events(self) -> list[dict]:
+        from core.lawyer_offer import attach_offer, wait_for_card
+        card = await wait_for_card(self._card) if self._card else None
+        return attach_offer(self._role_question, card)
+
+
 # Defense-in-depth HTML stripper. The drafting validator already strips
 # HTML from drafting outputs, but ANY agent (Legislation, Judgment, Scenario,
 # Constitution/Maxim, etc.) could in principle emit HTML the frontend
@@ -448,6 +471,8 @@ async def run_chat_pipeline(
             if _clean_cached_sources:
                 yield _sse({"type": "sources", "data": _clean_cached_sources})
 
+            questions = _AfterAnswerQuestions(i, cached.response)
+
             # Generate follow-up suggestions on demand (cheap vs the full
             # agent pipeline we just avoided). Cached entries don't store
             # suggestions to keep CacheEntry simple.
@@ -461,9 +486,8 @@ async def run_chat_pipeline(
                 log.warning("Cached followup suggestions failed",
                             endpoint=i.endpoint_name, error=str(e))
 
-            _role_q = _role_question(i)
-            if _role_q:
-                yield _sse(_role_q)
+            for question in await questions.events():
+                yield _sse(question)
 
             # Persist this turn to chat history even on a cache hit — otherwise
             # Turn 2 loads empty context from Postgres and the assistant
@@ -950,6 +974,8 @@ async def run_chat_pipeline(
         yield _sse({"type": "sources", "data": all_source_metadata})
 
     if final_response:
+        # A blocked message gets no offer.
+        questions = _AfterAnswerQuestions(i, final_response, offer=not turn_is_blocked)
         try:
             suggestions = await followup_suggestions_fn(i.query, final_response, agents_used)
             if suggestions:
@@ -958,9 +984,8 @@ async def run_chat_pipeline(
             log.warning("Followup suggestions failed",
                         endpoint=i.endpoint_name, error=str(e))
 
-        _role_q = _role_question(i)
-        if _role_q:
-            yield _sse(_role_q)
+        for question in await questions.events():
+            yield _sse(question)
 
     elapsed_ms = (time.perf_counter() - start) * 1000
     log.info("Stream completed",

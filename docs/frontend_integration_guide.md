@@ -95,7 +95,8 @@ Parse JSON after `data: `.
 | 13 | `sources` | often | List of source citations (judgments, sections, etc) |
 | 14 | `followup_suggestions` | always | 3 suggested next prompts |
 | 15 | `role_question` | role not known | "Are you a lawyer or advocate?" Off unless the server sets `USER_ROLE_QUESTION=1` |
-| 16 | `done` | ✅ | Last event. Contains final metadata |
+| 16 | `lawyer_offer` | known non-lawyer with a case | "Do you want us to recommend a lawyer for your case?" Off unless the server sets `LAWYER_OFFER=1` |
+| 17 | `done` | ✅ | Last event. Contains final metadata |
 | ⚠️ | `error` | on failure | Something went wrong mid-stream |
 
 ---
@@ -289,7 +290,8 @@ Show as clickable chips that pre-fill the input.
 Sent after the answer, at most once per answer, only when the request carried no
 `user_role` and the question was not clearly a lawyer's.
 
-1. Show the question with the two options. There is no Skip.
+1. Show the question with the two options. There is no Skip: the user has to pick
+   one, so keep the message box disabled until they do.
 2. On tap, save the option's `value` on the **user's platform profile**. The AI
    backend does not store it.
 3. From then on send `user_role` (`"lawyer"` or `"non_lawyer"`) with **every**
@@ -299,6 +301,99 @@ Sent after the answer, at most once per answer, only when the request carried no
    an answer, ignore the event.
 
 `guess`, `confidence` and `signals` are for logging. Never save `guess` as the answer.
+
+When the message is about a case of the person's own, `data` also has
+`if_non_lawyer`: the card described next. If the user taps "No", show it straight
+away. If they tap "Yes, I'm a lawyer", drop it.
+
+### `lawyer_offer` — recommend a lawyer?
+```json
+{"type": "lawyer_offer", "data": {
+  "question": "Do you want us to recommend a lawyer for your case?",
+  "options": [
+    {"value": "yes", "label": "Yes, recommend a lawyer"},
+    {"value": "no", "label": "No, thanks"}
+  ],
+  "case_type": {
+    "label": "What is your case about?",
+    "options": [
+      {"value": "criminal", "label": "Criminal (police, FIR, arrest, bail)"},
+      {"value": "family", "label": "Marriage and family (divorce, maintenance, child custody)"}
+    ],
+    "suggested": "family"
+  },
+  "pin_code": {
+    "label": "Your pin code",
+    "help": "We will recommend lawyers for this type of case based on your location. ...",
+    "pattern": "^[1-9][0-9]{5}$",
+    "error": "Enter a 6-digit pin code.",
+    "from_profile": {
+      "help": "We will recommend lawyers for this type of case based on your location.",
+      "label": "Pin code on your profile",
+      "question": "Is your case in this area?",
+      "options": [
+        {"value": "yes", "label": "Yes"},
+        {"value": "no", "label": "No, it is in another area"}
+      ],
+      "other_label": "Pin code of the area where your case is",
+      "error": "Choose Yes or No."
+    }
+  },
+  "submit_label": "Find lawyers"
+}}
+```
+
+Sent after the answer when the request carried `user_role: "non_lawyer"` and the
+chat is about a case of the person's own, not a general question. The same object
+comes inside `role_question` as `if_non_lawyer` when the role is asked in the same
+turn. (`case_type.options` is shortened above; show all that are sent.)
+
+1. Show `question` with Yes and No.
+2. On Yes, show the case type dropdown with `suggested` already selected. `null`
+   means unclear: select nothing and let the user choose. Their choice is what
+   counts, not the suggestion.
+3. Below it, ask where the case is.
+   - **The profile has a pin code:** show the texts in `pin_code.from_profile`: the
+     profile's pin code, then "Is your case in this area?". On Yes, use that pin
+     code. On No, show an empty box labelled `other_label`.
+   - **The profile has none:** show `pin_code.help` and an empty box labelled
+     `pin_code.label`. Save what the user enters on their **platform profile**, so
+     next time they only confirm it. The AI backend does not store it.
+
+   Check a typed pin code against `pattern`. A pin code typed after No is where the
+   case is, not where the user lives: never save it over the one on the profile.
+4. On No, or once the form has been sent, do not show the card again in this chat,
+   even if the event comes with a later answer.
+
+5. On submit, ask for the lawyers:
+
+```
+POST /pyapi/lawyers/recommend        (JSON, same X-API-Key as the other calls)
+{"case_type": "family", "pin_code": "411001"}
+```
+```json
+{
+  "mock": true,
+  "case_type": "family",
+  "case_type_label": "Marriage and family (divorce, maintenance, child custody)",
+  "lawyers": [
+    {"id": "sample-002", "name": "Adv. Meera (Sample)", "profile_url": null, "city": "Pune",
+     "practice_areas": ["Marriage and family (divorce, maintenance, child custody)"],
+     "languages": ["English", "Hindi", "Marathi"], "years_experience": 17,
+     "nearness": "nearby", "nearness_label": "Near you"}
+  ],
+  "message": null
+}
+```
+
+Up to 5 lawyers, nearest first; show them in the order sent. When nobody matches,
+`lawyers` is empty and `message` is the text to show. `422` means the case type or
+pin code is not valid, `503` that no lawyer list is connected.
+
+**The lawyers are sample data for now** (`mock: true`, names ending in
+"(Sample)"), served only where the server sets `LAWYER_DIRECTORY=mock`. Real
+lawyers will come in the same shape with `mock: false`. Never show a reply with
+`mock: true` to real users.
 
 ### `done` — stream ended
 ```json

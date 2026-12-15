@@ -10,8 +10,10 @@
 3. one guarded model call (``core/case_brief_llm.py``);
 4. the filter (``core/case_brief_filter.py``) grounds every cite, applies the
    D1 / D3 rules, runs the deadline arithmetic, extracts suggestions;
-5. store the brief (sections, checks, usage) as ``ready`` and upsert the
-   suggestions as ``pending`` (E2: a key already decided keeps its decision).
+5. put the advocate's earlier choices on conflicts the new brief still shows,
+   store the brief (sections, checks, usage) as ``ready`` and upsert the
+   suggestions as ``pending`` (E2: a key already decided keeps its decision; a
+   pending one this brief no longer raises is closed).
 
 A model, parse or storage failure marks the brief ``failed`` with a code the
 advocate can see; nothing is quietly substituted. The job may be retried on
@@ -23,12 +25,13 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import date, datetime, timezone
+from datetime import date
 from typing import Any, Callable, Optional
 
 from core.case_brief_filter import apply_filter
 from core.case_brief_llm import BriefLLMResult, BriefModelError, BriefParseError, call_brief_model, resolve_model
 from core.case_brief_prompt import Pack, build_pack, build_prompt
+from core.case_deadlines import apply_choices, india_today
 from core.case_ingest import parse_sidecar
 from core.case_playbook import load_playbook
 from core.case_rules import load_rules
@@ -86,7 +89,7 @@ def generate_brief(case: dict, pack: Pack, *, today: Optional[date] = None, llm:
     injected for tests; the default is the guarded Gemini call."""
     rules = load_rules()
     playbook = load_playbook(case.get("matter_type"))
-    today = today or datetime.now(timezone.utc).date()
+    today = today or india_today()
     prompt = build_prompt(case=case, rules=rules, playbook=playbook, pack=pack, today=today)
     t0 = time.monotonic()
     try:
@@ -168,7 +171,9 @@ def run_brief_job(job: dict, *, store, s3, llm: Optional[Callable] = None,
             store.finish_brief_sync(brief_id, cid, status="failed", error_code=e.code, error_detail=e.detail)
         raise
     try:
-        store.finish_brief_sync(brief_id, cid, status="ready", brief=out["brief"], checks=out["checks"],
+        brief = apply_choices(out["brief"], store.conflict_choices_sync(cid), load_playbook(case.get("matter_type")),
+                              date.fromisoformat(out["meta"]["today"]))
+        store.finish_brief_sync(brief_id, cid, status="ready", brief=brief, checks=out["checks"],
                                 meta=out["meta"])
         n = store.upsert_suggestions_sync(cid, brief_id, out["suggestions"])
     except Exception as e:                                 # noqa: BLE001 - storage

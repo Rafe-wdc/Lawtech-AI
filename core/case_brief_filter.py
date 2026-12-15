@@ -31,8 +31,9 @@ from typing import Any, Optional
 
 from core.case_brief_prompt import Pack
 from core.case_brief_schema import BriefDraft, Check, Cite
-from core.case_deadlines import compute_deadlines, month_only, parse_iso_date
+from core.case_deadlines import compute_deadlines, conflict_key, conflict_signature, month_only, parse_iso_date
 from core.case_playbook import Playbook
+from core.case_quotes import NOT_FOUND, OTHER_PAGE, PageIndex
 from core.case_rules import Rules
 
 # ------------------------------------------------------------ text screens
@@ -164,6 +165,7 @@ class _Ctx:
         self.checks: list[Check] = []
         self.unverified: list[dict] = []
         self.statute_ok = False
+        self._pages: dict[str, PageIndex] = {}
 
     def check(self, rule: str, action: str, section: str, detail: str = "") -> None:
         self.checks.append(Check(rule=rule, action=action, section=section, detail=detail[:300]))
@@ -185,10 +187,24 @@ class _Ctx:
             if page is not None and doc.unread_pages and int(page) in doc.unread_pages:
                 self.check("cite_unread_page", "removed", section, f"{label} p.{page} was not read")
                 continue
-            out.append({"doc_id": doc.doc_id, "label": label, "page": page,
-                        "quote": (d.get("quote") or "")[:240] or None,
+            quote = (d.get("quote") or "")[:240] or None
+            found, found_on = self.quote_on_page(doc, quote, page)
+            if found in (NOT_FOUND, OTHER_PAGE):
+                self.check("quote_" + found, "flagged", section, f"{label} p.{page}" +
+                           (f", found on p.{found_on}" if found == OTHER_PAGE else ""))
+            out.append({"doc_id": doc.doc_id, "label": label, "page": page, "quote": quote,
+                        "quote_check": found, "quote_found_on": found_on if found == OTHER_PAGE else None,
                         "ocr": bool(page is not None and int(page) in doc.ocr_page_set)})
         return out
+
+    def quote_on_page(self, doc, quote: Optional[str], page) -> tuple[Optional[str], Optional[int]]:
+        """Are the quoted words on the cited page, as the system read it? A plain
+        text comparison; the cite is kept either way and only marked."""
+        if not quote:
+            return None, None
+        if doc.label not in self._pages:
+            self._pages[doc.label] = PageIndex(doc.lines)
+        return self._pages[doc.label].check(quote, page)
 
     def ocr_flag(self, cites: list[dict]) -> Optional[str]:
         if self.rules.provisional_enabled("c3_never_trust") and any(c.get("ocr") for c in cites):
@@ -281,6 +297,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
 
     # ---- contradictions (row 7): resolved first, the deadlines read them
     contradictions = []
+    suggestions: list[dict] = []
     for c in draft.contradictions:
         a = cx.resolve(c.source_a.cites, "contradictions")
         b = cx.resolve(c.source_b.cites, "contradictions")
@@ -290,9 +307,14 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
             cx.move_unverified(f"{c.topic}: {c.source_a.statement} / {c.source_b.statement}", "contradictions",
                                "both sources must be shown with pages")
             continue
-        contradictions.append({"topic": c.topic, "source_a": {"statement": ta, "cites": a},
-                               "source_b": {"statement": tb, "cites": b},
-                               "flag": "Two sources disagree; the advocate decides which to rely on."})
+        one, two = sorted(({"statement": ta, "cites": a}, {"statement": tb, "cites": b}), key=conflict_signature)
+        item = {"topic": c.topic, "source_a": one, "source_b": two, "choice": None,
+                "flag": "Two sources disagree; the advocate decides which to rely on."}
+        item["suggestion_key"] = conflict_key(item)
+        contradictions.append(item)
+        if not any(s["key"] == item["suggestion_key"] for s in suggestions):
+            suggestions.append({"kind": "conflict", "key": item["suggestion_key"], "involves_filing_or_deadline": False,
+                                "payload": {k: v for k, v in item.items() if k != "choice"}})
 
     # ---- deadlines (row 1): code counts from the model's anchors
     anchors = []
@@ -309,17 +331,22 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
                                                  "check limitation and every other time limit yourself."}
 
     # ---- missing documents (row 2, D3 phrase) -> suggestions
-    suggestions: list[dict] = []
     known_elements = {e.id for e in playbook.active_elements(on)} if playbook else set()
     missing = []
+    taken: set[str] = set()
     for m in draft.missing_documents:
         name = m.name.strip()
         if not name:
             continue
+        # the key follows the paper, not the wording; two of one sort in the same brief keep their own names
+        key = _key("missing_document", (playbook.paper_sort(name) if playbook else None) or name)
+        if key in taken:
+            key = _key("missing_document", name)
+        taken.add(key)
         el = m.element if m.element in known_elements else None
         item = {"name": name, "statement": f"{name}: {ph['absent_document']}", "element": el,
                 "why_it_matters": _without_lead(m.why_it_matters, ph["absent_document"]), "who_can_supply": m.who_can_supply, "priority": m.priority,
-                "approval_status": "pending", "suggestion_key": _key("missing_document", name)}
+                "approval_status": "pending", "suggestion_key": key}
         missing.append(item)
         suggestions.append({"kind": "missing_document", "key": item["suggestion_key"], "payload": item,
                             "involves_filing_or_deadline": False})
@@ -328,7 +355,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         # this case type. Never invent a checklist."
         if missing:
             cx.check("a2_no_checklist", "removed", "missing_documents", f"{len(missing)} item(s)")
-        missing, suggestions = [], []
+        missing, suggestions = [], [s for s in suggestions if s["kind"] != "missing_document"]
     sec["missing_documents"] = {"items": missing} if playbook else \
         {"items": [], "available": False, "note": f"{NO_CHECKLIST} Missing documents are not listed."}
 

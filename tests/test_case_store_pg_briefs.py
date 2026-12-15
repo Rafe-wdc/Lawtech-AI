@@ -143,3 +143,108 @@ def test_suggestions_carry_decisions_across_briefs_and_purge_blanks_them(store):
                          (cid,)).fetchall()
     assert b["brief"] is None and b["checks"] == [] and b["purged_at"]
     assert all(r["payload"] == {} and r["decision_note"] is None for r in s)
+
+
+# ---- 15 Dec 2026: list screen, undo, closing, conflicts (schema v5)
+
+def _finish_brief(store, cid, owner, brief, meta=None, suggestions=()):
+    b = run(store.request_brief(cid, owner, max_attempts=3))
+    while True:
+        job = store.claim_job_sync("w1", 60, types=("brief",))
+        assert job is not None and store.finish_job_sync(job["job_id"], "w1", "done")
+        if job["case_id"] == cid:
+            break
+    assert store.finish_brief_sync(b["brief_id"], cid, status="ready", brief=brief, meta=meta or {})
+    store.upsert_suggestions_sync(cid, b["brief_id"], list(suggestions))
+    return b["brief_id"]
+
+
+def _deadline(day, still_open=True):
+    return {"deadline_id": "complaint_1_month", "rule": "File the complaint within 1 month", "computed_date": day,
+            "status": "computed", "still_open": still_open}
+
+
+def test_list_tabs_search_and_next_deadline_in_sql(store):
+    from datetime import date
+    today, owner = date(2026, 6, 1), "lister"
+
+    def mk(title, **kw):
+        return run(store.create_case(owner, {"title": title, **kw}))["case_id"]
+    soon, later, plain, old = mk("Soon v. X", opposite_party="Zenith Realty"), mk("Later v. Y", cnr="MHPU010012342026"), \
+        mk("50%_off v. Z", matter_type="matrimonial"), mk("Old")
+    run(store.update_case(old, owner, {"status": "archived"}))
+    missing = [{"kind": "missing_document", "key": "m", "payload": {}}, {"kind": "next_step", "key": "n", "payload": {}}]
+    _ready_doc(store, soon, owner)
+    _ready_doc(store, later, owner)
+    _finish_brief(store, soon, owner, {"deadlines": [_deadline("2026-06-10"), _deadline("2026-06-02", False)]})
+    _finish_brief(store, later, owner, {"deadlines": [_deadline("2026-09-10")]}, suggestions=missing[1:])
+
+    def ids(**kw):
+        items, total, _ = run(store.list_cases(owner, today=today, **kw))
+        assert total == len(items)
+        return {i["case_id"] for i in items}
+    assert ids() == {soon, later, plain, old} and ids(view="archived") == {old}
+    assert ids(view="active") == {soon, later, plain} and ids(view="brief_ready") == {soon, later}
+    assert ids(view="needs_attention") == {soon} and ids(view="processing") == set()
+    items, _, counts = run(store.list_cases(owner, today=today, q="zenith"))
+    assert counts == {"active": 1, "archived": 0, "needs_attention": 1, "processing": 0, "brief_ready": 1}
+    assert items[0]["next_deadline"] == {"deadline_id": "complaint_1_month", "rule": "File the complaint within 1 month",
+                                         "date": "2026-06-10", "uncertain": False, "days_left": 9}
+    assert items[0]["brief"]["version"] == 1 and items[0]["opposite_party"] == "Zenith Realty"
+    assert ids(q="50%_off") == {plain} and ids(q="%") == {plain} and ids(q="_") == {plain}
+    assert ids(q="mhpu 0100-1234") == {later} and ids(matter_type="matrimonial") == {plain}
+    # a later brief in progress keeps the ready one's deadline; a missing paper raises attention
+    run(store.request_brief(later, owner, max_attempts=3))
+    row = next(i for i in run(store.list_cases(owner, today=today))[0] if i["case_id"] == later)
+    assert row["brief"]["status"] == "queued" and row["next_deadline"]["date"] == "2026-09-10"
+    assert row["suggestions_pending"] == 1 and row["needs_attention"] is False and ids(view="processing") == {later}
+    page, total, _ = run(store.list_cases(owner, limit=1, offset=1, today=today))
+    assert total == 4 and len(page) == 1
+
+
+def test_undo_closing_and_conflict_choice_in_sql(store):
+    c = run(store.create_case("u1", {"title": "T", "matter_type": "cheque_dishonour_ni138"}))
+    cid = c["case_id"]
+    _ready_doc(store, cid)
+    card = {"statement": "Delivered on 14 May 2026", "cites": [{"doc_id": "a", "label": "D1", "page": 2}]}
+    sheet = {"statement": "Delivered on 20 May 2026", "cites": [{"doc_id": "b", "label": "D2", "page": 1}]}
+    conflict = {"suggestion_key": "c1", "topic": "Delivery", "source_a": card, "source_b": sheet, "choice": None}
+    brief = {"sections": [{"id": "facts", "content": {"contradictions": [conflict]}},
+                          {"id": "deadlines", "content": {"rows": []}}], "deadlines": [],
+             "anchors": [{"kind": "notice_receipt_date", "date": "2026-05-14", "certainty": "document", "basis": "",
+                          "cites": card["cites"]}]}
+    meta = {"playbook_id": "cheque_dishonour_ni138", "matter_type": "cheque_dishonour_ni138", "today": "2026-06-01"}
+    sg = [{"kind": "conflict", "key": "c1", "payload": {"topic": "Delivery"}},
+          {"kind": "missing_document", "key": "m1", "payload": {"name": "AD card"}}]
+    _finish_brief(store, cid, "u1", brief, meta, sg)
+    by_key = {s["key"]: s for s in run(store.list_suggestions(cid, "u1"))}
+    sid = by_key["c1"]["suggestion_id"]
+
+    def pay():
+        rows = run(store.get_brief(cid, "u1"))["brief"]["deadlines"]
+        return next(r for r in rows if r["deadline_id"] == "payment_15_days")
+    out = run(store.decide_suggestion(cid, sid, "u1", status="approved", decided_by="u1", choice="b"))
+    assert out["choice"] == "b" and store.conflict_choices_sync(cid) == {"c1": "b"}
+    assert pay()["counted_from_date"] == "2026-05-20" and pay()["status"] == "computed"
+    row = next(i for i in run(store.list_cases("u1"))[0] if i["case_id"] == cid)
+    assert row["next_deadline"]["date"] == "2026-07-05" and row["conflicts_pending"] == 0
+    out = run(store.decide_suggestion(cid, sid, "u1", status="pending", decided_by=None))
+    assert out["status"] == "pending" and out["choice"] is None and out["decided_at"] is None
+    assert pay()["counted_from_date"] == "2026-05-14" and store.conflict_choices_sync(cid) == {}
+    # a choice never lands on anything that is not a conflict
+    m = by_key["m1"]["suggestion_id"]
+    assert run(store.decide_suggestion(cid, m, "u1", status="approved", decided_by="u1", choice="a"))["choice"] is None
+    run(store.decide_suggestion(cid, m, "u1", status="pending", decided_by=None))
+    # the next brief raises neither: both close; the one after raises the paper again
+    _finish_brief(store, cid, "u1", brief, meta)
+    assert {s["status"] for s in run(store.list_suggestions(cid, "u1"))} == {"closed"}
+    _finish_brief(store, cid, "u1", brief, meta, sg[1:])
+    assert {s["key"]: s["status"] for s in run(store.list_suggestions(cid, "u1"))} == {"c1": "closed", "m1": "pending"}
+    # purge leaves no text in the new columns either
+    run(store.update_case(cid, "u1", {"opposite_party": "Someone"}))
+    run(store.soft_delete_case(cid, "u1", purge_after_days=0))
+    store.purge_case_rows_sync(cid, 0)
+    with store._get_pool().connection() as conn:
+        left = conn.execute("SELECT opposite_party FROM cases WHERE case_id = %s", (cid,)).fetchone()
+        dls = conn.execute("SELECT open_deadline FROM case_briefs WHERE case_id = %s", (cid,)).fetchall()
+    assert left["opposite_party"] == "" and all(r["open_deadline"] is None for r in dls)

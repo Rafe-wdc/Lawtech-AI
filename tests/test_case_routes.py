@@ -106,7 +106,9 @@ def test_meta_lists_suggestions(client):
     r = client.get("/pyapi/cases/meta", headers=auth_headers("u1"))
     assert r.status_code == 200
     body = r.json()
-    assert {"value": "cheque_dishonour_ni138", "label": "Cheque dishonour (s.138 NI Act)"} in body["matter_types"]
+    assert body["matter_types"][0] == {"value": "cheque_dishonour_ni138", "label": "Cheque dishonour (s.138 NI Act)",
+                                       "has_checklist": True}
+    assert sum(m["has_checklist"] for m in body["matter_types"]) == 1       # the others have no checklist yet
     assert body["limits"]["title_max"] == 200
 
 

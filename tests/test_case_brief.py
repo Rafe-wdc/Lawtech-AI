@@ -323,10 +323,10 @@ def test_other_return_reason_is_met_flagged_not_a_verdict():
 def test_suggestions_are_pending_and_filing_steps_are_marked(filtered):
     sg = filtered["suggestions"]
     kinds = sorted(s["kind"] for s in sg)
-    assert kinds == ["client_question", "missing_document", "next_step", "next_step"]
+    assert kinds == ["client_question", "conflict", "missing_document", "next_step", "next_step"]
     filing = [s for s in sg if s["kind"] == "next_step" and s["involves_filing_or_deadline"]]
     assert len(filing) == 1 and "complaint" in filing[0]["payload"]["action"].lower()
-    assert all(s["payload"]["approval_status"] == "pending" for s in sg)
+    assert all(s["payload"]["approval_status"] == "pending" for s in sg if s["kind"] != "conflict")
     assert all(s["key"] for s in sg) and len({s["key"] for s in sg}) == len(sg)
     q = _section(filtered, "questions_for_client")["items"][0]
     assert q["question_local"] and q["delivery"] == "internal_only"
@@ -536,7 +536,7 @@ def test_brief_end_to_end_through_routes_and_worker(env):
     assert {r["doc_id"] for r in inv} == doc_ids
     # status + lists
     st = env.client.get(f"/pyapi/cases/{cid}/status", headers=U1).json()
-    assert st["brief"]["status"] == "ready" and st["suggestions_pending"] == 4
+    assert st["brief"]["status"] == "ready" and st["suggestions_pending"] == 5
     lst = env.client.get(f"/pyapi/cases/{cid}/briefs", headers=U1).json()
     assert lst["total"] == 1 and "brief" not in lst["items"][0]
     one = env.client.get(f"/pyapi/cases/{cid}/briefs/{b['brief_id']}", headers=U1)
@@ -560,7 +560,7 @@ def test_the_owner_decides_on_every_suggestion(env):
     env.client.post(f"/pyapi/cases/{cid}/brief", headers=U1)
     assert env.worker.run_once() == "done"
     lst = env.client.get(f"/pyapi/cases/{cid}/suggestions", headers=U1).json()
-    assert lst["total"] == 4 and lst["counts"] == {"pending": 4}
+    assert lst["total"] == 5 and lst["counts"] == {"pending": 5}
     by_kind = {}
     for it in lst["items"]:
         by_kind.setdefault(it["kind"], []).append(it)
@@ -581,13 +581,13 @@ def test_the_owner_decides_on_every_suggestion(env):
     assert env.client.post(f"{base}/{uuid.uuid4()}/approve", headers=U1).status_code == 404
     # filters + counts
     pend = env.client.get(f"{base}?status=pending", headers=U1).json()
-    assert pend["total"] == 1 and pend["counts"] == {"approved": 2, "rejected": 1, "pending": 1}
+    assert pend["total"] == 2 and pend["counts"] == {"approved": 2, "rejected": 1, "pending": 2}
     assert env.client.get(f"{base}?status=bogus", headers=U1).status_code == 422
     # another owner sees nothing
     assert env.client.get(base, headers=auth_headers("u2")).status_code == 404
     assert env.client.post(f"{base}/{md['suggestion_id']}/approve",
                            headers=auth_headers("u2")).status_code == 404
-    assert env.client.get(f"/pyapi/cases/{cid}/status", headers=U1).json()["suggestions_pending"] == 1
+    assert env.client.get(f"/pyapi/cases/{cid}/status", headers=U1).json()["suggestions_pending"] == 2
     actions = [a["action"] for a in env.store.audit]
     assert "suggestion_approve" in actions and "suggestion_reject" in actions
 

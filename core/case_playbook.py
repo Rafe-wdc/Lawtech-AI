@@ -9,6 +9,7 @@ Slice 4, review stage: nothing on the request path imports this yet.
 """
 from __future__ import annotations
 
+import re
 from datetime import date
 from functools import lru_cache
 from typing import Literal, Optional
@@ -82,6 +83,22 @@ class DocumentGroup(BaseModel):
     proves: list[str] = Field(..., min_length=1)
     lawyer_answer: Optional[str] = None
     items: list[DocumentItem] = Field(..., min_length=1)
+
+
+class PaperSort(BaseModel):
+    """How to recognise one sort of paper by the name a brief gives it. The
+    wording changes from run to run ("Bank Return Memo", "Original Bank Return
+    Memo"); the advocate's approve or reject has to stay with the paper."""
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(..., pattern=r"^[a-z][a-z0-9_]{1,63}$")
+    pattern: str = Field(..., min_length=1)      # searched in the name, any case
+    reference: Optional[str] = None              # a number or date that tells two of the same sort apart
+
+    @model_validator(mode="after")
+    def _compiles(self) -> "PaperSort":
+        re.compile(self.pattern)
+        re.compile(self.reference or "")
+        return self
 
 
 class Period(BaseModel):
@@ -180,6 +197,7 @@ class Playbook(BaseModel):
     display: Display = Field(default_factory=Display)
     elements: list[Element] = Field(..., min_length=1)
     documents: list[DocumentGroup] = Field(default_factory=list)
+    paper_sorts: list[PaperSort] = Field(default_factory=list)      # first match wins
     deadlines: list[Deadline] = Field(default_factory=list)
     defences: list[Defence] = Field(default_factory=list)
     stages: list[Stage] = Field(default_factory=list)
@@ -233,6 +251,14 @@ class Playbook(BaseModel):
             if e.id == element_id:
                 return e
         raise KeyError(element_id)
+
+    def paper_sort(self, name: str) -> Optional[str]:
+        """A name for the paper that does not depend on the wording, or None."""
+        for p in self.paper_sorts:
+            if re.search(p.pattern, name, re.I):
+                refs = sorted(set(re.findall(p.reference, name))) if p.reference else []
+                return " ".join([p.id, *refs])
+        return None
 
     def documents_for(self, element_id: str) -> list[DocumentItem]:
         out: list[DocumentItem] = []

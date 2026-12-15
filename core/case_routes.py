@@ -24,7 +24,10 @@ Slice 4: ``POST /{case_id}/brief`` queues one brief (202; 409 while one is
 in flight or when no document is ready), the worker fills it, ``GET
 /{case_id}/brief`` returns the latest with its status. Suggestions (missing
 documents, next steps, client questions) are ``pending`` until the case's
-owner approves or rejects them. There are no roles: a case is visible to its
+owner approves or rejects them, and ``reopen`` takes a decision back. A
+``conflict`` (two papers disagree) is approved with the side the advocate
+relies on; the brief's deadlines are then counted again from it, without
+asking the model. There are no roles: a case is visible to its
 owner only, so ownership is the whole check (product decision, 15 Dec 2026).
 
 The router is built by a factory so the gateway can pass its slowapi limiter
@@ -44,28 +47,29 @@ from config.case_types import MATTER_TYPES, SIDES, STAGES, as_suggestions
 from core import settings as _settings
 from core.auth import require_user_key
 from core.case_auth import resolve_case_user
+from core.case_deadlines import CHOICES, india_today, refresh_days_left
 from core.case_models import (
-    CASE_NUMBER_MAX, CNR_MAX, FILENAME_MAX, OBJECTIVE_MAX, SHORT_MAX, SLUG_MAX, TITLE_MAX,
+    CASE_NUMBER_MAX, CNR_MAX, FILENAME_MAX, LIST_MAX_LIMIT, OBJECTIVE_MAX, SHORT_MAX, SLUG_MAX, TITLE_MAX,
     BriefListOut, BriefOut, BriefRequestOut,
-    CaseCreate, CaseDeleteOut, CaseListOut, CaseMetaOut, CaseOut, CaseStatusOut, CaseUpdate,
+    CaseCreate, CaseDeleteOut, CaseListOut, CaseMetaOut, CaseOut, CaseSearchIn, CaseStatusOut, CaseUpdate,
     DocumentCompleteOut, DocumentDeleteOut, DocumentListOut, DocumentOut, DocumentPresignIn,
     DocumentPresignOut, DownloadOut, SuggestionDecisionIn, SuggestionListOut, SuggestionOut,
 )
+from core.case_playbook import load_playbook
 from core.case_s3 import get_case_s3, raw_key
 from core.case_sniff import SNIFF_BYTES, SUPPORTED_TYPES, canonical_mime, is_media_ext, matches, sanitise_filename
 from core.case_store import (
     ACTION_BRIEF_REQUEST, ACTION_CASE_CREATE, ACTION_CASE_DELETE, ACTION_CASE_UPDATE,
     ACTION_DOC_COMPLETE, ACTION_DOC_DELETE, ACTION_DOC_DOWNLOAD, ACTION_DOC_PRESIGN,
-    ACTION_SUGGESTION_APPROVE, ACTION_SUGGESTION_REJECT,
-    DOC_FAILED, DOC_QUEUED, DOC_UNSUPPORTED, DOC_UPLOADING,
-    SUGGESTION_APPROVED, SUGGESTION_REJECTED, SUGGESTION_STATUSES,
+    ACTION_SUGGESTION_APPROVE, ACTION_SUGGESTION_REJECT, ACTION_SUGGESTION_REOPEN, CASE_VIEWS,
+    DOC_FAILED, DOC_QUEUED, DOC_UNSUPPORTED, DOC_UPLOADING, KIND_CONFLICT,
+    SUGGESTION_APPROVED, SUGGESTION_PENDING, SUGGESTION_REJECTED, SUGGESTION_STATUSES,
     CaseLimitError, CaseStoreProtocol, get_case_store,
 )
 from core.logger import get_logger, get_request_id, short_err
 
 log = get_logger("CaseRoutes")
 
-LIST_MAX_LIMIT = 200
 DOC_LIST_MAX_LIMIT = 500
 
 
@@ -148,7 +152,8 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
     @_rl
     async def case_meta(request: Request, user_id: str = Depends(resolve_case_user)):
         return CaseMetaOut(
-            matter_types=as_suggestions(MATTER_TYPES),
+            matter_types=[{**m, "has_checklist": load_playbook(m["value"]) is not None}
+                          for m in as_suggestions(MATTER_TYPES)],
             stages=as_suggestions(STAGES),
             sides=as_suggestions(SIDES),
             limits={
@@ -182,11 +187,37 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         request: Request,
         limit: int = Query(50, ge=1, le=LIST_MAX_LIMIT),
         offset: int = Query(0, ge=0),
+        view: Optional[str] = Query(None, max_length=20),
+        matter_type: Optional[str] = Query(None, max_length=SLUG_MAX),
         user_id: str = Depends(resolve_case_user),
         store: CaseStoreProtocol = Depends(get_case_store),
     ):
-        items, total = await store.list_cases(user_id, limit=limit, offset=offset)
-        return CaseListOut(items=items, total=total, limit=limit, offset=offset)
+        """``view`` is one tab of the list screen (omitted: every case that is
+        not deleted). ``counts`` covers every tab. To search by words, POST
+        ``/search``: names never go in the address, which servers log."""
+        return await _list_page(store, user_id, limit=limit, offset=offset, view=view, q=None, matter_type=matter_type)
+
+    @router.post("/search", response_model=CaseListOut)
+    @_rl
+    async def search_cases(
+        request: Request,
+        body: CaseSearchIn,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        """The same list, narrowed by words in the title, client, opposite
+        party, case number or CNR."""
+        return await _list_page(store, user_id, **body.model_dump())
+
+    async def _list_page(store, user_id: str, *, limit: int, offset: int, view: Optional[str], q: Optional[str],
+                         matter_type: Optional[str]) -> CaseListOut:
+        if view is not None and view not in CASE_VIEWS:
+            raise HTTPException(status_code=422, detail={"code": "bad_view", "allowed": list(CASE_VIEWS)})
+        items, total, counts = await store.list_cases(user_id, limit=limit, offset=offset, view=view, q=q,
+                                                      matter_type=matter_type)
+        for it in items:
+            it["has_checklist"] = load_playbook(it["matter_type"]) is not None
+        return CaseListOut(items=items, total=total, limit=limit, offset=offset, counts=counts)
 
     @router.get("/{case_id}", response_model=CaseOut)
     @_rl
@@ -477,7 +508,7 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         if brief is None:
             raise _not_found("Brief")
         await store.record_view(brief["case_id"], user_id, _req_id(request), _view_window_sec())
-        return brief
+        return {**brief, "brief": refresh_days_left(brief["brief"], india_today())}
 
     @router.get("/{case_id}/briefs", response_model=BriefListOut)
     @_rl
@@ -506,7 +537,7 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         if brief is None:
             raise _not_found("Brief")
         await store.record_view(brief["case_id"], user_id, _req_id(request), _view_window_sec())
-        return brief
+        return {**brief, "brief": refresh_days_left(brief["brief"], india_today())}
 
     # ---- slice 4: suggestions (approval queue) ------------------------------
 
@@ -533,9 +564,18 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
 
     async def _decide(request: Request, case_id: str, suggestion_id: str, body: Optional[SuggestionDecisionIn],
                       user_id: str, store: CaseStoreProtocol, *, approve: bool):
+        choice = body.choice if body else None
+        sg = await store.get_suggestion(case_id, suggestion_id, user_id)
+        if sg is None:
+            raise _not_found("Suggestion")
+        needs_choice = approve and sg["kind"] == KIND_CONFLICT
+        if needs_choice and choice is None:
+            raise HTTPException(status_code=422, detail={"code": "choice_required", "allowed": list(CHOICES)})
+        if choice is not None and not needs_choice:
+            raise HTTPException(status_code=422, detail={"code": "choice_not_allowed", "kind": sg["kind"]})
         new_status = SUGGESTION_APPROVED if approve else SUGGESTION_REJECTED
         out = await store.decide_suggestion(case_id, suggestion_id, user_id, status=new_status, decided_by=user_id,
-                                            note=body.note if body else None)
+                                            note=body.note if body else None, choice=choice)
         if out is None:
             raise _not_found("Suggestion")
         await store.record_audit(out["case_id"], user_id,
@@ -566,5 +606,23 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         store: CaseStoreProtocol = Depends(get_case_store),
     ):
         return await _decide(request, case_id, suggestion_id, body, user_id, store, approve=False)
+
+    @router.post("/{case_id}/suggestions/{suggestion_id}/reopen", response_model=SuggestionOut)
+    @_rl
+    async def reopen_suggestion(
+        request: Request,
+        case_id: str,
+        suggestion_id: str,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        """Undo: the suggestion is pending again and its decision is gone."""
+        out = await store.decide_suggestion(case_id, suggestion_id, user_id, status=SUGGESTION_PENDING,
+                                            decided_by=None)
+        if out is None:
+            raise _not_found("Suggestion")
+        await store.record_audit(out["case_id"], user_id, ACTION_SUGGESTION_REOPEN,
+                                 object_id=out["suggestion_id"], request_id=_req_id(request))
+        return out
 
     return router

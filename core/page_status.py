@@ -63,6 +63,9 @@ class PageStatus:
     failed: list[int] = field(default_factory=list)
     late: list[int] = field(default_factory=list)
     pending: list[int] = field(default_factory=list)
+    # No text of it could be loaded on this turn: nothing in the answer comes
+    # from this document.
+    unopened: bool = False
 
     @property
     def not_read(self) -> int:
@@ -70,7 +73,7 @@ class PageStatus:
 
     @property
     def incomplete(self) -> bool:
-        return self.not_read > 0
+        return self.unopened or self.not_read > 0
 
 
 def page_ranges(pages) -> str:
@@ -143,6 +146,8 @@ def _of_total(n: int, st: PageStatus) -> str:
 
 
 def _file_clause(st: PageStatus) -> str:
+    if st.unopened:
+        return f"\"{st.name}\": could not be opened"
     bits: list[str] = []
     if st.pending:
         bits.append(f"{_of_total(len(st.pending), st)} still being read "
@@ -185,6 +190,15 @@ def pages_not_read_note(statuses: list[PageStatus], *, kind: str = "answer") -> 
                      "time; the pages already read are kept.")
     if failed:
         after.append("Pages that could not be read need a clearer copy.")
+    if any(s.unopened for s in todo):
+        after.append("Send a file that could not be opened again, then repeat "
+                     "the request.")
+        if all(s.unopened for s in todo):
+            return (
+                f"> ⚠ {NOTE_LEAD} This {what} does not use every document on "
+                f"this thread. {files}. Nothing in it is reflected here. "
+                f"{' '.join(after)}\n\n---\n\n"
+            )
     return (
         f"> ⚠ {NOTE_LEAD} This {what} is not a complete review of the "
         f"documents: it is based only on the pages that were read. {files}. "
@@ -193,11 +207,20 @@ def pages_not_read_note(statuses: list[PageStatus], *, kind: str = "answer") -> 
     )
 
 
+UNOPENED_HEADER = (
+    "[READING STATUS: this document could not be opened and none of its text is "
+    "here. Do not state or imply that it was read or reviewed, and do not guess "
+    "what it contains.]"
+)
+
+
 def reading_status_header(st: PageStatus) -> str:
     """One line in front of a document's text in a model prompt. Empty when
     every page was read."""
     if not st.incomplete:
         return ""
+    if st.unopened:
+        return UNOPENED_HEADER
     parts: list[str] = []
     def _verb(pages, plural: str, single: str) -> str:
         return single if len(set(pages)) == 1 else plural

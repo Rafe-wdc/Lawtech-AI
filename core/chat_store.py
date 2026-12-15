@@ -872,6 +872,20 @@ class _SqliteChatHistoryStore:
         finally:
             conn.close()
 
+    def expired_collections(self, ttl_days: int) -> list[str]:
+        """Collections of files recorded more than `ttl_days` ago."""
+        self._ensure_schema()
+        conn = self._get_connection()
+        try:
+            rows = conn.execute("""
+                SELECT DISTINCT chromadb_collection FROM thread_files
+                WHERE chromadb_collection <> ''
+                  AND datetime(created_at) < datetime('now', ?)
+            """, (f"-{int(ttl_days)} days",)).fetchall()
+            return [r["chromadb_collection"] for r in rows]
+        finally:
+            conn.close()
+
     async def load_thread_files(self, thread_id: str) -> list[dict]:
         """Async wrapper for loading all thread file records."""
         return await asyncio.to_thread(self._load_thread_files_sync, thread_id)
@@ -2553,6 +2567,18 @@ class _PostgresChatHistoryStore:
                 ORDER BY created_at ASC
             """, (thread_id,)).fetchall()
         return [dict(r) for r in rows]
+
+    def expired_collections(self, ttl_days: int) -> list[str]:
+        self._ensure_schema()
+        from psycopg.rows import dict_row
+        with self._get_pool().connection() as conn:
+            conn.row_factory = dict_row
+            rows = conn.execute("""
+                SELECT DISTINCT chromadb_collection FROM thread_files
+                WHERE chromadb_collection <> ''
+                  AND created_at < NOW() - make_interval(days => %s)
+            """, (int(ttl_days),)).fetchall()
+        return [r["chromadb_collection"] for r in rows]
 
     async def load_thread_files(self, thread_id: str) -> list:
         return await asyncio.to_thread(self._load_thread_files_sync, thread_id)

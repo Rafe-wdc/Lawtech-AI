@@ -490,6 +490,15 @@ DEPLOYMENT.md "Background runs". Design: `Background_Runs_Implementation_Plan.md
   job behind it: queue first (`_queue_late_pages`), mark second, and keep
   the not-read-in-time marker if queuing fails. The file GC keeps the
   uploads of threads with an open job.
+- **A follow-up reads the thread's documents from their records, not from
+  ChromaDB.** `agents/memory._restore_file_context` restores
+  `thread_files.extracted_text`; the collection is only the search index for
+  a bundle too long to send whole. Nothing may delete `chroma_store/` while
+  the app runs: until 14 Dec 2026 every new web worker wiped it (gunicorn
+  replaces one every `GUNICORN_MAX_REQUESTS` requests) under the runner's
+  open database, and follow-ups were then drafted with no document text and
+  no warning. `core/file_gc.py` removes old entries by age. A document whose
+  text cannot be loaded is named in the pages-not-read note.
 - Run endpoints are owner-only when `USER_AUTH_MODE` is `optional` or
   `required` (`core/user_auth.py`; 404, not 403). `core/identity.py` is a
   different thing: it keeps the model provider out of answers.
@@ -497,7 +506,8 @@ DEPLOYMENT.md "Background runs". Design: `Background_Runs_Implementation_Plan.md
 Tests: `tests/test_run_store.py`, `test_run_worker.py`,
 `test_run_endpoints.py` (real uvicorn + runner over TCP), `test_run_outbox.py`,
 `test_run_bus.py`, `test_chat_store_run_id.py`, `test_user_auth.py`,
-`test_run_stranded_tail.py`, `test_file_ocr_jobs.py`, `test_page_status.py`. Set
+`test_run_stranded_tail.py`, `test_file_ocr_jobs.py`, `test_page_status.py`,
+`test_followup_document_text.py`. Set
 `TEST_POSTGRES_URL` to a scratch database to run the Postgres variants.
 
 ## Code Style

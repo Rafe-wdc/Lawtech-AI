@@ -206,6 +206,7 @@ def run_tests() -> int:
             print()
 
             # ---- Test 6: sweep_all aggregator ----
+            # 2 new stale dirs + the old page text in .ocr_cache (kept 7 days)
             print("--- Test 6: sweep_all() after seeding new stale dirs ---")
             _seed_dir(fake_uploads, "thread_new_stale_20d", 20)
             _seed_dir(fake_chroma, "coll_new_stale_40d", 40)
@@ -215,7 +216,7 @@ def run_tests() -> int:
                   f"errors={agg['total_errors']}")
             results.append(
                 _passed("T6 sweep_all aggregates all buckets")
-                if agg["total_removed"] == 2 and agg["total_errors"] == 0
+                if agg["total_removed"] == 3 and agg["total_errors"] == 0
                 else _failed("T6 sweep_all",
                              detail=f"agg={agg}")
             )

@@ -55,6 +55,7 @@ class ChatRunnerInputs:
     cite_appendix: bool | None = None           # Drafting: include REFERENCES & CITATIONS block
     regenerate_of: str | None = None            # Sagar bug #5: refine previous response
     user_id: str | None = None                  # app user id from the payload -> threads.user_id
+    user_role: str | None = None                # "lawyer" | "non_lawyer" from the user's profile
     run_id: str | None = None                   # background run: makes the turn save idempotent
     enable_cache: bool = True                   # /chat disables for uploads
     enable_quality_scoring: bool = True         # 10% sampling
@@ -116,6 +117,22 @@ def _queue_case_sheet_update(i: "ChatRunnerInputs", turn: int, response: str) ->
 
 def _sse(event: dict) -> str:
     return f"data: {json.dumps(event)}\n\n"
+
+
+def _role_question(i: "ChatRunnerInputs") -> dict | None:
+    """The `role_question` event for this turn, if the user should be asked
+    whether they are a lawyer (see core.user_role). Never fails a request."""
+    try:
+        from core.user_role import role_question_event
+        event = role_question_event(i.query, i.user_role)
+        if event:
+            log.info("Role question emitted", endpoint=i.endpoint_name,
+                     guess=event["data"]["guess"],
+                     confidence=event["data"]["confidence"])
+        return event
+    except Exception as e:
+        log.warning("Role question skipped", endpoint=i.endpoint_name, error=str(e))
+        return None
 
 
 # Defense-in-depth HTML stripper. The drafting validator already strips
@@ -443,6 +460,10 @@ async def run_chat_pipeline(
             except Exception as e:
                 log.warning("Cached followup suggestions failed",
                             endpoint=i.endpoint_name, error=str(e))
+
+            _role_q = _role_question(i)
+            if _role_q:
+                yield _sse(_role_q)
 
             # Persist this turn to chat history even on a cache hit — otherwise
             # Turn 2 loads empty context from Postgres and the assistant
@@ -936,6 +957,10 @@ async def run_chat_pipeline(
         except Exception as e:
             log.warning("Followup suggestions failed",
                         endpoint=i.endpoint_name, error=str(e))
+
+        _role_q = _role_question(i)
+        if _role_q:
+            yield _sse(_role_q)
 
     elapsed_ms = (time.perf_counter() - start) * 1000
     log.info("Stream completed",

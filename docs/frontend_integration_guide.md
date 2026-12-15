@@ -29,7 +29,8 @@ POST https://tool.lawttorney.com/pyapiv2/search/stream
   "Promptquery": "string (1-200000 chars)",
   "globalThreadId": "string (optional)",
   "preferred_language": "string (optional, ISO 639-1)",
-  "integration_token": "string (optional, user's JWT)"
+  "integration_token": "string (optional, user's JWT)",
+  "user_role": "lawyer | non_lawyer (optional)"
 }
 ```
 
@@ -39,6 +40,7 @@ POST https://tool.lawttorney.com/pyapiv2/search/stream
 | `globalThreadId` | string | optional | Omit for first turn (gets a new UUID + may hit cache). Pass to continue a thread. |
 | `preferred_language` | string | optional | ISO 639-1 code (`"en"`, `"hi"`, `"ta"`, etc). Overrides auto-detection. |
 | `integration_token` | string | optional | **User's JWT from the login endpoint.** Required only when you want Google Docs / Notion URL extraction. |
+| `user_role` | string | optional | `"lawyer"` or `"non_lawyer"`, from the user's platform profile. Send it with every request once known; see `role_question` below. |
 
 ### When to send `integration_token`
 
@@ -92,7 +94,8 @@ Parse JSON after `data: `.
 | 12 | `response` | always | Final synthesized response text (markdown) |
 | 13 | `sources` | often | List of source citations (judgments, sections, etc) |
 | 14 | `followup_suggestions` | always | 3 suggested next prompts |
-| 15 | `done` | ✅ | Last event. Contains final metadata |
+| 15 | `role_question` | role not known | "Are you a lawyer or advocate?" Off unless the server sets `USER_ROLE_QUESTION=1` |
+| 16 | `done` | ✅ | Last event. Contains final metadata |
 | ⚠️ | `error` | on failure | Something went wrong mid-stream |
 
 ---
@@ -270,6 +273,32 @@ Render as a citations panel below the response.
 ```
 
 Show as clickable chips that pre-fill the input.
+
+### `role_question` — is the user a lawyer?
+```json
+{"type": "role_question", "data": {
+  "question": "Are you a lawyer or advocate?",
+  "options": [
+    {"value": "lawyer", "label": "Yes, I'm a lawyer / advocate"},
+    {"value": "non_lawyer", "label": "No"}
+  ],
+  "guess": "non_lawyer", "confidence": 0.4, "signals": ["own personal matter"]
+}}
+```
+
+Sent after the answer, at most once per answer, only when the request carried no
+`user_role` and the question was not clearly a lawyer's.
+
+1. Show the question with the two options. There is no Skip.
+2. On tap, save the option's `value` on the **user's platform profile**. The AI
+   backend does not store it.
+3. From then on send `user_role` (`"lawyer"` or `"non_lawyer"`) with **every**
+   request: a JSON field on `/search/stream`, a form field on `/chat`. While it is
+   sent, the question never comes. If it is left out, the user is asked again.
+4. A replayed background run repeats its stored events. If the profile already has
+   an answer, ignore the event.
+
+`guess`, `confidence` and `signals` are for logging. Never save `guess` as the answer.
 
 ### `done` — stream ended
 ```json

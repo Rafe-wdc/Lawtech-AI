@@ -565,6 +565,10 @@ class SearchRequest(BaseModel):
     prompt_query: str = Field(..., alias="Promptquery", min_length=1, max_length=200000)
     globalThreadId: Optional[str] = None
     preferred_language: Optional[str] = None  # ISO 639-1 override (skips auto-detection)
+    # "lawyer" | "non_lawyer": the user's own answer to the role_question
+    # event, kept on their platform profile and sent with every request once
+    # known. See core/user_role.py.
+    user_role: Optional[str] = None
     # FSD JWT for Google Docs/Notion URL extraction. When set, the pipeline
     # detects integration URLs in prompt_query, checks user's connection,
     # extracts content, and injects it into the agent state.
@@ -1145,6 +1149,7 @@ async def _search_stream_events(
     cite_appendix,
     regenerate_of,
     user_id,
+    user_role: str | None = None,
     run_id: str | None = None,
     emit_thread_id: bool = True,
 ):
@@ -1163,6 +1168,7 @@ async def _search_stream_events(
         cite_appendix=cite_appendix,
         regenerate_of=regenerate_of,
         user_id=user_id,
+        user_role=user_role,
         run_id=run_id,
         enable_cache=True,
         enable_quality_scoring=True,
@@ -1216,6 +1222,7 @@ async def search_stream(data: SearchRequest, request: Request):
                 "cite_appendix": getattr(data, "cite_appendix", None),
                 "regenerate_of": getattr(data, "regenerate_of", None),
                 "parent_id": data.parent_id,
+                "user_role": data.user_role,
             },
             integration_token=getattr(data, "integration_token", None),
         )
@@ -1232,6 +1239,7 @@ async def search_stream(data: SearchRequest, request: Request):
                 cite_appendix=getattr(data, "cite_appendix", None),
                 regenerate_of=getattr(data, "regenerate_of", None),
                 user_id=_user_id,
+                user_role=data.user_role,
             ):
                 yield sse_chunk
         except (asyncio.CancelledError, GeneratorExit):
@@ -1597,6 +1605,7 @@ async def _chat_request_events(
     cite_appendix,
     regenerate_of,
     user_id,
+    user_role: str | None = None,
     run_id: str | None = None,
     emit_thread_id: bool = True,
 ):
@@ -1865,6 +1874,7 @@ async def _chat_request_events(
         cite_appendix=cite_appendix,
         regenerate_of=regenerate_of,
         user_id=(user_id or "").strip() or None,
+        user_role=user_role,
         run_id=run_id,
         enable_cache=False,   # uploads / integration context make caching unsafe
         enable_quality_scoring=True,
@@ -1892,6 +1902,7 @@ async def chat_with_files(
     regenerate_of: Optional[str] = Form(None),  # Sagar bug #5
     # The app's user id (2026-11-24): stored on the thread as its owner.
     user_id: Optional[str] = Form(None, max_length=128),
+    user_role: Optional[str] = Form(None),  # see SearchRequest.user_role
     # "Use it anyway" — the user's override for the blur gate. When true,
     # newly-uploaded images skip the sharpness check, AND any image this
     # thread whose OCR output was withheld as unreadable is retried and
@@ -2230,6 +2241,7 @@ async def chat_with_files(
                 "rejected_files": rejected_files,
                 "parent_id": ((parent_id or "").strip() or (parent_history_id or "").strip())[:32]
                              or None,
+                "user_role": user_role,
             },
             integration_token=integration_token,
             uploads=(file_tuples, page_counts, temp_paths),
@@ -2251,6 +2263,7 @@ async def chat_with_files(
                 cite_appendix=cite_appendix,
                 regenerate_of=regenerate_of,
                 user_id=user_id,
+                user_role=user_role,
             ):
                 yield _chunk
         except (asyncio.CancelledError, GeneratorExit):

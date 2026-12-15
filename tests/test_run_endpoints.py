@@ -53,6 +53,7 @@ async def fake_pipeline(inputs, build_initial_state, followup_suggestions_fn,
     """Stands in for core.chat_runner.run_chat_pipeline."""
     CALLS.append({"thread_id": inputs.thread_id, "run_id": inputs.run_id,
                   "user_id": inputs.user_id, "query": inputs.query,
+                  "user_role": inputs.user_role,
                   "skip_tid": inputs.skip_thread_id_event,
                   "file_context": inputs.file_context, "endpoint": inputs.endpoint_name})
     if not inputs.skip_thread_id_event:
@@ -362,6 +363,27 @@ class TestInlinePaths:
         assert evs[-1]["type"] == "done" and "run_id" not in evs[-1]
         assert CALLS[-1]["run_id"] is None
         assert store.latest_run("T-fb") is None
+
+
+class TestUserRole:
+    """The profile's lawyer / non-lawyer answer reaches the pipeline on both
+    endpoints, with and without background runs (core/user_role.py)."""
+
+    @pytest.mark.parametrize("background", [True, False])
+    def test_role_reaches_the_pipeline(self, store, server, runner, monkeypatch, background):
+        if not background:
+            monkeypatch.setattr(S, "BACKGROUND_RUNS", False)
+        tid = f"T-role-{background}"
+        stream(server, {"Promptquery": "role s", "globalThreadId": tid + "-s", "user_role": "lawyer"})
+        with httpx.stream("POST", server.url + "/pyapi/chat",
+                          data={"query": "role c", "globalThreadId": tid + "-c",
+                                "user_role": "non_lawyer"}, timeout=30) as r:
+            assert r.status_code == 200, r.read()
+            events_of(r)
+        got = {c["query"]: c for c in CALLS}
+        assert got["role s"]["user_role"] == "lawyer"
+        assert got["role c"]["user_role"] == "non_lawyer"
+        assert all(bool(got[q]["run_id"]) is background for q in ("role s", "role c"))
 
 
 class TestChatUploads:

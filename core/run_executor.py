@@ -77,6 +77,7 @@ class PipelineExecutor:
             cite_appendix=req.get("cite_appendix"),
             regenerate_of=req.get("regenerate_of"),
             user_id=run.user_id or None,
+            user_role=req.get("user_role"),
             run_id=run.run_id,
             emit_thread_id=False,
         )

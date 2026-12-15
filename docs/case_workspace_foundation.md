@@ -29,6 +29,9 @@ The case workspace is a feature-flagged router inside the existing API plus a se
 | `CASE_DOWNLOAD_TTL_SEC` | `300` | Life of a download URL. |
 | `CASE_PURGE_GRACE_DAYS` | `7` | Soft delete → purge job `run_after`. |
 | `CASE_JOB_MAX_ATTEMPTS` | `4` | `max_attempts` on ingest jobs created at complete. |
+| `CASE_CLIENT_UPLOAD_ENABLED` | `0` | The client upload link: the lawyer's `/upload-link` routes and the public `/pyapi/case-upload`. Needs `CASE_WORKSPACE_ENABLED` too. Keep it off for real clients until the advocate's consent wording is in `config/case_client_consent.py`. |
+| `CASE_CLIENT_LINK_DAYS` | `14` | Life of a link. |
+| `CASE_CLIENT_LINK_MAX_FILES`, `CASE_CLIENT_LINK_MAX_GB` | `100`, `2` | Caps of one link, fixed when it is made. The case's own caps still apply. |
 
 Worker (slice 3):
 
@@ -73,7 +76,7 @@ python scripts/mint_dev_jwt.py --user-id 42 --ttl 3600
 
 ## Schema
 
-Created in code by `core/case_store.py` under a transaction advisory lock, versioned in `case_schema_version`. Version 1 creates `cases`, `case_documents`, `case_jobs`, `case_audit`, `case_workers` and their indexes. Version 2 adds `case_documents.s3_etag` (plus a partial index) and `case_documents.stored`. The ETag is a **hint only**: `complete` reports a sibling with the same ETag and size as `duplicate_hint`, and the worker marks `duplicate` after it has hashed the bytes and found a `ready` sibling with the same SHA-256; extraction is never skipped on ETag + size alone (an ETag collision with different bytes is possible). `stored` is set when `complete` accepts the object and drives the caps, `doc_count` / `bytes_total` and download, so an ingest failure (object retained) and a complete-time rejection (object deleted) can both be `failed` without the accounting guessing from status. The migration backfills `stored` from the status of rows written by a version 1 server. Version 3 adds `purged_at` on `cases` and `case_documents` and `stopped_at` / `current_job_id` on `case_workers`. Version 4 (slice 4) adds `case_briefs`, `case_suggestions` and the one-brief-in-flight partial unique index on `case_jobs`. Version 5 adds `cases.opposite_party`, `case_briefs.open_deadline` (what the list screen shows without opening the brief) and `case_suggestions.choice`. To migrate, append `(6, [statements])` to `MIGRATIONS`; never edit an applied version.
+Created in code by `core/case_store.py` under a transaction advisory lock, versioned in `case_schema_version`. Version 1 creates `cases`, `case_documents`, `case_jobs`, `case_audit`, `case_workers` and their indexes. Version 2 adds `case_documents.s3_etag` (plus a partial index) and `case_documents.stored`. The ETag is a **hint only**: `complete` reports a sibling with the same ETag and size as `duplicate_hint`, and the worker marks `duplicate` after it has hashed the bytes and found a `ready` sibling with the same SHA-256; extraction is never skipped on ETag + size alone (an ETag collision with different bytes is possible). `stored` is set when `complete` accepts the object and drives the caps, `doc_count` / `bytes_total` and download, so an ingest failure (object retained) and a complete-time rejection (object deleted) can both be `failed` without the accounting guessing from status. The migration backfills `stored` from the status of rows written by a version 1 server. Version 3 adds `purged_at` on `cases` and `case_documents` and `stopped_at` / `current_job_id` on `case_workers`. Version 4 (slice 4) adds `case_briefs`, `case_suggestions` and the one-brief-in-flight partial unique index on `case_jobs`. Version 5 adds `cases.opposite_party`, `case_briefs.open_deadline` (what the list screen shows without opening the brief) and `case_suggestions.choice`. Version 6 adds `case_upload_links` (one live link per case, only the SHA-256 of its code) and `case_documents.link_id`. To migrate, append `(7, [statements])` to `MIGRATIONS`; never edit an applied version.
 
 ## Endpoints
 
@@ -121,15 +124,40 @@ Supported extensions: `pdf docx xlsx csv txt md png jpg webp` (ingested; same se
 
 Document statuses: `uploading → queued | unsupported | failed`, then (slice 3) `queued → processing → ready | duplicate | failed`, housekeeping `uploading → expired` after 24 h, and `any → deleted` on soft delete. `duplicate` is only ever set by the worker, with `duplicate_of` pointing at the `ready` document whose SHA-256 matched.
 
+## Client upload link
+
+The lawyer makes a link for a case and sends it to the client from their own email or WhatsApp. The client has no account: they open our page, agree to one paragraph, and send files into that case. We send nothing ourselves. Code: `core/case_client_upload.py`; both doors share `core/case_uploads.py`, so a file is checked, stored and read the same way whoever sent it. A document says where it came from in `source` (`lawyer` / `client`).
+
+**Lawyer's side** (under `/pyapi/cases/{case_id}`, service key + login, owner only):
+
+| Method and path | Does | Errors |
+|---|---|---|
+| `POST /upload-link` body `{"from_name"?}` | Makes a link (201). `from_name` is shown to the client. `code` is in this answer only; we keep its hash. A link made earlier for the case stops working. | 409 `case_not_active`; 404 `client_upload_off` |
+| `GET /upload-link` | Latest link: `state` (`active`, `expired`, `off`), `expires_at`, `files_received`, `bytes_received`, `last_received_at`, `first_opened_at`, `consent_at`. | 404 `no_upload_link` |
+| `DELETE /upload-link` | Switches it off. Files already received stay. | 404 `no_upload_link` |
+
+**The address the client gets** is built by the frontend: `<app>/<upload page>#<code>`. The code goes after `#` because a browser never sends that part to a server; the page reads it and passes it in the `X-Upload-Code` header. It must never be put in a path or a query string, which servers log. The page should not load third-party scripts.
+
+**Client's side** (`/pyapi/case-upload`, no service key and no login, `X-Upload-Code` on every call):
+
+| Method and path | Does | Errors |
+|---|---|---|
+| `GET` (the prefix itself) | What the page shows: `from_name`, `expires_at`, `consent` (`agreed`, `version`, `text` in `en` and `mr`), `limits` (`max_file_bytes`, `files_left`, `bytes_left`, `extensions`), `files` sent through this link. Opening it uses nothing up. | 404 `link_not_found`; 410 `link_expired`, `link_off` |
+| `POST /consent` body `{"version", "lang"}` | Records what the client agreed to. | 409 `consent_changed` (reload the page) |
+| `POST /documents/presign` | Same body as the lawyer's presign; answers `file_id` and `upload`. | 403 `consent_required`; 413 `link_file_cap`, `link_bytes_cap`, `file_too_large`; 422 `unsupported_type` |
+| `POST /documents/{file_id}/complete` | Same checks as the lawyer's complete. | 404 `file_not_found`; 409 / 422 as in Upload flow |
+
+A file is `uploading`, `received` or `rejected` to the client. Whether we could read it, or already had it, is for the lawyer only. The answers never carry the case id, title, parties or the lawyer's own files, and there is no download or delete. Received files are read automatically; a brief runs only when the lawyer asks. Calls are limited to 300 a minute per address and 120 per link (never per `X-API-Key`, which anyone can make up), so `TRUSTED_PROXY_IPS` must be set behind nginx. Deleting the case ends the link, archiving it pauses the link, and the purge blanks `from_name`.
+
 ## Tests
 
 ```
 # fast suites (no database, no AWS)
-EMBEDDING_SERVICE_URL=http://127.0.0.1:9 python -m pytest tests/test_case_jwt_auth.py tests/test_case_auth.py tests/test_case_auth_node.py tests/test_case_routes.py tests/test_case_health.py tests/test_case_sniff.py tests/test_case_s3.py tests/test_case_documents.py tests/test_case_extract.py tests/test_case_worker.py tests/test_case_brief.py tests/test_case_screens.py -q
+EMBEDDING_SERVICE_URL=http://127.0.0.1:9 python -m pytest tests/test_case_jwt_auth.py tests/test_case_auth.py tests/test_case_auth_node.py tests/test_case_routes.py tests/test_case_health.py tests/test_case_sniff.py tests/test_case_s3.py tests/test_case_documents.py tests/test_case_extract.py tests/test_case_worker.py tests/test_case_brief.py tests/test_case_screens.py tests/test_case_client_upload.py -q
 
 # Postgres-backed suites (throwaway schema per run)
 docker run --rm -d --name case-pg -e POSTGRES_PASSWORD=t -p 5433:5432 postgres:16-alpine
-TEST_POSTGRES_URL=postgresql://postgres:t@localhost:5433/postgres python -m pytest tests/test_case_store_pg.py tests/test_case_store_pg_docs.py tests/test_case_store_pg_jobs.py tests/test_case_store_pg_briefs.py -q
+TEST_POSTGRES_URL=postgresql://postgres:t@localhost:5433/postgres python -m pytest tests/test_case_store_pg.py tests/test_case_store_pg_docs.py tests/test_case_store_pg_jobs.py tests/test_case_store_pg_briefs.py tests/test_case_store_pg_links.py -q
 ```
 
 Without `TEST_POSTGRES_URL` the Postgres suites skip locally; with `CI=true` they fail. CI: `.github/workflows/ci-case-workspace.yml` starts a Postgres service and runs all the case suites (PyMuPDF, python-docx and openpyxl are installed for the extraction fixtures; Vision OCR is monkeypatched, so no credentials are needed). `tests/test_case_s3.py` checks the real boto3 parameters with `botocore.stub` (no network); `tests/case_support.FakeCaseS3` stands in for S3 everywhere else.

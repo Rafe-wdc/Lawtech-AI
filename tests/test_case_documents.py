@@ -395,8 +395,8 @@ def test_no_filename_or_content_appears_in_logs(client, store, s3):
     sentinel_name = "SENTINEL-Mehta-Notice-8821.pdf"
     sentinel_text = b"%PDF-1.4\nSENTINEL-TEXT-4471 cheque of Rs 4,70,000 dishonoured\n%%EOF\n"
     cap = _Capture()
-    from core import case_auth, case_routes, case_s3, case_store
-    loggers = [logging.getLogger(m.log._logger.name) for m in (case_routes, case_store, case_s3, case_auth)]
+    from core import case_auth, case_s3, case_store, case_uploads
+    loggers = [logging.getLogger(m.log._logger.name) for m in (case_uploads, case_store, case_s3, case_auth)]
     for lg in loggers:
         lg.addHandler(cap)
         lg.setLevel(logging.DEBUG)

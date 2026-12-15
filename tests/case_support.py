@@ -21,12 +21,13 @@ from fastapi.testclient import TestClient
 
 from core import settings as _settings
 from core.auth import require_user_key
+from core.case_client_upload import build_client_upload_router
 from core.case_routes import build_case_router
 from core.case_s3 import HeadResult, content_disposition, get_case_s3, purge_prefix_ok
 from core.case_deadlines import india_today, next_open_deadline
 from core.case_store import (
     ATTENTION_DAYS, BRIEF_COLUMNS, CASE_EDITABLE, DOC_COLUMNS, DOC_DEDUPE_TARGETS, DOC_STORED, DOC_UPLOADING,
-    JOB_BRIEF, JOB_INGEST, JOB_PURGE, SUGGESTION_COLUMNS, CaseLimitError, cnr_pattern, get_case_store,
+    JOB_BRIEF, JOB_INGEST, JOB_PURGE, LINK_ATTEMPTS_PER_FILE, LINK_COLUMNS, SUGGESTION_COLUMNS, CaseLimitError, cnr_pattern, get_case_store,
     rework_brief,
 )
 from core.jwt_auth import mint_hs256
@@ -56,6 +57,7 @@ class FakeCaseStore:
         self.workers: dict[str, dict] = {}
         self.briefs: dict[str, dict] = {}
         self.suggestions: dict[str, dict] = {}
+        self.links: list[dict] = []
         self._clock = clock or time.time
         self._tick = 0
 
@@ -190,6 +192,16 @@ class FakeCaseStore:
             raise CaseLimitError("case_doc_cap")
         if sum(d["size_bytes"] for d in reserved) + fields["size_bytes"] > max_bytes:
             raise CaseLimitError("case_bytes_cap")
+        if fields.get("link_id"):
+            link = next((self._link_out(x) for x in self.links if x["link_id"] == fields["link_id"]), None)
+            rows = [d for d in self.documents.values() if d.get("link_id") == fields["link_id"]]
+            if link is None or link["state"] != "active":
+                raise CaseLimitError("link_off")
+            if (link["files_reserved"] >= link["max_files"]
+                    or len(rows) >= link["max_files"] * LINK_ATTEMPTS_PER_FILE):
+                raise CaseLimitError("link_file_cap")
+            if link["bytes_reserved"] + fields["size_bytes"] > link["max_bytes"]:
+                raise CaseLimitError("link_bytes_cap")
         now = self._now()
         d = {k: None for k in DOC_COLUMNS}
         d.update({
@@ -197,7 +209,8 @@ class FakeCaseStore:
             "filename": fields["filename"], "ext": fields["ext"],
             "declared_mime": fields.get("declared_mime", "") or "", "sniffed_mime": "",
             "size_bytes": int(fields["size_bytes"]), "client_sha256": fields.get("client_sha256"),
-            "s3_key": fields["s3_key"], "source": fields.get("source", "lawyer"), "status": DOC_UPLOADING,
+            "s3_key": fields["s3_key"], "source": fields.get("source", "lawyer"), "link_id": fields.get("link_id"),
+            "status": DOC_UPLOADING,
             "stored": False, "kind": "", "kind_confidence": 0, "ocr_pages": 0,
             "created_at": now, "updated_at": now,
         })
@@ -251,6 +264,67 @@ class FakeCaseStore:
                               "max_attempts": max_attempts, "run_after": self._now()})
         return self._doc_out(d)
 
+    # ---- client upload link ---------------------------------------------------
+
+    def _end_links(self, case_id) -> None:
+        for x in self.links:
+            if x["case_id"] == case_id and x["revoked_at"] is None:
+                x["revoked_at"] = self._now()
+
+    def _link_out(self, x: dict) -> dict:
+        rows = [d for d in self.documents.values() if d.get("link_id") == x["link_id"]]
+        got = [d for d in rows if d["stored"] and d["status"] != "deleted"]
+        held = [d for d in rows if d["stored"] or d["status"] == DOC_UPLOADING]
+        state = ("off" if x["revoked_at"] is not None or self.cases[x["case_id"]]["status"] != "active"
+                 else "expired" if x["expires_at"] <= self._now() else "active")
+        return {**{k: x.get(k) for k in LINK_COLUMNS}, "state": state,
+                "files_received": len(got), "bytes_received": sum(d["size_bytes"] for d in got),
+                "last_received_at": max((d["created_at"] for d in got), default=None),
+                "files_reserved": len(held), "bytes_reserved": sum(d["size_bytes"] for d in held)}
+
+    async def create_upload_link(self, case_id, owner_user_id, *, token_hash, from_name, days, max_files, max_bytes):
+        c = self._case(case_id, owner_user_id)
+        if not c:
+            return None
+        if c["status"] != "active":
+            raise CaseLimitError("case_not_active")
+        self._end_links(case_id)
+        now = self._now()
+        self.links.append({"link_id": str(uuid.uuid4()), "case_id": case_id, "owner_user_id": owner_user_id,
+                           "token_hash": token_hash, "from_name": from_name, "max_files": max_files,
+                           "max_bytes": max_bytes, "created_at": now, "expires_at": now + timedelta(days=days),
+                           "revoked_at": None, "first_opened_at": None, "consent_at": None, "consent_version": None})
+        return self._link_out(self.links[-1])
+
+    async def get_upload_link(self, case_id, owner_user_id):
+        mine = [x for x in self.links if x["case_id"] == case_id] if self._case(case_id, owner_user_id) else []
+        return self._link_out(mine[-1]) if mine else None
+
+    async def close_upload_link(self, case_id, owner_user_id):
+        if self._case(case_id, owner_user_id):
+            self._end_links(case_id)
+        return await self.get_upload_link(case_id, owner_user_id)
+
+    async def resolve_upload_link(self, token_hash):
+        x = next((x for x in self.links if x["token_hash"] == token_hash), None)
+        return self._link_out(x) if x and self.cases[x["case_id"]]["status"] != "deleted" else None
+
+    def _link(self, link_id) -> dict:
+        return next(x for x in self.links if x["link_id"] == link_id)
+
+    async def open_upload_link(self, link_id):
+        x = self._link(link_id)
+        first = x["first_opened_at"] is None
+        x["first_opened_at"] = x["first_opened_at"] or self._now()
+        return first
+
+    async def consent_upload_link(self, link_id, *, version, lang):
+        self._link(link_id).update(consent_at=self._now(), consent_version=version, consent_lang=lang)
+
+    async def list_link_documents(self, link_id):
+        return [self._doc_out(d) for d in self._case_docs(self._link(link_id)["case_id"])
+                if d.get("link_id") == link_id]
+
     async def soft_delete_document(self, case_id, doc_id, owner_user_id, purge_after_days):
         d = self._doc(case_id, doc_id, owner_user_id)
         if not d:
@@ -290,6 +364,7 @@ class FakeCaseStore:
                 cancelled += 1
         c["status"] = "deleted"
         c["deleted_at"] = c["updated_at"] = self._now()
+        self._end_links(case_id)
         self.jobs.append({"job_id": str(uuid.uuid4()), "case_id": case_id, "doc_id": None, "type": JOB_PURGE,
                           "status": "queued", "priority": 200, "attempts": 0, "max_attempts": 4,
                           "run_after": self._now() + timedelta(days=purge_after_days)})
@@ -840,6 +915,10 @@ def enable_feature(monkeypatch, secret: str = TEST_SECRET, enabled: bool = True)
     monkeypatch.setattr(_settings, "CASE_DOWNLOAD_TTL_SEC", 300, raising=False)
     monkeypatch.setattr(_settings, "CASE_PURGE_GRACE_DAYS", 7, raising=False)
     monkeypatch.setattr(_settings, "CASE_WORKER_STALE_SEC", 180, raising=False)
+    monkeypatch.setattr(_settings, "CASE_CLIENT_UPLOAD_ENABLED", enabled, raising=False)
+    monkeypatch.setattr(_settings, "CASE_CLIENT_LINK_DAYS", 14, raising=False)
+    monkeypatch.setattr(_settings, "CASE_CLIENT_LINK_MAX_FILES", 100, raising=False)
+    monkeypatch.setattr(_settings, "CASE_CLIENT_LINK_MAX_GB", 2, raising=False)
 
 
 def make_client(store, s3: Optional[FakeCaseS3] = None, *, mount: bool = True) -> TestClient:
@@ -847,6 +926,7 @@ def make_client(store, s3: Optional[FakeCaseS3] = None, *, mount: bool = True) -
     app = FastAPI()
     if mount:
         app.include_router(build_case_router())
+        app.include_router(build_client_upload_router())
     # The service-key layer is existing gateway behaviour; keep tests independent
     # of whatever API_KEYS the local .env carries.
     app.dependency_overrides[require_user_key] = lambda: "test-key"

@@ -240,12 +240,40 @@ _SCHEMA_V5: list[str] = [
     "ALTER TABLE case_suggestions ADD COLUMN IF NOT EXISTS choice TEXT",
 ]
 
+_SCHEMA_V6: list[str] = [
+    # A link the lawyer sends to the client (core/case_client_upload.py). Only
+    # the SHA-256 of the code is kept. One live link per case: a new one ends
+    # the old.
+    """CREATE TABLE IF NOT EXISTS case_upload_links (
+        link_id          UUID PRIMARY KEY,
+        case_id          UUID NOT NULL REFERENCES cases(case_id),
+        owner_user_id    TEXT NOT NULL,
+        token_hash       TEXT NOT NULL UNIQUE,
+        from_name        TEXT NOT NULL DEFAULT '',
+        max_files        INTEGER NOT NULL,
+        max_bytes        BIGINT NOT NULL,
+        created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+        expires_at       TIMESTAMPTZ NOT NULL,
+        revoked_at       TIMESTAMPTZ,
+        first_opened_at  TIMESTAMPTZ,
+        last_opened_at   TIMESTAMPTZ,
+        consent_at       TIMESTAMPTZ,
+        consent_version  TEXT,
+        consent_lang     TEXT
+    )""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS uq_case_upload_links_live
+         ON case_upload_links (case_id) WHERE revoked_at IS NULL""",
+    "ALTER TABLE case_documents ADD COLUMN IF NOT EXISTS link_id UUID",
+    "CREATE INDEX IF NOT EXISTS idx_case_documents_link ON case_documents (link_id) WHERE link_id IS NOT NULL",
+]
+
 MIGRATIONS: list[tuple[int, list[str]]] = [
     (1, _SCHEMA_V1),
     (2, _SCHEMA_V2),
     (3, _SCHEMA_V3),
     (4, _SCHEMA_V4),
     (5, _SCHEMA_V5),
+    (6, _SCHEMA_V6),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]
@@ -292,6 +320,15 @@ class CaseStoreProtocol(Protocol):
                                    purge_after_days: int) -> Optional[dict]: ...
     async def soft_delete_case(self, case_id: str, owner_user_id: str, purge_after_days: int) -> Optional[dict]: ...
     async def case_status(self, case_id: str, owner_user_id: str) -> Optional[dict]: ...
+    # client upload link
+    async def create_upload_link(self, case_id: str, owner_user_id: str, *, token_hash: str, from_name: str,
+                                 days: int, max_files: int, max_bytes: int) -> Optional[dict]: ...
+    async def get_upload_link(self, case_id: str, owner_user_id: str) -> Optional[dict]: ...
+    async def close_upload_link(self, case_id: str, owner_user_id: str) -> Optional[dict]: ...
+    async def resolve_upload_link(self, token_hash: str) -> Optional[dict]: ...
+    async def open_upload_link(self, link_id: str) -> bool: ...
+    async def consent_upload_link(self, link_id: str, *, version: str, lang: str) -> None: ...
+    async def list_link_documents(self, link_id: str) -> list[dict]: ...
     # slice 4
     async def request_brief(self, case_id: str, owner_user_id: str, *, max_attempts: int) -> Optional[dict]: ...
     async def get_brief(self, case_id: str, owner_user_id: str, brief_id: Optional[str] = None) -> Optional[dict]: ...
@@ -379,7 +416,7 @@ DOC_COLUMNS = (
     "doc_id", "case_id", "filename", "ext", "declared_mime", "sniffed_mime", "size_bytes",
     "sha256", "sse", "status", "error_code", "duplicate_of", "kind", "kind_confidence",
     "page_count", "chars_total", "ocr_pages", "extractor", "text_key", "meta_key",
-    "s3_key", "s3_version_id", "s3_etag", "stored", "created_at", "updated_at", "ready_at",
+    "s3_key", "s3_version_id", "s3_etag", "stored", "source", "link_id", "created_at", "updated_at", "ready_at",
 )
 
 JOB_INGEST = "ingest"
@@ -401,10 +438,18 @@ ACTION_DOC_PRESIGN = "doc_presign"
 ACTION_DOC_COMPLETE = "doc_complete"
 ACTION_DOC_DOWNLOAD = "doc_download_url"
 ACTION_DOC_DELETE = "doc_delete"
+ACTION_LINK_CREATE = "upload_link_create"
+ACTION_LINK_OFF = "upload_link_off"
+# user_id = "client:<link_id>"
+ACTION_LINK_OPEN = "upload_link_open"
+ACTION_LINK_CONSENT = "upload_link_consent"
 # written by the worker, user_id = SYSTEM_USER
 ACTION_DOC_EXPIRE = "doc_expire"
 ACTION_DOC_PURGE = "doc_purge"
 ACTION_CASE_PURGE = "case_purge"
+
+LINK_ACTIVE, LINK_EXPIRED, LINK_OFF = "active", "expired", "off"
+LINK_ATTEMPTS_PER_FILE = 5     # rows a link may ever create, refused ones included, per file it may hold
 
 # slice 4
 BRIEF_QUEUED = "queued"
@@ -436,7 +481,8 @@ SYSTEM_USER = "system"
 
 class CaseLimitError(Exception):
     """``create_document`` refused the upload: ``case_not_active`` |
-    ``case_doc_cap`` | ``case_bytes_cap``."""
+    ``case_doc_cap`` | ``case_bytes_cap``, and through a client's link also
+    ``link_off`` | ``link_file_cap`` | ``link_bytes_cap``."""
 
     def __init__(self, code: str):
         super().__init__(code)
@@ -505,7 +551,7 @@ def _row_to_suggestion(row: dict) -> dict:
 
 def _row_to_doc(row: dict) -> dict:
     out = {k: row.get(k) for k in DOC_COLUMNS}
-    for k in ("doc_id", "case_id", "duplicate_of"):
+    for k in ("doc_id", "case_id", "duplicate_of", "link_id"):
         if out.get(k) is not None:
             out[k] = str(out[k])
     out["stored"] = bool(out.get("stored"))
@@ -513,6 +559,24 @@ def _row_to_doc(row: dict) -> dict:
         v = out.get(k)
         if isinstance(v, datetime) and not v.tzinfo:
             out[k] = v.replace(tzinfo=timezone.utc)
+    return out
+
+
+LINK_COLUMNS = (
+    "link_id", "case_id", "owner_user_id", "from_name", "state", "max_files", "max_bytes", "created_at", "expires_at",
+    "first_opened_at", "consent_at", "consent_version", "files_received", "bytes_received", "last_received_at",
+    "files_reserved", "bytes_reserved",
+)
+
+
+def _row_to_link(row: dict) -> dict:
+    out = {k: row.get(k) for k in LINK_COLUMNS}
+    for k in ("link_id", "case_id"):
+        out[k] = str(out[k])
+    for k in ("files_received", "bytes_received", "files_reserved", "bytes_reserved", "max_files", "max_bytes"):
+        out[k] = int(out[k] or 0)
+    for k in ("created_at", "expires_at", "first_opened_at", "consent_at", "last_received_at"):
+        out[k] = _tz(out[k])
     return out
 
 
@@ -816,15 +880,21 @@ class CaseStore:
             if int(agg["b"]) + int(fields["size_bytes"]) > int(max_bytes):
                 conn.rollback()
                 raise CaseLimitError("case_bytes_cap")
+            link = _as_uuid(fields["link_id"]) if fields.get("link_id") else None
+            if link is not None:
+                refused = self._link_refuses(conn, link, cid, int(fields["size_bytes"]))
+                if refused:
+                    conn.rollback()
+                    raise CaseLimitError(refused)
             row = conn.execute(
                 """INSERT INTO case_documents
                        (doc_id, case_id, owner_user_id, filename, ext, declared_mime, size_bytes,
-                        client_sha256, s3_key, source, status)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
+                        client_sha256, s3_key, source, link_id, status)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
                 (did, cid, owner_user_id, fields["filename"], fields["ext"],
                  fields.get("declared_mime", "") or "", int(fields["size_bytes"]),
                  fields.get("client_sha256") or None, fields["s3_key"],
-                 fields.get("source", "lawyer") or "lawyer", DOC_UPLOADING),
+                 fields.get("source", "lawyer") or "lawyer", link, DOC_UPLOADING),
             ).fetchone()
             conn.commit()
         log.info("Document presigned", case=str(cid)[:8], doc=str(did)[:8], bytes=int(fields["size_bytes"]))
@@ -972,6 +1042,147 @@ class CaseStore:
         return await asyncio.to_thread(
             lambda: self._finish_complete_sync(case_id, doc_id, owner_user_id, outcome=outcome, **kw))
 
+    # --------------------------------------------------- client upload link
+
+    _LINK_SQL = """
+        SELECT l.*, u.*,
+               CASE WHEN l.revoked_at IS NOT NULL OR c.status <> 'active' THEN 'off'
+                    WHEN l.expires_at <= now() THEN 'expired' ELSE 'active' END AS state
+          FROM case_upload_links l
+          JOIN cases c ON c.case_id = l.case_id
+          CROSS JOIN LATERAL (
+               SELECT COUNT(*) FILTER (WHERE stored AND status <> 'deleted') AS files_received,
+                      COALESCE(SUM(size_bytes) FILTER (WHERE stored AND status <> 'deleted'), 0) AS bytes_received,
+                      MAX(created_at) FILTER (WHERE stored AND status <> 'deleted') AS last_received_at,
+                      COUNT(*) FILTER (WHERE stored OR status = 'uploading') AS files_reserved,
+                      COALESCE(SUM(size_bytes) FILTER (WHERE stored OR status = 'uploading'), 0) AS bytes_reserved,
+                      COUNT(*) AS attempts
+                 FROM case_documents WHERE link_id = l.link_id) u"""
+
+    def _link_refuses(self, conn, link_id, case_id, size_bytes: int) -> Optional[str]:
+        """Checked under the case lock, so the link's own caps hold when the
+        client sends many files at once."""
+        row = conn.execute(self._LINK_SQL + " WHERE l.link_id = %s AND l.case_id = %s", (link_id, case_id)).fetchone()
+        if row is None or row["state"] != LINK_ACTIVE:
+            return "link_off"
+        if row["files_reserved"] >= row["max_files"] or row["attempts"] >= row["max_files"] * LINK_ATTEMPTS_PER_FILE:
+            return "link_file_cap"
+        if int(row["bytes_reserved"]) + size_bytes > int(row["max_bytes"]):
+            return "link_bytes_cap"
+        return None
+
+    def _create_upload_link_sync(self, case_id: str, owner_user_id: str, token_hash: str, from_name: str,
+                                 days: int, max_files: int, max_bytes: int) -> Optional[dict]:
+        cid = _as_uuid(case_id)
+        if cid is None:
+            return None
+        self.ensure_schema()
+        lid = uuid.uuid4()
+        with self._get_pool().connection() as conn:
+            case = conn.execute(
+                """SELECT status FROM cases
+                    WHERE case_id = %s AND owner_user_id = %s AND status <> 'deleted' FOR UPDATE""",
+                (cid, owner_user_id)).fetchone()
+            if case is None:
+                conn.rollback()
+                return None
+            if case["status"] != "active":
+                conn.rollback()
+                raise CaseLimitError("case_not_active")
+            replaced = conn.execute(
+                "UPDATE case_upload_links SET revoked_at = now() WHERE case_id = %s AND revoked_at IS NULL",
+                (cid,)).rowcount
+            conn.execute(
+                """INSERT INTO case_upload_links (link_id, case_id, owner_user_id, token_hash, from_name, max_files,
+                                                  max_bytes, expires_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, now() + %s * interval '1 day')""",
+                (lid, cid, owner_user_id, token_hash, from_name or "", int(max_files), int(max_bytes), int(days)))
+            row = conn.execute(self._LINK_SQL + " WHERE l.link_id = %s", (lid,)).fetchone()
+            conn.commit()
+        log.info("Upload link created", case=str(cid)[:8], link=str(lid)[:8], replaced=int(replaced))
+        return _row_to_link(row)
+
+    async def create_upload_link(self, case_id: str, owner_user_id: str, *, token_hash: str, from_name: str,
+                                 days: int, max_files: int, max_bytes: int) -> Optional[dict]:
+        return await asyncio.to_thread(self._create_upload_link_sync, case_id, owner_user_id, token_hash, from_name,
+                                       days, max_files, max_bytes)
+
+    def _get_upload_link_sync(self, case_id: str, owner_user_id: str) -> Optional[dict]:
+        cid = _as_uuid(case_id)
+        if cid is None:
+            return None
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            row = conn.execute(
+                self._LINK_SQL + """ WHERE l.case_id = %s AND l.owner_user_id = %s AND c.status <> 'deleted'
+                                     ORDER BY l.revoked_at IS NULL DESC, l.created_at DESC LIMIT 1""",
+                (cid, owner_user_id)).fetchone()
+        return _row_to_link(row) if row else None
+
+    async def get_upload_link(self, case_id: str, owner_user_id: str) -> Optional[dict]:
+        return await asyncio.to_thread(self._get_upload_link_sync, case_id, owner_user_id)
+
+    def _close_upload_link_sync(self, case_id: str, owner_user_id: str) -> Optional[dict]:
+        cid = _as_uuid(case_id)
+        if cid is None:
+            return None
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            conn.execute(
+                """UPDATE case_upload_links SET revoked_at = now()
+                    WHERE case_id = %s AND owner_user_id = %s AND revoked_at IS NULL""", (cid, owner_user_id))
+            conn.commit()
+        return self._get_upload_link_sync(case_id, owner_user_id)
+
+    async def close_upload_link(self, case_id: str, owner_user_id: str) -> Optional[dict]:
+        return await asyncio.to_thread(self._close_upload_link_sync, case_id, owner_user_id)
+
+    def _resolve_upload_link_sync(self, token_hash: str) -> Optional[dict]:
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            row = conn.execute(self._LINK_SQL + " WHERE l.token_hash = %s AND c.status <> 'deleted'",
+                               (token_hash,)).fetchone()
+        return _row_to_link(row) if row else None
+
+    async def resolve_upload_link(self, token_hash: str) -> Optional[dict]:
+        """The link a code belongs to, whatever its state. The only lookup that
+        is not scoped by owner: the code is the key."""
+        return await asyncio.to_thread(self._resolve_upload_link_sync, token_hash)
+
+    def _open_upload_link_sync(self, link_id: str) -> bool:
+        with self._get_pool().connection() as conn:
+            row = conn.execute(
+                """UPDATE case_upload_links
+                      SET first_opened_at = COALESCE(first_opened_at, now()), last_opened_at = now()
+                    WHERE link_id = %s RETURNING first_opened_at = last_opened_at AS first""",
+                (_as_uuid(link_id),)).fetchone()
+            conn.commit()
+        return bool(row and row["first"])
+
+    async def open_upload_link(self, link_id: str) -> bool:
+        """Note that the page was opened; True the first time."""
+        return await asyncio.to_thread(self._open_upload_link_sync, link_id)
+
+    def _consent_upload_link_sync(self, link_id: str, version: str, lang: str) -> None:
+        with self._get_pool().connection() as conn:
+            conn.execute(
+                """UPDATE case_upload_links SET consent_at = now(), consent_version = %s, consent_lang = %s
+                    WHERE link_id = %s""", (version, lang, _as_uuid(link_id)))
+            conn.commit()
+
+    async def consent_upload_link(self, link_id: str, *, version: str, lang: str) -> None:
+        await asyncio.to_thread(self._consent_upload_link_sync, link_id, version, lang)
+
+    def _list_link_documents_sync(self, link_id: str) -> list[dict]:
+        with self._get_pool().connection() as conn:
+            rows = conn.execute(
+                """SELECT * FROM case_documents WHERE link_id = %s AND status <> 'deleted'
+                    ORDER BY created_at, doc_id""", (_as_uuid(link_id),)).fetchall()
+        return [_row_to_doc(r) for r in rows]
+
+    async def list_link_documents(self, link_id: str) -> list[dict]:
+        return await asyncio.to_thread(self._list_link_documents_sync, link_id)
+
     # ----------------------------------------------------------- soft delete
 
     def _soft_delete_document_sync(self, case_id: str, doc_id: str, owner_user_id: str,
@@ -1047,6 +1258,8 @@ class CaseStore:
                 "UPDATE cases SET status = 'deleted', deleted_at = now(), updated_at = now() WHERE case_id = %s",
                 (cid,),
             )
+            conn.execute(
+                "UPDATE case_upload_links SET revoked_at = now() WHERE case_id = %s AND revoked_at IS NULL", (cid,))
             conn.execute(
                 """INSERT INTO case_jobs (job_id, case_id, doc_id, type, status, priority, run_after)
                    VALUES (%s, %s, NULL, %s, 'queued', 200, now() + %s * interval '1 day')""",
@@ -1486,6 +1699,7 @@ class CaseStore:
                     """UPDATE case_suggestions SET payload = '{}'::jsonb, decision_note = NULL, purged_at = now(),
                                                    updated_at = now()
                         WHERE case_id = %s AND purged_at IS NULL""", (cid,)).rowcount
+                conn.execute("UPDATE case_upload_links SET from_name = '' WHERE case_id = %s", (cid,))
                 conn.execute(
                     "INSERT INTO case_audit (case_id, user_id, action, object_id) VALUES (%s, %s, %s, %s)",
                     (cid, SYSTEM_USER, ACTION_CASE_PURGE, f"{cid}:{int(versions_deleted)}"))

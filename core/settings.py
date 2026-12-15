@@ -545,6 +545,13 @@ CASE_MAX_BYTES_PER_CASE_GB = float(os.getenv("CASE_MAX_BYTES_PER_CASE_GB", "5") 
 CASE_PRESIGN_TTL_SEC = int(os.getenv("CASE_PRESIGN_TTL_SEC", "900") or 900)
 CASE_DOWNLOAD_TTL_SEC = int(os.getenv("CASE_DOWNLOAD_TTL_SEC", "300") or 300)
 CASE_PURGE_GRACE_DAYS = int(os.getenv("CASE_PURGE_GRACE_DAYS", "7") or 7)     # soft delete -> purge job delay
+# Client upload link (core/case_client_upload.py): public routes with the link's
+# code as the only key, so they have a switch of their own. Off until the
+# advocate's consent wording is in config/case_client_consent.py.
+CASE_CLIENT_UPLOAD_ENABLED = _truthy_env("CASE_CLIENT_UPLOAD_ENABLED", "0")
+CASE_CLIENT_LINK_DAYS = int(os.getenv("CASE_CLIENT_LINK_DAYS", "14") or 14)
+CASE_CLIENT_LINK_MAX_FILES = int(os.getenv("CASE_CLIENT_LINK_MAX_FILES", "100") or 100)
+CASE_CLIENT_LINK_MAX_GB = float(os.getenv("CASE_CLIENT_LINK_MAX_GB", "2") or 2)
 CASE_JOB_MAX_ATTEMPTS = int(os.getenv("CASE_JOB_MAX_ATTEMPTS", "4") or 4)     # ingest jobs created at complete
 
 # Slice 3: the queue worker (workers/case_worker.py), ingestion and purge.

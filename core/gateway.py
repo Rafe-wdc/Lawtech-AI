@@ -133,7 +133,7 @@ def _error_response(status_code: int, error: str, message: str, request_id: str 
 
 # Case workspace routes: request bodies carry client data (case titles,
 # filenames), which are never logged, so the 422 diagnostics skip the body.
-_NO_BODY_LOG_PREFIXES = ("/pyapi/cases",)
+_NO_BODY_LOG_PREFIXES = ("/pyapi/cases", "/pyapi/case-upload")
 
 
 # --- Rate Limiter (key by API key or IP; admin keys get distinct bucket) ---
@@ -3600,4 +3600,11 @@ if _CASE_WORKSPACE_ENABLED:
     from .case_routes import build_case_router  # noqa: E402
     app.include_router(build_case_router(limiter=limiter, limit_value=_get_limit_for_request))
     log.info("Case workspace router mounted", prefix="/pyapi/cases")
+    # The client's side of an upload link: public, so it has its own switch and
+    # its own limits (per address and per link, never per X-API-Key).
+    from .settings import CASE_CLIENT_UPLOAD_ENABLED as _CASE_CLIENT_UPLOAD_ENABLED  # noqa: E402
+    if _CASE_CLIENT_UPLOAD_ENABLED:
+        from .case_client_upload import build_client_upload_router  # noqa: E402
+        app.include_router(build_client_upload_router(limiter=limiter))
+        log.info("Client upload router mounted", prefix="/pyapi/case-upload")
 

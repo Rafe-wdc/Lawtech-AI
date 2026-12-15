@@ -10,11 +10,9 @@ call is scoped by ``owner_user_id``; a case or document that belongs to
 someone else is indistinguishable from one that does not exist (404).
 
 Uploads never pass through this process: ``presign`` hands the browser a
-presigned PUT for an id-only key, ``complete`` verifies the object with a
-HEAD (size, server-side encryption) and sniffs its first 8 KB, then marks the
-row ``queued`` (plus an ``ingest`` job) or ``unsupported`` (audio and video,
-stored for later). Rejections mark the row ``failed`` with a code and delete
-the object. A sibling with the same ETag and size is reported as
+presigned PUT and ``complete`` verifies and queues the object
+(``core/case_uploads.py``, shared with the client's upload link, whose own
+routes are in ``core/case_client_upload.py``). A sibling with the same ETag and size is reported as
 ``duplicate_hint`` only: extraction is never skipped on that signal, the
 worker marks ``duplicate`` after confirming the sha256 (decision 30 Oct).
 
@@ -41,12 +39,14 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 
 from config.case_types import MATTER_TYPES, SIDES, STAGES, as_suggestions
-from core import settings as _settings
 from core.auth import require_user_key
 from core.case_auth import resolve_case_user
+from core.case_client_upload import (
+    client_upload_enabled, hash_code, link_days, link_max_bytes, link_max_files, new_code,
+)
 from core.case_deadlines import CHOICES, india_today, refresh_days_left
 from core.case_models import (
     CASE_NUMBER_MAX, CNR_MAX, FILENAME_MAX, LIST_MAX_LIMIT, OBJECTIVE_MAX, SHORT_MAX, SLUG_MAX, TITLE_MAX,
@@ -54,21 +54,21 @@ from core.case_models import (
     CaseCreate, CaseDeleteOut, CaseListOut, CaseMetaOut, CaseOut, CaseSearchIn, CaseStatusOut, CaseUpdate,
     DocumentCompleteOut, DocumentDeleteOut, DocumentListOut, DocumentOut, DocumentPresignIn,
     DocumentPresignOut, DownloadOut, SuggestionDecisionIn, SuggestionListOut, SuggestionOut,
+    UploadLinkCreatedOut, UploadLinkIn, UploadLinkOut,
 )
 from core.case_playbook import load_playbook
-from core.case_s3 import get_case_s3, raw_key
-from core.case_sniff import SNIFF_BYTES, SUPPORTED_TYPES, canonical_mime, is_media_ext, matches, sanitise_filename
+from core.case_s3 import get_case_s3
+from core.case_sniff import SUPPORTED_TYPES, canonical_mime
 from core.case_store import (
     ACTION_BRIEF_REQUEST, ACTION_CASE_CREATE, ACTION_CASE_DELETE, ACTION_CASE_UPDATE,
-    ACTION_DOC_COMPLETE, ACTION_DOC_DELETE, ACTION_DOC_DOWNLOAD, ACTION_DOC_PRESIGN,
+    ACTION_DOC_DELETE, ACTION_DOC_DOWNLOAD, ACTION_LINK_CREATE, ACTION_LINK_OFF,
     ACTION_SUGGESTION_APPROVE, ACTION_SUGGESTION_REJECT, ACTION_SUGGESTION_REOPEN, CASE_VIEWS,
-    DOC_FAILED, DOC_QUEUED, DOC_UNSUPPORTED, DOC_UPLOADING, KIND_CONFLICT,
+    KIND_CONFLICT,
     SUGGESTION_APPROVED, SUGGESTION_PENDING, SUGGESTION_REJECTED, SUGGESTION_STATUSES,
     CaseLimitError, CaseStoreProtocol, get_case_store,
 )
-from core.logger import get_logger, get_request_id, short_err
-
-log = get_logger("CaseRoutes")
+from core.case_uploads import cfg, finish_upload, max_case_bytes, max_docs, max_file_bytes, start_upload
+from core.logger import get_request_id
 
 DOC_LIST_MAX_LIMIT = 500
 
@@ -78,51 +78,20 @@ def _req_id(request: Request) -> str:
     return rid if rid and rid != "-" else ""
 
 
-def _cfg(name: str, default, cast=int):
-    try:
-        return cast(getattr(_settings, name, default))
-    except (TypeError, ValueError):
-        return default
-
-
 def _view_window_sec() -> int:
-    return max(0, _cfg("CASE_AUDIT_VIEW_WINDOW_SEC", 900))
-
-
-def _max_file_bytes() -> int:
-    return int(_cfg("CASE_MAX_FILE_MB", 1024, float) * 1024 * 1024)
-
-
-def _max_case_bytes() -> int:
-    return int(_cfg("CASE_MAX_BYTES_PER_CASE_GB", 5, float) * 1024 ** 3)
-
-
-def _max_docs() -> int:
-    return max(1, _cfg("CASE_MAX_DOCS_PER_CASE", 500))
-
-
-def _presign_ttl() -> int:
-    return max(60, _cfg("CASE_PRESIGN_TTL_SEC", 900))
+    return max(0, cfg("CASE_AUDIT_VIEW_WINDOW_SEC", 900))
 
 
 def _download_ttl() -> int:
-    return max(30, _cfg("CASE_DOWNLOAD_TTL_SEC", 300))
+    return max(30, cfg("CASE_DOWNLOAD_TTL_SEC", 300))
 
 
 def _purge_grace_days() -> int:
-    return max(0, _cfg("CASE_PURGE_GRACE_DAYS", 7))
+    return max(0, cfg("CASE_PURGE_GRACE_DAYS", 7))
 
 
 def _brief_max_attempts() -> int:
-    return _cfg("CASE_BRIEF_MAX_ATTEMPTS", 3)
-
-
-def _job_max_attempts() -> int:
-    return max(1, _cfg("CASE_JOB_MAX_ATTEMPTS", 4))
-
-
-def _expected_sse() -> str:
-    return (getattr(_settings, "CASE_S3_SSE", "AES256") or "").strip()
+    return cfg("CASE_BRIEF_MAX_ATTEMPTS", 3)
 
 
 def _uuid_or_none(value: str) -> Optional[str]:
@@ -130,6 +99,11 @@ def _uuid_or_none(value: str) -> Optional[str]:
         return str(uuid.UUID(str(value)))
     except (ValueError, AttributeError, TypeError):
         return None
+
+
+def _client_upload_on() -> None:
+    if not client_upload_enabled():
+        raise HTTPException(status_code=404, detail={"code": "client_upload_off"})
 
 
 def _not_found(what: str = "Case") -> HTTPException:
@@ -160,9 +134,11 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
                 "title_max": TITLE_MAX, "short_max": SHORT_MAX, "slug_max": SLUG_MAX,
                 "case_number_max": CASE_NUMBER_MAX, "cnr_max": CNR_MAX,
                 "objective_max": OBJECTIVE_MAX, "list_max_limit": LIST_MAX_LIMIT,
-                "filename_max": FILENAME_MAX, "max_file_bytes": _max_file_bytes(),
-                "max_docs_per_case": _max_docs(), "max_bytes_per_case": _max_case_bytes(),
+                "filename_max": FILENAME_MAX, "max_file_bytes": max_file_bytes(),
+                "max_docs_per_case": max_docs(), "max_bytes_per_case": max_case_bytes(),
                 "supported_extensions": sorted(SUPPORTED_TYPES),
+                "client_upload": ({"days": link_days(), "max_files": link_max_files(), "max_bytes": link_max_bytes()}
+                                  if client_upload_enabled() else None),
             },
         )
 
@@ -301,37 +277,15 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         cid = _uuid_or_none(case_id)
         if cid is None:
             raise _not_found()
-        safe_name, ext = sanitise_filename(body.filename)
-        spec = SUPPORTED_TYPES.get(ext)
-        if spec is None:
-            raise HTTPException(status_code=422, detail={
-                "code": "unsupported_type", "ext": ext, "allowed": sorted(SUPPORTED_TYPES)})
-        max_file = _max_file_bytes()
-        if body.size_bytes > max_file:
-            raise HTTPException(status_code=413, detail={"code": "file_too_large", "max_bytes": max_file})
-
-        doc_id = str(uuid.uuid4())
-        key = raw_key(cid, doc_id, ext)
-        client_sha = body.client_sha256.lower() or None
-        fields = {
-            "filename": safe_name, "ext": ext, "declared_mime": body.content_type or spec[1],
-            "size_bytes": body.size_bytes, "client_sha256": client_sha, "s3_key": key, "source": "lawyer",
-        }
         try:
-            doc = await store.create_document(cid, user_id, doc_id, fields,
-                                              max_docs=_max_docs(), max_bytes=_max_case_bytes())
+            doc = await start_upload(store, s3, case_id=cid, owner=user_id, body=body, actor=user_id,
+                                     request_id=_req_id(request))
         except CaseLimitError as e:
             http = 409 if e.code == "case_not_active" else 413
             raise HTTPException(status_code=http, detail={"code": e.code})
         if doc is None:
             raise _not_found()
-
-        upload = await asyncio.to_thread(s3.presign_put, key, spec[1], _presign_ttl())
-        hint = None
-        if client_sha:
-            hint = await store.find_duplicate(cid, sha256=client_sha, exclude_doc_id=doc_id)
-        await store.record_audit(cid, user_id, ACTION_DOC_PRESIGN, object_id=doc_id, request_id=_req_id(request))
-        return {**doc, "upload": upload, "duplicate_hint": hint}
+        return doc
 
     @router.post("/{case_id}/documents/{doc_id}/complete", response_model=DocumentCompleteOut)
     @_rl
@@ -346,60 +300,68 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
         doc = await store.get_document(case_id, doc_id, user_id)
         if doc is None:
             raise _not_found("Document")
-        if doc["status"] != DOC_UPLOADING:
-            return {**doc, "duplicate_hint": None}         # idempotent: already completed
-        cid, did, key = doc["case_id"], doc["doc_id"], doc["s3_key"]
-        rid = _req_id(request)
+        return await finish_upload(store, s3, doc, owner=user_id, actor=user_id, request_id=_req_id(request))
 
-        async def reject(code: str, http: int, head=None, sniffed: str = ""):
-            if head is not None and head.exists:
-                try:
-                    await asyncio.to_thread(s3.delete, key, head.version_id or None)
-                except Exception as e:
-                    log.warning("Delete of rejected object failed", case=cid[:8], doc=did[:8], error=short_err(e))
-            await store.finish_complete(cid, did, user_id, outcome=DOC_FAILED, error_code=code,
-                                        sniffed_mime=sniffed)
-            await store.record_audit(cid, user_id, ACTION_DOC_COMPLETE, object_id=f"{did}:failed:{code}",
-                                     request_id=rid)
-            log.info("Document complete rejected", case=cid[:8], doc=did[:8], code=code)
-            raise HTTPException(status_code=http, detail={"code": code, "doc_id": did})
+    # ---- client upload link -------------------------------------------------
 
+    @router.post("/{case_id}/upload-link", response_model=UploadLinkCreatedOut, status_code=status.HTTP_201_CREATED)
+    @_rl
+    async def create_upload_link(
+        request: Request,
+        response: Response,
+        case_id: str,
+        body: UploadLinkIn,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        """A link the lawyer sends to the client. ``code`` is in this answer and
+        nowhere else, ever. A case has one link: making a new one ends the old."""
+        _client_upload_on()
+        response.headers["Cache-Control"] = "no-store"
+        code = new_code()
         try:
-            head = await asyncio.to_thread(s3.head, key)
-        except Exception as e:
-            log.warning("HEAD failed at complete", case=cid[:8], doc=did[:8], error=short_err(e))
-            raise HTTPException(status_code=503, detail={"code": "storage_error", "doc_id": did})
-        if not head.exists:
-            await reject("object_missing", 409)
-        if head.size != int(doc["size_bytes"]) or head.size > _max_file_bytes():
-            await reject("size_mismatch", 422, head)
-        expected = _expected_sse()
-        if not head.sse or (expected and head.sse != expected):
-            await reject("sse_missing", 422, head)
-        try:
-            first = await asyncio.to_thread(s3.read_range, key, 0, SNIFF_BYTES - 1, head.version_id or None)
-        except Exception as e:
-            log.warning("Ranged read failed at complete", case=cid[:8], doc=did[:8], error=short_err(e))
-            raise HTTPException(status_code=503, detail={"code": "storage_error", "doc_id": did})
-        ok, sniffed = matches(first, doc["ext"])
-        if not ok:
-            await reject("mime_mismatch", 422, head, sniffed)
+            link = await store.create_upload_link(case_id, user_id, token_hash=hash_code(code), from_name=body.from_name,
+                                                  days=link_days(), max_files=link_max_files(),
+                                                  max_bytes=link_max_bytes())
+        except CaseLimitError as e:
+            raise HTTPException(status_code=409, detail={"code": e.code})
+        if link is None:
+            raise _not_found()
+        await store.record_audit(link["case_id"], user_id, ACTION_LINK_CREATE, object_id=link["link_id"],
+                                 request_id=_req_id(request))
+        return {**link, "code": code}
 
-        outcome, enqueue, hint = DOC_QUEUED, True, None
-        if is_media_ext(doc["ext"]):
-            outcome, enqueue = DOC_UNSUPPORTED, False          # stored; transcription comes later
-        else:
-            # Same ETag and size as a stored sibling is a HINT for the UI. The
-            # job is queued regardless: only the worker's sha256 can prove the
-            # bytes are identical (same ETag + size, different bytes is possible).
-            hint = await store.find_duplicate(cid, etag=head.etag, size=head.size, exclude_doc_id=did)
-        out = await store.finish_complete(
-            cid, did, user_id, outcome=outcome, sniffed_mime=sniffed, sse=head.sse,
-            version_id=head.version_id, etag=head.etag,
-            enqueue_job=enqueue, max_attempts=_job_max_attempts(),
-        )
-        await store.record_audit(cid, user_id, ACTION_DOC_COMPLETE, object_id=f"{did}:{outcome}", request_id=rid)
-        return {**out, "duplicate_hint": hint}
+    @router.get("/{case_id}/upload-link", response_model=UploadLinkOut)
+    @_rl
+    async def get_upload_link(
+        request: Request,
+        case_id: str,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        """The case's latest link: active, expired or off, and what came through it."""
+        _client_upload_on()
+        link = await store.get_upload_link(case_id, user_id)
+        if link is None:
+            raise HTTPException(status_code=404, detail={"code": "no_upload_link"})
+        return link
+
+    @router.delete("/{case_id}/upload-link", response_model=UploadLinkOut)
+    @_rl
+    async def close_upload_link(
+        request: Request,
+        case_id: str,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        """Switch the link off. Files already received stay in the case."""
+        _client_upload_on()
+        link = await store.close_upload_link(case_id, user_id)
+        if link is None:
+            raise HTTPException(status_code=404, detail={"code": "no_upload_link"})
+        await store.record_audit(link["case_id"], user_id, ACTION_LINK_OFF, object_id=link["link_id"],
+                                 request_id=_req_id(request))
+        return link
 
     @router.get("/{case_id}/documents", response_model=DocumentListOut)
     @_rl

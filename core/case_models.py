@@ -212,11 +212,68 @@ class DocumentOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     ready_at: Optional[datetime] = None
+    source: str = "lawyer"                    # lawyer | client (sent through the case's upload link)
 
 
 class DocumentPresignOut(DocumentOut):
     upload: UploadInstructions
     duplicate_hint: Optional[str] = None      # client sha256 matched a sibling (hint only)
+
+
+# --- client upload link --------------------------------------------------------
+
+class UploadLinkIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    from_name: str = Field("", max_length=SHORT_MAX)     # shown to the client: "Adv. ... asked for your documents"
+
+    _v_text = field_validator("from_name", mode="before")(_strip)
+
+
+class UploadLinkOut(BaseModel):
+    link_id: str
+    case_id: str
+    state: str                                # active | expired | off (switched off, replaced, or case archived)
+    from_name: str
+    created_at: datetime
+    expires_at: datetime
+    max_files: int
+    max_bytes: int
+    files_received: int
+    bytes_received: int
+    last_received_at: Optional[datetime] = None
+    first_opened_at: Optional[datetime] = None
+    consent_at: Optional[datetime] = None
+
+
+class UploadLinkCreatedOut(UploadLinkOut):
+    code: str                                 # shown once; page address = <app>/<upload page>#<code>
+
+
+class ClientConsentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: str = Field(..., max_length=SLUG_MAX)
+    lang: Literal["en", "mr"]                 # the paragraph the client read
+
+
+class ClientFileOut(BaseModel):
+    file_id: str
+    filename: str
+    size_bytes: int
+    status: str                               # uploading | received | rejected
+    error_code: Optional[str] = None
+    sent_at: datetime
+
+
+class ClientUploadOut(ClientFileOut):
+    upload: UploadInstructions
+
+
+class ClientUploadPageOut(BaseModel):
+    from_name: str
+    expires_at: datetime
+    consent: dict                             # {agreed, version, text: {en, mr}}
+    limits: dict                              # {max_file_bytes, files_left, bytes_left, extensions}
+    files: list[ClientFileOut]                # sent through this link only
 
 
 class DocumentCompleteOut(DocumentOut):

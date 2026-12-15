@@ -29,15 +29,22 @@ async def case_workspace_check(probe_timeout_s: float = 10.0) -> dict:
             store = get_case_store()
             return store.schema_version(), store.queue_summary_sync(stale)
 
+        from core.case_auth import auth_configured, auth_mode
+
         t0 = time.time()
         version, queue = await asyncio.wait_for(asyncio.to_thread(_probe), timeout=probe_timeout_s)
         out = {
             "status": "ok", "enabled": True, "schema_version": int(version),
             "bucket": getattr(_settings, "CASE_S3_BUCKET", "") or "",
+            # Which sign-in check is on (jwt | node); never the secret or URL.
+            "auth_mode": auth_mode()[:16], "auth_configured": auth_configured(),
             "latency_ms": round((time.time() - t0) * 1000),
             "queue": queue,
         }
-        if queue.get("queued", 0) > 0 and queue.get("workers_live", 0) == 0:
+        if not out["auth_configured"]:
+            out["status"] = "warn"
+            out["detail"] = "sign-in check not configured: every case route answers 403"
+        elif queue.get("queued", 0) > 0 and queue.get("workers_live", 0) == 0:
             out["status"] = "warn"
             out["detail"] = "jobs queued but no live worker"
         return out

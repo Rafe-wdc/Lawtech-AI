@@ -508,6 +508,18 @@ CASE_WORKSPACE_ENABLED = _truthy_env("CASE_WORKSPACE_ENABLED", "0")
 CASE_JWT_SECRET = os.getenv("CASE_JWT_SECRET", "").strip() or os.getenv("USER_MEMORY_JWT_SECRET", "").strip()
 CASE_JWT_CLAIM = os.getenv("CASE_JWT_CLAIM", "userId").strip() or "userId"
 CASE_JWT_LEEWAY_S = float(os.getenv("CASE_JWT_LEEWAY_S", "30") or 30)
+# How a case request's access token is checked:
+#   jwt  (default) verify Node's HS256 token here with CASE_JWT_SECRET;
+#   node           ask Node's user service (POST CASE_NODE_VERIFY_URL, token in the
+#                  `accesstoken` header, body {"userId": <the token's userId>}) and
+#                  accept only 200 + status true. No signing secret on this server.
+#                  Fails closed: Node unreachable or answering oddly -> 503.
+# A confirmed token is remembered for CASE_NODE_VERIFY_CACHE_S (never past its
+# exp), keyed by its sha256, so /status polling does not call Node every time.
+CASE_AUTH_MODE = os.getenv("CASE_AUTH_MODE", "jwt").strip().lower() or "jwt"
+CASE_NODE_VERIFY_URL = os.getenv("CASE_NODE_VERIFY_URL", "").strip()
+CASE_NODE_VERIFY_TIMEOUT_S = float(os.getenv("CASE_NODE_VERIFY_TIMEOUT_S", "5") or 5)
+CASE_NODE_VERIFY_CACHE_S = float(os.getenv("CASE_NODE_VERIFY_CACHE_S", "120") or 120)
 # case_view audit rows are written at most once per user per case per window,
 # so frontend status polling cannot flood case_audit.
 CASE_AUDIT_VIEW_WINDOW_SEC = int(os.getenv("CASE_AUDIT_VIEW_WINDOW_SEC", "900") or 900)

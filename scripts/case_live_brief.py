@@ -3,8 +3,11 @@
 
 Reads the server's own settings (the first key in API_KEYS and
 CASE_JWT_SECRET from the app's .env), so no key or token is typed, pasted or
-printed. Creates a case for a test user, uploads the given files through the
-real presign -> PUT -> complete path (the private case bucket), waits for the
+printed. With CASE_AUTH_MODE=node there is no key to mint with: export a real
+access token from the test app as CASE_TEST_ACCESS_TOKEN first (--token-env).
+
+Creates a case for a test user, uploads the given files through the real
+presign -> PUT -> complete path (the private case bucket), waits for the
 worker to extract them, requests a brief, waits for it, and prints ids,
 statuses, counts, timings and cost only: never a filename, a document's text
 or the brief's text. The case is left in place so the brief can be read in
@@ -41,7 +44,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="+", help="files to upload (PDF, DOCX, images ...)")
     ap.add_argument("--base", default="http://127.0.0.1:5001/pyapi", help="API root on this box")
-    ap.add_argument("--user-id", default="case-live-test", help="userId claim of the test owner")
+    ap.add_argument("--user-id", default="case-live-test",
+                    help="userId claim of the test owner (CASE_AUTH_MODE=jwt only)")
+    ap.add_argument("--token-env", default="CASE_TEST_ACCESS_TOKEN",
+                    help="CASE_AUTH_MODE=node: environment variable holding a real access token")
     ap.add_argument("--matter-type", default="cheque_dishonour_ni138")
     ap.add_argument("--stage", default="")
     ap.add_argument("--our-side", default="complainant")
@@ -55,12 +61,23 @@ def main() -> int:
         print("CASE_WORKSPACE_ENABLED is off in this .env: nothing to test")
         return 2
     api_key = next((k.strip() for k in (S.API_KEYS or "").split(",") if k.strip()), "")
-    secret = str(S.CASE_JWT_SECRET or "")
-    if not secret:
-        print("CASE_JWT_SECRET (or USER_MEMORY_JWT_SECRET) is not set in this .env")
-        return 2
-    now = int(time.time())
-    token = mint_hs256({"userId": a.user_id, "iat": now, "exp": now + a.wait + 600}, secret)
+    if (getattr(S, "CASE_AUTH_MODE", "jwt") or "jwt").strip().lower() == "node":
+        # Node checks every token and this server holds no signing key, so the
+        # test needs a real access token from the test app (they last 15 min).
+        token = os.environ.get(a.token_env, "").strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        if not token:
+            print(f"CASE_AUTH_MODE=node: sign in on the test app, put that access token in the "
+                  f"{a.token_env} environment variable, and run again within its 15 minutes")
+            return 2
+    else:
+        secret = str(S.CASE_JWT_SECRET or "")
+        if not secret:
+            print("CASE_JWT_SECRET (or USER_MEMORY_JWT_SECRET) is not set in this .env")
+            return 2
+        now = int(time.time())
+        token = mint_hs256({"userId": a.user_id, "iat": now, "exp": now + a.wait + 600}, secret)
     H = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     if api_key:
         H["X-API-Key"] = api_key

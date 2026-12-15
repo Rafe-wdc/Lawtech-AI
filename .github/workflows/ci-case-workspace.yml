@@ -63,7 +63,8 @@ jobs:
       - run: pip install -r requirements-ci-case.txt
       - run: >-
           python -m pytest
-          tests/test_case_jwt_auth.py tests/test_case_auth.py tests/test_case_routes.py tests/test_case_health.py
+          tests/test_case_jwt_auth.py tests/test_case_auth.py tests/test_case_auth_node.py
+          tests/test_case_routes.py tests/test_case_health.py
           tests/test_case_sniff.py tests/test_case_s3.py tests/test_case_documents.py
           tests/test_case_extract.py tests/test_case_worker.py
           tests/test_case_playbook.py tests/test_case_rules.py tests/test_case_deadlines.py tests/test_case_brief.py

@@ -28,6 +28,38 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+@pytest.fixture(autouse=True)
+def _signin_configured(monkeypatch):
+    """Health now reports the sign-in check; pin it so the local .env cannot
+    change these results."""
+    monkeypatch.setattr(_settings, "CASE_AUTH_MODE", "jwt", raising=False)
+    monkeypatch.setattr(_settings, "CASE_JWT_SECRET", "test-secret", raising=False)
+
+
+def test_signin_mode_is_reported_without_secrets(monkeypatch):
+    monkeypatch.setattr(_settings, "CASE_WORKSPACE_ENABLED", True, raising=False)
+    import core.case_store as cs
+    monkeypatch.setattr(cs, "get_case_store", lambda: _Store(version=4))
+    out = _run(case_health.case_workspace_check())
+    assert out["auth_mode"] == "jwt" and out["auth_configured"] is True and out["status"] == "ok"
+    assert "test-secret" not in repr(out)
+    monkeypatch.setattr(_settings, "CASE_AUTH_MODE", "node", raising=False)
+    monkeypatch.setattr(_settings, "CASE_NODE_VERIFY_URL", "https://node.test/verify", raising=False)
+    out = _run(case_health.case_workspace_check())
+    assert out["auth_mode"] == "node" and out["auth_configured"] is True and "node.test" not in repr(out)
+
+
+def test_signin_not_configured_is_warn(monkeypatch):
+    monkeypatch.setattr(_settings, "CASE_WORKSPACE_ENABLED", True, raising=False)
+    monkeypatch.setattr(_settings, "CASE_AUTH_MODE", "node", raising=False)
+    monkeypatch.setattr(_settings, "CASE_NODE_VERIFY_URL", "", raising=False)
+    import core.case_store as cs
+    monkeypatch.setattr(cs, "get_case_store", lambda: _Store(version=4))
+    out = _run(case_health.case_workspace_check())
+    assert out["status"] == "warn" and out["auth_configured"] is False
+    assert out["detail"].startswith("sign-in check not configured")
+
+
 def test_flag_off_reports_off_without_touching_the_store(monkeypatch):
     monkeypatch.setattr(_settings, "CASE_WORKSPACE_ENABLED", False, raising=False)
     import core.case_store as cs

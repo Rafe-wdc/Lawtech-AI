@@ -776,6 +776,7 @@ def slow_extract(path: str, ext: str, doc_id: str) -> dict:
 
 def enable_feature(monkeypatch, secret: str = TEST_SECRET, enabled: bool = True) -> None:
     monkeypatch.setattr(_settings, "CASE_WORKSPACE_ENABLED", enabled, raising=False)
+    monkeypatch.setattr(_settings, "CASE_AUTH_MODE", "jwt", raising=False)
     monkeypatch.setattr(_settings, "CASE_JWT_SECRET", secret, raising=False)
     monkeypatch.setattr(_settings, "CASE_JWT_CLAIM", "userId", raising=False)
     monkeypatch.setattr(_settings, "CASE_JWT_LEEWAY_S", 30, raising=False)

@@ -35,11 +35,16 @@ def test_absent_and_invalid_tokens_are_401(monkeypatch):
     assert case_auth.verify_case_bearer({}) == ("", case_auth.AUTH_ABSENT)
     assert case_auth.verify_case_bearer({"Authorization": "Basic abc"}) == ("", case_auth.AUTH_INVALID)
     assert case_auth.verify_case_bearer({"Authorization": f"Bearer {mint('1', secret='wrong')}"}) == ("", case_auth.AUTH_INVALID)
-    assert case_auth.verify_case_bearer({"Authorization": f"Bearer {mint('1', ttl=-120)}"}) == ("", case_auth.AUTH_INVALID)
-    for headers in ({}, {"Authorization": "Bearer nope"}):
+    # genuine but past exp -> "expired", so the app knows to refresh
+    assert case_auth.verify_case_bearer({"Authorization": f"Bearer {mint('1', ttl=-120)}"}) == ("", case_auth.AUTH_EXPIRED)
+    # forged AND past exp stays "invalid"
+    assert case_auth.verify_case_bearer(
+        {"Authorization": f"Bearer {mint('1', secret='wrong', ttl=-120)}"}) == ("", case_auth.AUTH_INVALID)
+    for headers, code in (({}, "token_missing"), ({"Authorization": "Bearer nope"}, "token_invalid"),
+                          ({"Authorization": f"Bearer {mint('1', ttl=-120)}"}, "token_expired")):
         with pytest.raises(HTTPException) as e:
             case_auth.resolve_case_user(_request(headers))
-        assert e.value.status_code == 401
+        assert e.value.status_code == 401 and e.value.detail["code"] == code
 
 
 def test_valid_token_resolves_user(monkeypatch):

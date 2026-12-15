@@ -9,7 +9,11 @@ The case workspace is a feature-flagged router inside the existing API plus a se
 | Variable | Default | Meaning |
 |---|---|---|
 | `CASE_WORKSPACE_ENABLED` | `0` | Mount `/pyapi/cases`. Off means every case path is 404. |
-| `CASE_JWT_SECRET` | falls back to `USER_MEMORY_JWT_SECRET` | HS256 secret of Node's access token. Flag on with no secret → every case route is 403 (fail closed). |
+| `CASE_AUTH_MODE` | `jwt` | How the access token is checked: `jwt` = verify the HS256 signature here with `CASE_JWT_SECRET`; `node` = ask Node's user service (`CASE_NODE_VERIFY_URL`), no signing secret on this server. Any other value, or the chosen mode without its setting → every case route is 403 (fail closed). |
+| `CASE_JWT_SECRET` | falls back to `USER_MEMORY_JWT_SECRET` | `jwt` mode: HS256 secret of Node's access token. Ignored in `node` mode. |
+| `CASE_NODE_VERIFY_URL` | empty | `node` mode: Node's `POST /v2/api/user/auths/verify-token`, e.g. `https://test.lawttorney.com/v2/api/user/auths/verify-token` for dev. |
+| `CASE_NODE_VERIFY_TIMEOUT_S` | `5` | `node` mode: per call (0.5–30). A timeout is 503 `auth_unavailable`. |
+| `CASE_NODE_VERIFY_CACHE_S` | `120` | `node` mode: how long a confirmed token is remembered (under its sha256, never past its `exp`), so `/status` polling does not call Node each time. Also how long a user Node has just blocked can keep working. `0` = ask every time. |
 | `CASE_JWT_CLAIM` | `userId` | Claim that carries the owner id; comma-separated list accepted. |
 | `CASE_JWT_LEEWAY_S` | `30` | Clock skew tolerated on `exp` / `nbf`. |
 | `CASE_AUDIT_VIEW_WINDOW_SEC` | `900` | `case_view` is written at most once per user per case per window (also covers `/status` polling). |
@@ -47,7 +51,21 @@ There is no in-process concurrency setting: one job per process, run more proces
 
 ## Identity and status contract
 
-Every route needs the service key (`X-API-Key`) **and** `Authorization: Bearer <jwt>`. The owner of a case is the token's `userId`. 403 = feature off or unconfigured on this server; 401 = token missing, expired or forged; 404 = case or document does not exist **or belongs to someone else**. There is no unsigned mode. For local calls mint a token:
+Every route needs the service key (`X-API-Key`) **and** `Authorization: Bearer <jwt>`. The owner of a case is the token's `userId`. There is no unsigned mode.
+
+| Answer | `error` / `detail.code` | Meaning |
+|---|---|---|
+| 401 | `token_missing` | No `Authorization: Bearer` header. |
+| 401 | `token_invalid` | Malformed, forged, issued to another user, or (node) the user does not exist. Sign in again. |
+| 401 | `token_expired` | Genuine but past `exp`. The app refreshes it (`/v2/api/user/auths/refresh`) and retries once. |
+| 403 | `user_blocked` | `node` mode: Node says the account is blocked. |
+| 403 | `forbidden` (plain message) | Feature on but the sign-in check not configured on this server. |
+| 503 | `auth_unavailable` | `node` mode: Node could not be asked (down, timeout, an HTML or 5xx answer). Fail closed; retry later, do not sign the user out. |
+| 404 | `not_found` | Case or document does not exist **or belongs to someone else**. Every case path, `/meta` included, is 404 when the feature is off. |
+
+`node` mode sends `POST CASE_NODE_VERIFY_URL` with the token in the `accesstoken` header and `{"userId": <the token's userId, a number when numeric>}`; only 200 with `"status": true` (and, when present, the same `data.userId`) is a yes. Only Node's own JSON refusals (`"status": false`) are treated as a verdict on the token. An already expired token is refused without asking Node. The role claim for approvals is read from the same token once it is confirmed. Tokens, emails and Node's answers are never logged. Health reports `auth_mode` and `auth_configured` (an unconfigured sign-in check makes the entry `warn`).
+
+For local calls in `jwt` mode mint a token (`node` mode needs a real token from the app):
 
 ```
 python scripts/mint_dev_jwt.py --user-id 42 --ttl 3600
@@ -104,7 +122,7 @@ Document statuses: `uploading → queued | unsupported | failed`, then (slice 3)
 
 ```
 # fast suites (no database, no AWS)
-EMBEDDING_SERVICE_URL=http://127.0.0.1:9 python -m pytest tests/test_case_jwt_auth.py tests/test_case_auth.py tests/test_case_routes.py tests/test_case_health.py tests/test_case_sniff.py tests/test_case_s3.py tests/test_case_documents.py tests/test_case_extract.py tests/test_case_worker.py -q
+EMBEDDING_SERVICE_URL=http://127.0.0.1:9 python -m pytest tests/test_case_jwt_auth.py tests/test_case_auth.py tests/test_case_auth_node.py tests/test_case_routes.py tests/test_case_health.py tests/test_case_sniff.py tests/test_case_s3.py tests/test_case_documents.py tests/test_case_extract.py tests/test_case_worker.py -q
 
 # Postgres-backed suites (throwaway schema per run)
 docker run --rm -d --name case-pg -e POSTGRES_PASSWORD=t -p 5433:5432 postgres:16-alpine

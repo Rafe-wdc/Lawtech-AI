@@ -629,9 +629,12 @@ async def _restore_file_context(thread_id: str) -> dict | None:
 
     - Gemini URI valid  → use as-is (no upload)
     - Gemini URI expired → re-upload from local_path, update SQLite
-    Phase F (2026-06-28): single text pipeline. Only chromadb_collection
-    IDs are restored across turns; agents read content via
-    get_full_attachment(collection_id).
+
+    Each file comes back with its full text from the file record
+    (`extracted_texts`, as on the upload turn) and its collection id. Until
+    14 Dec 2026 only the collection ids were restored, so a follow-up on a
+    file whose collection was lost or never stored was answered, or drafted,
+    without the document and without a word about it.
     """
     all_thread_files = await chat_store.load_thread_files(thread_id)
     if not all_thread_files:
@@ -686,11 +689,8 @@ async def _restore_file_context(thread_id: str) -> dict | None:
              latest_batch_id=(latest_batch_id or "(legacy-ts-window)"),
              latest_ts=latest_ts)
 
-    # Phase F (RAG attachment routing plan, 2026-06-28): only
-    # chromadb_collections survive across turns. The Gemini Files URI
-    # channel (re-upload on expiry) was removed; agents read attachment
-    # content via get_full_attachment(collection_id) on demand.
     chromadb_collections: list[str] = []
+    extracted_texts: list[dict] = []
     file_names: list[str] = []
     # Gap #3 (2026-09-02): restore per-file classifier verdicts from
     # SQLite so file-kind-aware routing survives across turns. Empty
@@ -710,17 +710,27 @@ async def _restore_file_context(thread_id: str) -> dict | None:
         if coll and coll not in chromadb_collections:
             chromadb_collections.append(coll)
 
+        text = record.get("extracted_text") or ""
+        if text.strip():
+            # Pages not in the text are marked in it (core/page_status.py).
+            extracted_texts.append({
+                "name": filename,
+                "text": text,
+                "page_count": int(record.get("page_count") or 0),
+            })
+
         file_kinds.append({
             "name": filename,
             "kind": record.get("file_kind", "") or "",
             "confidence": float(record.get("file_kind_confidence") or 0.0),
         })
 
-    if not chromadb_collections:
+    if not chromadb_collections and not extracted_texts:
         return None
 
     return {
         "chromadb_collections": chromadb_collections,
+        "extracted_texts": extracted_texts,
         "summary": f"Restored {len(file_names)} file(s) from thread history",
         "file_names": file_names,
         "file_kinds": file_kinds,

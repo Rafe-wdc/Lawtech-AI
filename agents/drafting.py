@@ -3957,6 +3957,13 @@ async def _take_out_added_facts(draft: str, user_facts: str, user_query: str,
     if mode() == "off" or not (draft or "").strip():
         return draft
     from core.audit_status import mark_unverified
+    from core.page_status import UNOPENED_HEADER
+    if UNOPENED_HEADER in (user_facts or ""):
+        # Judged against a source with a document missing, the check takes out
+        # the client's real details (42 of them on dev, 14 Dec 2026).
+        mark_unverified()
+        log.warning("added_facts_check_unavailable", reason="document_not_opened")
+        return draft
     try:
         from core.deadline import remaining as _remaining
         rem = _remaining()
@@ -5586,6 +5593,7 @@ async def drafting_node(state: LegalAgentState) -> dict:
     # model which pages it has not seen, and the draft opens with a note
     # saying it is not a complete review (core/page_status.py).
     from core.page_status import (
+        PageStatus as _PageStatus,
         reading_status_header as _reading_header,
         status_from_entry as _status_from_entry,
         status_from_text as _status_from_text,
@@ -5629,6 +5637,15 @@ async def drafting_node(state: LegalAgentState) -> dict:
                             collection=cid, error=str(e))
         if chroma_added:
             facts_source = "mixed" if facts_source == "extracted" else "chroma"
+
+    # A document of this thread that neither source returned: the draft says
+    # so at the top instead of going out as if it had been used.
+    for name in ((fc.file_names if fc and fc.has_content else None) or []):
+        if name and name not in seen_names:
+            log.error("Document text could not be loaded; the draft will say so",
+                      file=name, collections=len(fc.chromadb_collections))
+            fact_blocks.append(_fact_block(name, "", _PageStatus(name=name, unopened=True)))
+            seen_names.add(name)
 
     if user_context:
         # No truncation: CLAUDE.md drafting invariant #3 + feedback_preserve_user_query

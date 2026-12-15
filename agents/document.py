@@ -922,6 +922,25 @@ async def document_node(state: LegalAgentState) -> dict:
                     error=str(_mmr_err)[:200],
                 )
 
+        # No chunks (the collections are gone, or were never stored) and the
+        # whole text is over what one call takes: send the pages that matter
+        # most to the question, picked as for an oversized draft.
+        _src_chars = sum(len(d.page_content) for d in retrieved_docs)
+        if _src_chars > LARGE_ATTACHMENT_CHAR_BUDGET:
+            from core.source_selection import select_source
+            _whole = "\n\n".join(
+                f"[Uploaded document — {(d.metadata or {}).get('source') or 'attached'}]\n"
+                f"{d.page_content}" for d in retrieved_docs)
+            _picked, _sel = await asyncio.to_thread(
+                select_source, _whole, [query], LARGE_ATTACHMENT_CHAR_BUDGET,
+                request=query)
+            log.info("No search index for a large bundle; answering from selected pages",
+                     chars_before=len(_whole), chars_after=len(_picked),
+                     mode=_sel.get("mode"))
+            retrieved_docs = [Document(page_content=_picked,
+                                       metadata={"source": "selected pages",
+                                                 "retrieval_mode": "selected_pages"})]
+
         # Step 2: Relevance gate removed for the full-doc path (Phase D
         # switched retrieval from MMR top-30 to get_full_attachment, which
         # returns the entire file as one Document). The old gate was

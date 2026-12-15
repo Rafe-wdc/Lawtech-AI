@@ -11,6 +11,9 @@ identical, allowing the cron to be retired safely later):
 
   uploads/{thread_id}/     mtime > UPLOAD_TTL_DAYS   (default 7d)
   chroma_store/{coll}/     mtime > CHROMA_TTL_DAYS   (default 30d)
+  collections inside chroma_store's database, by their file record's age
+                           created > CHROMA_TTL_DAYS (default 30d)
+  chroma_store/.ocr_cache/ mtime > UPLOAD_TTL_DAYS   (default 7d)
   /tmp/tmp*.pdf            mtime > TMP_PDF_TTL_HOURS (default 24h)
 
 Design notes:
@@ -257,6 +260,67 @@ def sweep_chroma(ttl_days: int = None, dry_run: bool = False) -> SweepResult:
     return r
 
 
+def sweep_collections(ttl_days: int = None, dry_run: bool = False) -> SweepResult:
+    """Delete the collections of files uploaded more than `ttl_days` ago.
+
+    A small collection lives only in chroma.sqlite3, with no folder of its
+    own, so `sweep_chroma` never sees it. Follow-ups do not need it: the
+    file's text is in its record (agents/memory._restore_file_context). Goes
+    by the records, so a collection whose record is not saved yet is safe."""
+    if ttl_days is None:
+        ttl_days = CHROMA_TTL_DAYS
+    r = SweepResult(kind="collections", dry_run=dry_run)
+    if not Path(CHROMA_STORE_ROOT, "chroma.sqlite3").exists():
+        return r
+    try:
+        from core.chat_store import chat_store
+        from core.clients import get_chroma_client
+        expired = set(chat_store.expired_collections(ttl_days))
+        if not expired:
+            return r
+        client = get_chroma_client()
+        existing = {c if isinstance(c, str) else c.name for c in client.list_collections()}
+        r.scanned = len(existing)
+        for name in expired & existing:
+            if not dry_run:
+                try:
+                    client.delete_collection(name)
+                except Exception as e:
+                    r.errors += 1
+                    if len(r.error_samples) < 3:
+                        r.error_samples.append(f"{name}: {short_err(e)}")
+                    continue
+            r.removed += 1
+    except Exception as e:
+        r.errors += 1
+        r.error_samples.append(short_err(e))
+        log.warning("GC: could not sweep old collections", error=short_err(e))
+    return r
+
+
+def sweep_ocr_cache(ttl_days: int = None, dry_run: bool = False) -> SweepResult:
+    """Delete cached page text (`chroma_store/.ocr_cache/`) not written for
+    `ttl_days`: client documents, kept no longer than the uploads."""
+    if ttl_days is None:
+        ttl_days = UPLOAD_TTL_DAYS
+    r = SweepResult(kind="ocr_cache", dry_run=dry_run)
+    root = Path(CHROMA_STORE_ROOT) / ".ocr_cache"
+    if not root.exists():
+        return r
+    cutoff = _now_epoch() - (ttl_days * 86400)
+    for child in root.iterdir():
+        if not child.is_file():
+            continue
+        r.scanned += 1
+        if not _mtime_older_than(child, cutoff):
+            continue
+        if dry_run:
+            r.removed += 1
+            continue
+        _rm_file_safe(child, r)
+    return r
+
+
 def sweep_tmp_pdfs(ttl_hours: int = None, dry_run: bool = False) -> SweepResult:
     """Delete `<tempdir>/tmp*.pdf` orphans older than `ttl_hours`.
 
@@ -314,11 +378,14 @@ def sweep_all(dry_run: bool = False) -> dict[str, Any]:
     started = time.perf_counter()
     r_uploads = sweep_uploads(dry_run=dry_run)
     r_chroma = sweep_chroma(dry_run=dry_run)
+    r_coll = sweep_collections(dry_run=dry_run)
+    r_ocr = sweep_ocr_cache(dry_run=dry_run)
     r_tmp = sweep_tmp_pdfs(dry_run=dry_run)
+    sweeps = (r_uploads, r_chroma, r_coll, r_ocr, r_tmp)
     elapsed_ms = int((time.perf_counter() - started) * 1000)
-    total_removed = r_uploads.removed + r_chroma.removed + r_tmp.removed
-    total_freed = r_uploads.bytes_freed + r_chroma.bytes_freed + r_tmp.bytes_freed
-    total_errors = r_uploads.errors + r_chroma.errors + r_tmp.errors
+    total_removed = sum(r.removed for r in sweeps)
+    total_freed = sum(r.bytes_freed for r in sweeps)
+    total_errors = sum(r.errors for r in sweeps)
     result = {
         "elapsed_ms": elapsed_ms,
         "dry_run": dry_run,
@@ -327,6 +394,8 @@ def sweep_all(dry_run: bool = False) -> dict[str, Any]:
         "total_errors": total_errors,
         "uploads": r_uploads.as_dict(),
         "chroma": r_chroma.as_dict(),
+        "collections": r_coll.as_dict(),
+        "ocr_cache": r_ocr.as_dict(),
         "tmp_pdf": r_tmp.as_dict(),
     }
     log.info("sweep_all completed",
@@ -337,6 +406,8 @@ def sweep_all(dry_run: bool = False) -> dict[str, Any]:
              total_errors=total_errors,
              uploads=r_uploads.removed,
              chroma=r_chroma.removed,
+             collections=r_coll.removed,
+             ocr_cache=r_ocr.removed,
              tmp_pdf=r_tmp.removed)
     return result
 

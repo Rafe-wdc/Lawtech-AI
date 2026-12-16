@@ -45,6 +45,7 @@ markdown-it-py>=3.0.0
 
 # File uploads (FastAPI)
 python-multipart>=0.0.6
+Pillow>=10.0.0
 werkzeug>=3.0.0
 
 # Rate limiting

@@ -510,6 +510,32 @@ Tests: `tests/test_run_store.py`, `test_run_worker.py`,
 `test_followup_document_text.py`. Set
 `TEST_POSTGRES_URL` to a scratch database to run the Postgres variants.
 
+## Lawyer recommendation (do not regress)
+
+`LAWYER_DIRECTORY=db`: `core/lawyer_store.py` (tables `lr_*`), `lawyer_routes.py`,
+`lawyer_codes.py`, `lawyer_identity.py`, `lawyer_directory.py`, texts in
+`config/lawyer_listing.py`. Settings: DEPLOYMENT.md "Lawyer recommendation".
+
+- **The user is whoever the checked token says.** Never take a `user_id` or
+  `user_role` from the request body here. No valid token: the question is not asked.
+- **Only `approved` lawyers are searched.** A change to a name, phone, email or Bar
+  Council detail, a new photo or a new past case takes the lawyer off the list until the team approves again.
+- **No rating, ranking, fee, paid place or "about me" text** (Bar Council Rule 36;
+  Madras HC, P.N. Vignesh v. Bar Council of India, 3 July 2024). Order is nearest
+  first, then rotating daily; never by years of experience.
+- **Past cases (`top_cases`) reach users only with `LAWYER_SHOW_CASES=1`.** The form has
+  no field for the result: claiming wins is advertising.
+- **The search shows the lawyer's phone, email and photo** to signed-in users only, at
+  most 30 searches an hour each. Nothing about the user goes to a lawyer. What is shown
+  must be named in `LISTING_CONSENT`; a change there needs a new version.
+- **The photo is redrawn, never kept as uploaded** (`core/lawyer_photo.py`), and is not
+  the ID card: the card is for our team only.
+- **Names, emails, phones, enrolment numbers, pin codes and codes are never logged.**
+  Codes are stored only as keyed hashes.
+
+Tests: `tests/test_lawyer_reco.py` (needs `TEST_POSTGRES_URL`),
+`test_lawyer_codes_and_chat.py`, `test_lawyer_directory.py`.
+
 ## Code Style
 
 - Python 3.12+

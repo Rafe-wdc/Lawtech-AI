@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lawyer approvals</title>
+<style>
+  :root { --ink:#1d2733; --soft:#5c6b7a; --line:#d8dfe6; --bg:#f3f6f8; --card:#ffffff; --main:#1f4f78; --ok:#1c6b45; --bad:#a3352b; }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 "Segoe UI",Arial,"Nirmala UI",sans-serif }
+  main { max-width:1060px; margin:0 auto; padding:24px 20px 60px }
+  h1 { font-size:24px; margin:0 0 16px } h2 { font-size:20px; margin:0 0 12px } h3 { font-size:16px; margin:0 0 6px } ul { margin:0 0 18px; padding-left:20px; overflow-wrap:anywhere }
+  [hidden] { display:none !important }
+  input, textarea, button { font:inherit; padding:9px 12px; border:1px solid var(--line); border-radius:6px; background:#fff; color:var(--ink) }
+  button { cursor:pointer } button:focus-visible, input:focus-visible, textarea:focus-visible { outline:3px solid #8fb8d8; outline-offset:1px }
+  button.main { background:var(--main); color:#fff; border-color:var(--main) }
+  button.ok { background:var(--ok); color:#fff; border-color:var(--ok) } button.bad { color:var(--bad); border-color:var(--bad) }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center }
+  .tabs { margin:0 0 16px } .tabs button[aria-pressed=true] { background:var(--main); color:#fff; border-color:var(--main) }
+  .cols { display:grid; grid-template-columns:minmax(240px,320px) 1fr; gap:20px; align-items:start }
+  @media (max-width:760px) { .cols { grid-template-columns:1fr } }
+  .list button { display:block; width:100%; text-align:left; margin:0 0 8px } .list small { color:var(--soft); display:block }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:20px }
+  dl { display:grid; grid-template-columns:170px 1fr; gap:6px 14px; margin:0 0 18px } dt { color:var(--soft) } dd { margin:0; overflow-wrap:anywhere }
+  .photo { display:block; max-width:140px; max-height:160px; border:1px solid var(--line); border-radius:6px }
+  #card img { max-width:100%; border:1px solid var(--line); border-radius:6px } #card { margin:0 0 18px }
+  textarea { width:100%; min-height:64px } label { display:block; margin:0 0 12px } .msg { margin:12px 0 0; color:var(--bad) }
+</style>
+</head>
+<body>
+<main>
+  <h1>Lawyer approvals</h1>
+  <form id="signin" class="panel">
+    <label>Your name<br><input id="who" autocomplete="name" required></label>
+    <label>Review key<br><input id="key" type="password" autocomplete="off" required></label>
+    <button class="main">Open the list</button>
+    <p class="msg" id="signmsg" role="alert"></p>
+  </form>
+  <div id="work" hidden>
+    <div class="row tabs" id="tabs"></div>
+    <div class="cols">
+      <div class="list" id="list"></div>
+      <div class="panel" id="detail"><p>Choose a lawyer from the list.</p></div>
+    </div>
+  </div>
+</main>
+<script>
+// Everything shown here was typed by someone else: textContent only, never innerHTML.
+const $ = id => document.getElementById(id), base = location.pathname.replace(/\/page\/?$/, '');
+const TABS = {waiting:'Waiting', approved:'Approved', rejected:'Refused or removed', withdrawn:'Withdrawn', draft:'Not submitted'};
+const SAYS = {wrong_key:'This key is not right.', not_set_up:'The review key is not set on the server yet.',
+  status_changed:'This one was already decided or changed. The list is refreshed.',
+  changed_since_opened:'The lawyer has sent new details since you opened this. Please read them again.',
+  call_first:'Call the lawyer first, then tick the box.', reason_missing:'Write a reason. The lawyer will see it.'};
+let key = '', who = '', tab = 'waiting', cardUrl = null;
+const el = (tag, text, cls) => { const n = document.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; };
+const when = t => t ? new Date(t).toLocaleString('en-IN', {dateStyle:'medium', timeStyle:'short'}) : '-';
+async function call(path, options = {}) {
+  const r = await fetch(base + path, {...options, headers: {'X-Review-Key': key, 'Content-Type': 'application/json'}});
+  if (!r.ok) { const b = await r.json().catch(() => ({})), c = b.detail && b.detail.code; const e = new Error(SAYS[c] || 'Something went wrong. Please try again.'); e.code = c; throw e; }
+  return r;
+}
+$('signin').onsubmit = async ev => {
+  ev.preventDefault(); key = $('key').value.trim(); who = $('who').value.trim(); $('signmsg').textContent = '';
+  try { await load(); $('signin').hidden = true; $('work').hidden = false; $('key').value = ''; } catch (e) { $('signmsg').textContent = e.message; }
+};
+async function load() {
+  const d = await (await call('/lawyers?limit=200&status=' + tab)).json();
+  $('tabs').replaceChildren(...Object.entries(TABS).map(([s, label]) => {
+    const b = el('button', `${label} (${d.counts[s]})`); b.setAttribute('aria-pressed', s === tab);
+    b.onclick = () => { tab = s; empty(); load().catch(e => empty(e.message)); }; return b; }));
+  $('list').replaceChildren(...(d.items.length ? d.items.map(i => {
+    const b = el('button', i.name || '(no name)'); b.append(el('small', `${i.office_city}, ${i.bar_council}`), el('small', i.submitted_at ? 'Sent ' + when(i.submitted_at) : 'Not sent'));
+    b.onclick = () => open(i.id).catch(e => empty(e.message)); return b; }) : [el('p', 'Nobody here.')]));
+}
+function empty(text) { $('detail').replaceChildren(el('p', text || 'Choose a lawyer from the list.')); }
+async function open(id) {
+  const d = await (await call('/lawyers/' + id)).json(), box = $('detail'), dl = el('dl');
+  const ok = t => t ? 'confirmed ' + when(t) : 'NOT confirmed';
+  for (const [k, v] of [['Phone', `${d.phone} (${ok(d.phone_confirmed_at)})`], ['Email', `${d.email} (${ok(d.email_confirmed_at)})`],
+    ['State Bar Council', d.bar_council], ['Enrolment number', d.enrolment_number], ['Enrolled in', d.enrolment_year],
+    ['Case types', d.case_types.join(', ')], ['Languages', d.languages.join(', ') || '-'], ['Office', `${d.office_city}, ${d.office_pin_code}`],
+    ['Agreed to be listed', when(d.consent_at)], ['Sent', when(d.submitted_at)]]) dl.append(el('dt', k), el('dd', v));
+  box.replaceChildren(el('h2', d.name || '(no name)'));
+  if (d.photo) { const p = el('img', null, 'photo'); p.alt = 'Photo users will see'; p.src = d.photo; box.append(p, el('p', 'Photo users will see')); }
+  box.append(dl);
+  if (d.top_cases.length) {
+    const cases = el('ul'); for (const c of d.top_cases) cases.append(el('li', `${c.title}. ${c.court}, ${c.case_number} (${c.year})`));
+    box.append(el('h3', 'Cases the lawyer says they argued: look each one up'), cases);
+  }
+  const card = el('div'); card.id = 'card'; box.append(card);
+  if (cardUrl) { URL.revokeObjectURL(cardUrl); cardUrl = null; }
+  if (d.has_id_card) {
+    const blob = await (await call('/lawyers/' + id + '/id-card')).blob(); cardUrl = URL.createObjectURL(blob);
+    if (blob.type === 'application/pdf') { const a = el('a', 'Open the ID card (PDF)'); a.href = cardUrl; a.target = '_blank'; a.rel = 'noopener'; card.append(a); }
+    else { const img = el('img'); img.alt = 'Bar Council ID card'; img.src = cardUrl; card.append(img); }
+  } else card.append(el('p', 'No ID card photo on file.'));
+  for (const h of d.history) box.append(el('p', `${when(h.created_at)}: ${h.decision} by ${h.reviewer}${h.reason ? '. ' + h.reason : ''}`));
+  if (d.status !== 'waiting' && d.status !== 'approved') return;
+  const reason = el('textarea'), rl = el('label', 'Reason (the lawyer sees it when refused or removed)'); rl.append(reason);
+  const msg = el('p', '', 'msg'), row = el('div', null, 'row'), tick = el('input'); tick.type = 'checkbox'; msg.setAttribute('role', 'alert');
+  const decide = async (decision, button) => {
+    button.disabled = true;
+    try { await call('/lawyers/' + id + '/decision', {method:'POST', body: JSON.stringify({decision, reviewer: who, reason: reason.value, called: tick.checked, submitted_at: d.submitted_at})}); empty('Saved.'); await load(); }
+    catch (e) { msg.textContent = e.message; button.disabled = false; if (e.code === 'status_changed') load(); }
+  };
+  if (d.status === 'waiting') {
+    const tl = el('label'); tl.append(tick, ' I called this lawyer and checked the card against the details and the photo'); box.append(tl);
+    const yes = el('button', 'Approve', 'ok'), no = el('button', 'Refuse', 'bad'); yes.onclick = () => decide('approved', yes); no.onclick = () => decide('rejected', no); row.append(yes, no);
+  } else { const off = el('button', 'Remove from the list', 'bad'); off.onclick = () => decide('removed', off); row.append(off); }
+  box.append(rl, row, msg);
+}
+</script>
+</body>
+</html>

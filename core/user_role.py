@@ -1,8 +1,9 @@
 """Is the user a lawyer / advocate, or not?
 
-The user's own answer is the only source of truth. It lives on their platform
-profile, next to their other account details; this backend stores nothing and
-reads what the app sends.
+The user's own answer is the only source of truth. With LAWYER_DIRECTORY=db it
+is kept in our own tables under the signed-in user (core/lawyer_store.py) and
+looked up for each chat request (core/lawyer_identity.role_for_chat). Without
+those tables this backend stores nothing and reads what the app sends.
 
 The classifier decides one thing: whether the question is worth asking. A
 query that carries a strong lawyer signal ("my client", a reporter citation,
@@ -11,7 +12,7 @@ out for that turn. Everything else gets the question, both a query that reads
 like a layperson's and one with no signal, because a lawyer who types casually
 cannot be told from a layperson on the text alone.
 
-Contract with the client:
+Contract with the client (when the app keeps the answer):
   - The client sends `user_role` ("lawyer" or "non_lawyer") with every request
     once the profile has it. A sent role means the question is never asked.
   - Without it, the stream may carry one `role_question` event after the
@@ -32,6 +33,9 @@ from dataclasses import dataclass, field
 ROLE_LAWYER = "lawyer"
 ROLE_NON_LAWYER = "non_lawyer"
 ROLE_UNKNOWN = "unknown"
+# Set by core/lawyer_identity.py, never by the app: nobody is signed in, so an
+# answer could not be saved and the question is left out.
+ROLE_NO_LOGIN = "no_login"
 
 # At or above this, a lawyer guess is trusted enough not to ask.
 LAWYER_CONFIDENT = 0.6
@@ -128,7 +132,7 @@ def guess_role(query: str | None) -> RoleGuess:
 
 
 def should_ask(client_role: str | None, guess: RoleGuess) -> bool:
-    if normalise_role(client_role):
+    if normalise_role(client_role) or client_role == ROLE_NO_LOGIN:
         return False
     return not (guess.role == ROLE_LAWYER and guess.confidence >= LAWYER_CONFIDENT)
 

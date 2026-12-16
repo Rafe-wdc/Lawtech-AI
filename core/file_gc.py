@@ -370,6 +370,20 @@ def sweep_tmp_pdfs(ttl_hours: int = None, dry_run: bool = False) -> SweepResult:
 # Aggregate + loop
 # ---------------------------------------------------------------------
 
+def _tidy_lawyer_tables() -> dict[str, int] | None:
+    """ID card photos a month after the decision, and old codes
+    (core/lawyer_store.py). None when the feature is off or the database is away."""
+    from core.lawyer_directory import is_db
+    if not is_db():
+        return None
+    try:
+        from core.lawyer_store import get_lawyer_store
+        return get_lawyer_store().tidy()
+    except Exception as e:
+        log.warning("Lawyer tables not tidied", error=type(e).__name__)
+        return None
+
+
 def sweep_all(dry_run: bool = False) -> dict[str, Any]:
     """Run every sweep bucket. Returns aggregated summary dict.
 
@@ -398,6 +412,8 @@ def sweep_all(dry_run: bool = False) -> dict[str, Any]:
         "ocr_cache": r_ocr.as_dict(),
         "tmp_pdf": r_tmp.as_dict(),
     }
+    if not dry_run:
+        result["lawyer_tables"] = _tidy_lawyer_tables()
     log.info("sweep_all completed",
              elapsed_ms=elapsed_ms,
              dry_run=dry_run,

@@ -488,6 +488,35 @@ A second question on a thread that is still answering gets **409** with
 
 ---
 
+## Lawyer recommendation
+
+Off by default. App side: `docs/frontend_integration_guide.md`, "Saving answers and
+the lawyer's form". Needs Postgres and a sign-in check the app's token passes
+(`CASE_AUTH_MODE`). Put the settings in `.env`, then restart the web and runner units:
+
+| Setting | Use |
+|---|---|
+| `USER_ROLE_QUESTION=1` | asks whether the user is a lawyer |
+| `LAWYER_OFFER=1` | offers a non-lawyer with a real case a recommendation |
+| `LAWYER_DIRECTORY` | empty: off. `mock`: invented lawyers, never on production. `db`: lawyers our team approved, with the tables and routes |
+| `LAWYER_SHOW_CASES=1` | shows users the past cases a lawyer listed. Keep it off until an advocate clears it: Bar Council Rule 36 allows only a fixed list of details online, and past cases are not on it. The team sees them either way |
+| `LAWYER_CODE_SECRET` | long random value; without it no code is sent. Changing it voids the codes sent in the last 5 minutes |
+| `LAWYER_REVIEW_KEY` | long random value for the people who approve lawyers; not the admin key |
+| `CASE_EMAIL_USER`, `CASE_EMAIL_PASSWORD`, `CASE_EMAIL_HOST`, `CASE_EMAIL_PORT` | mailbox for email codes, shared with the case links |
+| `SMARTPING_USERNAME`, `SMARTPING_PASSWORD`, `SMARTPING_SENDER_ID`, `SMARTPING_ENTITY_ID`, `SMARTPING_OTP_TEMPLATE_ID`, `SMARTPING_OTP_TEMPLATE` | SMS codes. The template must be the registered text, letter for letter, with `{otp}` |
+| `LAWYER_SMS_DAILY_MAX` | SMS a day for the whole service (default 500) |
+
+- **Tables** (`lr_*`) are created on first use.
+- **Approving lawyers:** open `/pyapi/lawyer-review/page` and type the review key. Call
+  the lawyer before approving. ID card photos are deleted 30 days after the decision.
+- **No codes arrive:** `GET /pyapi/lawyer-reco/meta` shows under `codes` whether `email`
+  and `sms` are fully set up. `code_not_sent` (503): a setting is missing, or the mailbox
+  or SmartPing refused. `codes_paused` (503): the daily SMS limit is reached.
+- **SmartPing request format is not confirmed by a real SMS yet** (2026-12-16). Send one
+  to your own phone before switching on.
+
+---
+
 ## Directory Layout on Server
 
 ```

@@ -83,6 +83,30 @@ def test_a_link_from_creation_to_the_end(store):
     assert run(store.resolve_upload_link("h1"))["state"] == "off"
 
 
+def test_consent_stays_with_the_case_but_not_with_another_address(store, monkeypatch):
+    monkeypatch.setattr(case_store, "LINK_EMAIL_GAP_SEC", 0)                         # no one-minute guard here
+    cid = _case(store, "consent-owner")
+
+    def link(to=""):
+        return _link(store, cid, "consent-owner", token=uuid.uuid4().hex, send_to=to)
+
+    first = link("a@x.com")
+    assert first["consent_at"] is None
+    run(store.consent_upload_link(first["link_id"], version="v1", lang="en"))
+    when = run(store.get_upload_link(cid, "consent-owner"))["consent_at"]
+    for to in ("a@x.com", "", "a@x.com"):                                            # sent again, copied, sent again
+        got = link(to)
+        assert (got["consent_at"], got["consent_version"]) == (when, "v1"), to
+    assert link("b@x.com")["consent_at"] is None                                     # maybe someone else: asked
+    run(store.consent_upload_link(run(store.get_upload_link(cid, "consent-owner"))["link_id"], version="v2", lang="mr"))
+    assert link("b@x.com")["consent_version"] == "v2" and link("a@x.com")["consent_version"] == "v1"     # each their own
+    langs = _sql(store, "SELECT DISTINCT consent_lang FROM case_upload_links WHERE case_id = %s AND consent_version = 'v2'",
+                 (cid,))
+    assert [r["consent_lang"] for r in langs] == ["mr"]
+    other = _case(store, "consent-owner")                                            # another case starts fresh
+    assert _link(store, other, "consent-owner")["consent_at"] is None
+
+
 def test_states_follow_the_clock_and_the_case(store):
     cid = _case(store)
     link = _link(store, cid, token="s1")

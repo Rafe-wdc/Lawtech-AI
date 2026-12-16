@@ -185,6 +185,31 @@ def test_no_file_before_consent_and_the_version_agreed_to_is_kept(env, monkeypat
     assert env.page(code).json()["consent"]["agreed"] is False and _code(env.presign(code)) == "consent_required"
 
 
+def test_a_client_agrees_once_per_case(env, monkeypatch):
+    cid = env.case()
+    first = env.link(cid)["code"]
+    env.agree(first)
+    when = env.store.links[0]["consent_at"]
+    new = env.link(cid)["code"]                                       # the old link ends, the consent stays
+    assert env.page(first).status_code == 410
+    assert env.page(new).json()["consent"]["agreed"] is True and env.presign(new).status_code == 201
+    assert env.store.links[1]["consent_at"] == when and env.store.links[1]["consent_lang"] == "mr"
+    assert env.client.delete(f"/pyapi/cases/{cid}/upload-link", headers=U1).status_code == 200
+    assert env.page(env.link(cid)["code"]).json()["consent"]["agreed"] is True        # also after switching it off
+    other = env.link(env.case())["code"]                              # another case is asked
+    assert env.page(other).json()["consent"]["agreed"] is False and _code(env.presign(other)) == "consent_required"
+    monkeypatch.setattr(consent, "VERSION", "v2")                     # new wording is asked again, once
+    again = env.link(cid)["code"]
+    assert env.page(again).json()["consent"]["agreed"] is False
+    env.agree(again, version="v2")
+    assert env.page(env.link(cid)["code"]).json()["consent"]["agreed"] is True
+
+
+def test_the_paragraph_names_the_outside_ai_service_in_both_languages():
+    """The client never sees the Terms of Use, so this is the only place they are told."""
+    assert all("AI" in t and "Google" in t for t in consent.TEXT.values())
+
+
 def test_a_file_from_the_link_is_treated_like_the_lawyers_own(ready):
     env, cid, code = ready
     sent = env.send(cid, code, "cheque.pdf")

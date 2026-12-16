@@ -1128,12 +1128,23 @@ class CaseStore:
             replaced = conn.execute(
                 "UPDATE case_upload_links SET revoked_at = now() WHERE case_id = %s AND revoked_at IS NULL",
                 (cid,)).rowcount
+            # A client agrees once per case: what they agreed to on an earlier
+            # link comes along, with the time they agreed. Two different email
+            # addresses may be two people, so the second one is asked; only the
+            # link agreed on counts (consent_at >= created_at), or a copied link
+            # in between would pass one person's consent on to the other.
+            agreed = conn.execute(
+                """SELECT consent_at, consent_version, consent_lang FROM case_upload_links
+                    WHERE case_id = %(c)s AND consent_at >= created_at
+                      AND (sent_to = %(to)s OR sent_to = '' OR %(to)s = '')
+                    ORDER BY consent_at DESC LIMIT 1""", {"c": cid, "to": send_to or ""}).fetchone() or {}
             conn.execute(
                 """INSERT INTO case_upload_links (link_id, case_id, owner_user_id, token_hash, from_name, max_files,
-                                                  max_bytes, sent_to, expires_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now() + %s * interval '1 day')""",
+                                                  max_bytes, sent_to, consent_at, consent_version, consent_lang,
+                                                  expires_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now() + %s * interval '1 day')""",
                 (lid, cid, owner_user_id, token_hash, from_name or "", int(max_files), int(max_bytes), send_to or "",
-                 int(days)))
+                 agreed.get("consent_at"), agreed.get("consent_version"), agreed.get("consent_lang"), int(days)))
             row = conn.execute(self._LINK_SQL + " WHERE l.link_id = %s", (lid,)).fetchone()
             conn.commit()
         log.info("Upload link created", case=str(cid)[:8], link=str(lid)[:8], replaced=int(replaced))
@@ -1142,7 +1153,8 @@ class CaseStore:
     async def create_upload_link(self, case_id: str, owner_user_id: str, *, token_hash: str, from_name: str,
                                  days: int, max_files: int, max_bytes: int, send_to: str = "") -> Optional[dict]:
         """``send_to``: the address this link is about to be emailed to. The
-        email limits are checked with it, before the old link ends."""
+        email limits are checked with it, before the old link ends. The new link
+        keeps the consent the client gave on an earlier link of this case."""
         return await asyncio.to_thread(self._create_upload_link_sync, case_id, owner_user_id, token_hash, from_name,
                                        days, max_files, max_bytes, send_to)
 

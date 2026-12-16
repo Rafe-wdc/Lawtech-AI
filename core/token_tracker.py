@@ -63,6 +63,7 @@ _MODEL_PRICES_USD_PER_M: dict[str, tuple[float, float]] = {
     "gemini-3.1-flash-lite":        (0.25,   1.50),
     "gemini-3.1-pro-preview":       (4.00,  18.00),
     "gemini-pro-latest":            (4.00,  18.00),
+    "gemini-transcribe-1":          (1.25,   7.50),     # audio in, text out; read 2026-12-16
     "google_genai:gemini-3.8-flash":       (0.75,  3.75),
     "google_genai:gemini-3.7-flash":       (0.75,  3.75),
     "google_genai:gemini-3.6-flash":       (0.75,  3.75),

@@ -28,6 +28,7 @@ on:
       - "core/file_processor.py"
       - "core/metrics.py"
       - "core/bench_research_llm.py"
+      - "core/token_tracker.py"
       - "scripts/mint_dev_jwt.py"
       - "requirements-ci-case.txt"
       - ".github/workflows/ci-case-workspace.yml"
@@ -74,6 +75,7 @@ jobs:
           tests/test_case_extract.py tests/test_case_worker.py
           tests/test_case_playbook.py tests/test_case_rules.py tests/test_case_deadlines.py tests/test_case_brief.py
           tests/test_case_screens.py tests/test_case_client_upload.py tests/test_case_send_link.py
+          tests/test_case_recordings.py
           tests/test_case_store_pg.py tests/test_case_store_pg_docs.py tests/test_case_store_pg_jobs.py
           tests/test_case_store_pg_briefs.py tests/test_case_store_pg_links.py
           tests/test_lawyer_reco.py

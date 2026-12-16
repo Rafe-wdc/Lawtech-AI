@@ -18,3 +18,6 @@ python-dateutil>=2.8.0
 # lawyer recommendation: ID card and photo uploads, and redrawing the photo
 python-multipart>=0.0.6
 Pillow>=10.0.0
+# recordings: the sound is decoded and measured in the worker (tests/test_case_recordings.py)
+av>=14.0.0
+numpy>=1.26.0

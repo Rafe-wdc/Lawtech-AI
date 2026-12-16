@@ -215,6 +215,7 @@ class CaseMetaOut(BaseModel):
 # --- slice 2: documents, status, soft delete ---------------------------------
 
 FILENAME_MAX = 255
+SPEAKER_NAME_MAX = 120
 _SHA256_RE = r"^(?:[a-fA-F0-9]{64})?$"
 
 
@@ -237,6 +238,23 @@ class UploadInstructions(BaseModel):
     method: str = "PUT"
     headers: dict[str, str]
     expires_at: datetime
+
+
+class SpeakerOut(BaseModel):
+    """A voice in a recording. ``name`` is what the advocate typed; empty until then."""
+    id: str                                   # S1, S2, ...
+    label: str                                # "Speaker 1"
+    name: str = ""
+    first_at: float = 0                       # seconds from the start: where to listen to tell who it is
+    seconds: float = 0                        # how long this voice speaks
+
+
+class RecordingOut(BaseModel):
+    duration_s: int
+    speakers: list[SpeakerOut] = Field(default_factory=list)
+    languages: list[str] = Field(default_factory=list)      # hi, mr, gu, en ... the most spoken first
+    labels_may_repeat: bool = False           # one person may have two labels (recordings over 14 minutes)
+    unheard_s: int = 0                        # seconds of sound no words were written down for
 
 
 class DocumentOut(BaseModel):
@@ -263,6 +281,38 @@ class DocumentOut(BaseModel):
     updated_at: datetime
     ready_at: Optional[datetime] = None
     source: str = "lawyer"                    # lawyer | client (sent through the case's upload link)
+    recording: Optional[RecordingOut] = None  # audio and video that was read
+
+
+class TranscriptLine(BaseModel):
+    n: int                                    # what a brief's cite calls ``segment``
+    at: str                                   # "12:30"
+    start: float
+    end: float
+    speaker: str = ""                         # speaker id; "" when nobody was heard
+    text: str
+
+
+class TranscriptOut(BaseModel):
+    doc_id: str
+    recording: RecordingOut
+    lines: list[TranscriptLine]
+    notes: list[str]                          # shown above the words
+    names_in_case: list[str]                  # names given in this case so far, to pick from
+
+
+class SpeakerNamesIn(BaseModel):
+    """``{"S1": "Ramesh Verma", "S2": ""}``: an empty name takes it off again."""
+    model_config = ConfigDict(extra="forbid")
+    names: dict[str, str] = Field(..., min_length=1, max_length=40)
+
+    @field_validator("names")
+    @classmethod
+    def _names(cls, v: dict[str, str]) -> dict[str, str]:
+        out = {k: " ".join(re.sub(r"[\[\]|]", " ", name).split()) for k, name in v.items()}
+        if any(len(name) > SPEAKER_NAME_MAX for name in out.values()):
+            raise ValueError(f"a name is at most {SPEAKER_NAME_MAX} characters")
+        return out
 
 
 class DocumentPresignOut(DocumentOut):

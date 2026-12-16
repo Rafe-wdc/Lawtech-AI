@@ -5,7 +5,8 @@ The browser PUTs straight to S3, so the API never holds the whole file. At
 what is there agrees with the extension the lawyer uploaded under. A dozen
 signatures cover every type the ingestion pipeline accepts (the same set as
 ``core/file_processor.ALLOWED_EXTENSIONS``) plus the audio and video
-containers that are stored as ``unsupported`` until transcription ships.
+containers (written down by ``core/case_transcribe.py`` when
+``CASE_RECORDINGS_ENABLED`` is on, stored as ``unsupported`` when it is off).
 Anything else (executables, legacy ``.doc``, unknown binaries) is a mismatch.
 
 No third-party sniffer: ``python-magic`` is absent and ``filetype`` is only a
@@ -201,7 +202,7 @@ def matches(head: bytes, ext: str) -> tuple[bool, str]:
 
     Images must match exactly (a PNG under ``.jpg`` is a mismatch), OOXML must
     be the right package, any audio or video container satisfies any media
-    extension (the row becomes ``unsupported`` either way), and text
+    extension (the decoder reads the content, not the name), and text
     extensions accept any clean text regardless of what it starts with.
     """
     spec = SUPPORTED_TYPES.get(ext)

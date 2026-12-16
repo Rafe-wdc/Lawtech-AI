@@ -20,6 +20,7 @@ from typing import Optional
 from core.case_brief_schema import ANCHOR_KINDS
 from core.case_playbook import Playbook
 from core.case_rules import Rules
+from core.case_transcribe import clock, recording_notes, speaker_label
 
 MIN_CHARS_PER_DOC = 4_000          # every document shows at least this much before pro-rata cuts
 LINE_TEXT_CAP = 6_000              # one sidecar line longer than this is cut (a page is rarely more)
@@ -42,9 +43,26 @@ class PackDoc:
     unread_sections: int = 0
     ocr_page_set: set = field(default_factory=set)
     quality: list[str] = field(default_factory=list)
+    recording: Optional[dict] = None                     # audio / video: length, voices and their names
+    segments: dict[int, dict] = field(default_factory=dict)      # recording: segment number -> its line
+    unread_segments: set = field(default_factory=set)
+    unread_from: Optional[str] = None                    # recording: "41:20", nothing after it was read
+
+    def voice(self, speaker_id: Optional[str]) -> str:
+        """"Speaker 1", with the name the advocate gave it, if any."""
+        label = speaker_label(speaker_id)
+        name = next((s.get("name") for s in (self.recording or {}).get("speakers") or []
+                     if s.get("id") == speaker_id), "")
+        return f"{label} ({name})" if label and name else label
+
+    @property
+    def unnamed(self) -> list[str]:
+        return [s["label"] for s in (self.recording or {}).get("speakers") or [] if not s.get("name")]
 
     @property
     def unit(self) -> str:
+        if self.recording:
+            return "segment"
         return "page" if any((ln.get("unit") == "page") for ln in self.lines) or self.page_count else "section"
 
 
@@ -55,6 +73,10 @@ class Pack:
     budget: int
     unread_pages_total: int
     not_extracted: list[dict]        # documents with no text (unsupported, failed, media)
+
+    @property
+    def recordings_cut(self) -> int:
+        return sum(1 for d in self.docs if d.unread_from)
 
     def by_label(self) -> dict[str, PackDoc]:
         return {d.label: d for d in self.docs}
@@ -93,6 +115,13 @@ def build_pack(documents: list[dict], sidecars: dict[str, list[dict]], *, max_ch
             clean.append(rec)
             if ln.get("source") == "ocr" and ln.get("page"):
                 pd.ocr_page_set.add(int(ln["page"]))
+        if d.get("recording"):
+            pd.recording = d["recording"]
+            pd.segments = {int(x["page"]): x for x in clean if x.get("page")}
+            pd.quality.extend(recording_notes(d["recording"], pd.ext))
+            if pd.unnamed:
+                pd.quality.append("Not named yet: " + ", ".join(pd.unnamed) + ". Say who they are before relying on "
+                                  "who said what.")
         pd.lines = clean
         pd.total_chars = sum(len(x["text"]) for x in clean)
         if pd.ocr_pages:
@@ -133,7 +162,12 @@ def _fit_budget(docs: list[PackDoc], max_chars: int) -> None:
         dropped = d.lines[len(kept):]
         d.lines = kept
         d.included_chars = used
-        if d.unit == "page":
+        if d.unit == "segment":
+            if dropped:
+                d.unread_segments = {int(x["page"]) for x in dropped}
+                d.unread_from = clock(dropped[0]["start"])
+                d.quality.append(f"Not read from {d.unread_from} on: over the brief's input budget")
+        elif d.unit == "page":
             d.unread_pages = sorted({int(x["page"]) for x in dropped if x.get("page") and x["text"].strip()})
         else:
             d.unread_sections = sum(1 for x in dropped if x["text"].strip())
@@ -142,9 +176,26 @@ def _fit_budget(docs: list[PackDoc], max_chars: int) -> None:
             d.quality.append(f"{what} not read: over the brief's input budget")
 
 
+def _recording_head(d: PackDoc) -> str:
+    voices = [d.voice(s["id"]) + ("" if s.get("name") else " (not named)") for s in d.recording.get("speakers") or []]
+    head = f"### {d.label} | RECORDING | type={d.ext} | length={clock(d.recording.get('duration_s') or 0)}"
+    if voices:
+        head += f" | voices: {', '.join(voices)}"
+    if d.unread_from:
+        head += f" | NOT READ from {d.unread_from} on"
+    return head
+
+
 def render_pack(pack: Pack) -> str:
     out: list[str] = []
     for d in pack.docs:
+        if d.recording:
+            out.append(_recording_head(d))
+            for ln in d.lines:
+                who = d.voice(ln.get("speaker"))
+                out.append(f"[{d.label} p.{ln['page']} {clock(ln['start'])}{' ' + who if who else ''}] {ln['text'].strip()}")
+            out.append("")
+            continue
         head = f"### {d.label} | kind={d.kind or 'unknown'} | type={d.ext} | pages={d.page_count or '?'}"
         if d.ocr_pages:
             head += f" | ocr_pages={d.ocr_pages}"
@@ -263,6 +314,23 @@ def _c3_block(rules: Rules) -> str:
     return "\n".join(lines)
 
 
+_RECORDINGS = (
+    "RECORDINGS. A document marked RECORDING is sound written down by a machine. Every line starts with its number "
+    "after \"p.\", the time it begins and the voice: [D4 p.7 12:30 Speaker 1]. Cite it like a page: doc D4, page 7; in "
+    "running text write [D4 p.7] and never the time (the system puts it in).\n"
+    "- What a recording shows is that a thing was SAID. Report it as said: \"Speaker 2 says the money was paid on 5 "
+    "August\". That it is true is not proved by the recording: put the matter under client_word_only, or under disputed "
+    "and contradictions when another source differs. Under proved_by_documents goes only a saying that matters in "
+    "itself, such as an admission, a promise or a threat heard on the recording.\n"
+    "- A voice is Speaker 1, Speaker 2 and so on. Use a person's name or role (client, advocate, accused) for a voice "
+    "only where the advocate has given it, in brackets after the number. Never work out who is speaking, not even when "
+    "a speaker gives a name: then write \"Speaker 1, who gives the name Asha\", not \"Speaker 1 (Asha)\", \"Speaker 1 "
+    "(legal counsel)\", \"identified as Asha\" or \"the client said\". This holds in every section, the parties, the "
+    "summary and the inventory too.\n"
+    "- Words can be misheard. Amounts, dates and names heard only in a recording are given as heard.\n"
+    "- Quotes are copied in the language of the line, in its own script.")
+
+
 def build_prompt(*, case: dict, rules: Rules, playbook: Optional[Playbook], pack: Pack, today: date,
                  statute_texts: Optional[dict[str, str]] = None) -> str:
     """The full prompt text: instructions, case, checklist, pack."""
@@ -293,6 +361,8 @@ def build_prompt(*, case: dict, rules: Rules, playbook: Optional[Playbook], pack
     c3 = _c3_block(rules)
     if c3:
         parts.append(c3)
+    if any(d.recording for d in pack.docs):
+        parts.append(_RECORDINGS)
     parts.append("SECTIONS, in this order, with their limits:\n" + _sections_block(rules))
     parts.append(
         "FACTS are split three ways: proved_by_documents (cited), disputed (two sources disagree: list both under "
@@ -315,6 +385,9 @@ def build_prompt(*, case: dict, rules: Rules, playbook: Optional[Playbook], pack
     if pack.unread_pages_total:
         parts.append(f"NOTE: {pack.unread_pages_total} page(s) across the file were not read (input budget); "
                      f"they are listed per document. Say so in the snapshot and the inventory.")
+    if pack.recordings_cut:
+        parts.append(f"NOTE: {pack.recordings_cut} recording(s) were not read to the end (input budget); the point is "
+                     f"given per recording. Say so in the snapshot.")
     parts.append("THE FILE:\n" + render_pack(pack))
     return "\n\n".join(parts)
 

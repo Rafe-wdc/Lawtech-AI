@@ -107,6 +107,7 @@ def sidecar_bytes(lines: list[dict], doc_id: str, duplicate_of: Optional[str] = 
             "heading": ln.get("heading"), "text": ln["text"], "source": ln["source"],
             "confidence": ln.get("confidence"), "chars": ln["chars"],
         }
+        rec.update({k: ln[k] for k in ("start", "end", "speaker") if ln.get(k) is not None})      # recordings
         if duplicate_of:
             rec["duplicate_of"] = duplicate_of
         out.append(json.dumps(rec, ensure_ascii=False))
@@ -118,12 +119,14 @@ def parse_sidecar(data: bytes) -> list[dict]:
 
 
 def meta_document(doc: dict, *, sha256: str, extractor: str, page_count: Optional[int], chars_total: int,
-                  ocr_pages: int, lines: int, duplicate_of: Optional[str] = None) -> dict:
+                  ocr_pages: int, lines: int, duplicate_of: Optional[str] = None,
+                  recording: Optional[dict] = None) -> dict:
     return {
         "sidecar_schema": SIDECAR_SCHEMA, "doc_id": doc["doc_id"], "case_id": doc["case_id"],
         "ext": doc["ext"], "size_bytes": int(doc["size_bytes"]), "sha256": sha256,
         "extractor": extractor, "page_count": page_count, "chars_total": chars_total,
         "ocr_pages": ocr_pages, "lines": lines, "duplicate_of": duplicate_of,
+        **({"recording": recording} if recording else {}),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -222,18 +225,20 @@ def run_ingest_job(job: dict, doc: dict, *, store, s3, tmp_root: str, timeout_s:
     # 4. sidecar
     lines = result["lines"]
     meta = meta_document(doc, sha256=sha, extractor=result["extractor"], page_count=result["page_count"],
-                         chars_total=result["chars_total"], ocr_pages=result["ocr_pages"], lines=len(lines))
+                         chars_total=result["chars_total"], ocr_pages=result["ocr_pages"], lines=len(lines),
+                         recording=result.get("recording"))
     tk, mk = _put_sidecar(s3, cid, did, sidecar_bytes(lines, did), meta)
 
     # 5. kind (flagged)
-    kind, conf = classify_kind(lines, doc["ext"], did) if classify else ("", 0.0)
+    recording = result.get("recording")
+    kind, conf = classify_kind(lines, doc["ext"], did) if classify and not recording else ("", 0.0)
     _check_abort(abort, lost)
 
     # 6. finalise
     row = store.finish_document_sync(
         did, cid, status=DOC_READY, sha256=sha, page_count=result["page_count"],
         chars_total=result["chars_total"], ocr_pages=result["ocr_pages"], extractor=result["extractor"],
-        text_key=tk, meta_key=mk, kind=kind, kind_confidence=conf,
+        text_key=tk, meta_key=mk, kind=kind, kind_confidence=conf, recording=recording,
     )
     log.info("Ingest done", case=cid[:8], doc=did[:8], extractor=result["extractor"], lines=len(lines),
              pages=result["page_count"], ocr_pages=result["ocr_pages"], chars=result["chars_total"],
@@ -263,12 +268,13 @@ def _finish_duplicate(doc: dict, original: str, sha: str, *, store, s3, abort, l
     _check_abort(abort, lost)
     meta = meta_document(doc, sha256=sha, extractor=orig_meta.get("extractor") or "",
                          page_count=orig_meta.get("page_count"), chars_total=int(orig_meta.get("chars_total") or 0),
-                         ocr_pages=int(orig_meta.get("ocr_pages") or 0), lines=len(lines), duplicate_of=original)
+                         ocr_pages=int(orig_meta.get("ocr_pages") or 0), lines=len(lines), duplicate_of=original,
+                         recording=orig_meta.get("recording"))
     tk, mk = _put_sidecar(s3, cid, did, sidecar_bytes(lines, did, duplicate_of=original), meta)
     row = store.finish_document_sync(
         did, cid, status=DOC_DUPLICATE, sha256=sha, duplicate_of=original,
         page_count=meta["page_count"], chars_total=meta["chars_total"], ocr_pages=meta["ocr_pages"],
-        extractor=meta["extractor"], text_key=tk, meta_key=mk,
+        extractor=meta["extractor"], text_key=tk, meta_key=mk, recording=meta.get("recording"),
     )
     log.info("Duplicate confirmed by sha256", case=cid[:8], doc=did[:8], original=original[:8],
              finalised=row is not None)

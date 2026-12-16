@@ -27,7 +27,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Optional
 
-from core.case_sniff import DOCUMENT_TYPES, IMAGE_TYPES
+from core.case_sniff import DOCUMENT_TYPES, IMAGE_TYPES, MEDIA_TYPES
 from core.logger import get_logger, short_err
 
 log = get_logger("CaseExtract")
@@ -42,8 +42,11 @@ DEFAULT_ENTRY = "core.case_extract:extract_document"
 PERMANENT_CODES = frozenset({
     "mime_mismatch", "size_mismatch", "sse_missing", "object_missing", "case_cap_exceeded",
     "encrypted_pdf", "empty_pdf", "corrupt_file", "unsupported_type",
+    # recordings (core/case_transcribe.py)
+    "no_audio_track", "no_speech", "recording_too_long", "transcribe_model",
 })
-TRANSIENT_CODES = frozenset({"extract_error", "ocr_error", "timeout", "storage_error", "internal", "worker_lost"})
+TRANSIENT_CODES = frozenset({"extract_error", "ocr_error", "timeout", "storage_error", "internal", "worker_lost",
+                             "transcribe_error"})
 
 _CORRUPT_TYPES = ("FileDataError", "EmptyFileError", "BadZipFile", "PackageNotFoundError",
                   "InvalidFileException", "XMLSyntaxError")
@@ -53,8 +56,10 @@ _CORRUPT_HINTS = ("cannot open", "not a pdf", "format error", "corrupt", "not a 
 @dataclass
 class Line:
     """One sidecar record. ``unit`` is ``page`` (PDF, image), ``section``
-    (DOCX, TXT, MD) or ``sheet`` (XLSX, CSV). ``page`` is 1-based for pages
-    and ``None`` otherwise; ``index`` is the 0-based ordinal."""
+    (DOCX, TXT, MD), ``sheet`` (XLSX, CSV) or ``segment`` (one turn of a
+    recording). ``page`` is 1-based for pages and segments and ``None``
+    otherwise; ``index`` is the 0-based ordinal. ``start``, ``end`` (seconds)
+    and ``speaker`` (``S1``, ``S2`` ...) belong to segments only."""
     unit: str
     page: Optional[int]
     index: int
@@ -63,6 +68,13 @@ class Line:
     confidence: Optional[float]
     chars: int
     heading: Optional[str] = None
+    start: Optional[float] = None
+    end: Optional[float] = None
+    speaker: Optional[str] = None
+
+    def record(self) -> dict:
+        out = asdict(self)
+        return out if self.unit == "segment" else {k: v for k, v in out.items() if k not in ("start", "end", "speaker")}
 
 
 class ExtractError(Exception):
@@ -174,13 +186,15 @@ def split_sheets(text: str) -> list[tuple[Optional[str], str]]:
 
 def extract_document(path: str, ext: str, doc_id: str) -> dict:
     """One local file -> ``{"lines": [...], "extractor", "page_count",
-    "ocr_pages", "chars_total"}``. Raises; ``classify_exception`` names it."""
+    "ocr_pages", "chars_total", "recording"}``. Raises; ``classify_exception``
+    names it."""
     from core import file_processor as fp   # light import; LLM clients load lazily inside
 
     ext = (ext or "").lower()
     lines: list[Line] = []
     page_count: Optional[int] = None
     ocr_pages = 0
+    recording: Optional[dict] = None
     source = ext
     t0 = time.monotonic()
 
@@ -212,6 +226,12 @@ def extract_document(path: str, ext: str, doc_id: str) -> dict:
         source = "docx" if ext == "docx" else "text"
         for i, (heading, body) in enumerate(split_sections(text)):
             lines.append(Line("section", None, i, body, source, None, len(body), heading))
+    elif ext in MEDIA_TYPES:
+        from core.case_transcribe import extract_recording, recordings_on
+        if not recordings_on():                      # switched off while the job waited
+            raise ExtractError("unsupported_type", f"ext={ext}", permanent=True)
+        out = extract_recording(path, ext, doc_id)
+        lines, extractor, recording = out["lines"], out["extractor"], out["recording"]
     elif ext in DOCUMENT_TYPES:
         raise ExtractError("extract_error", f"no extractor for {ext}", permanent=False)
     else:
@@ -223,8 +243,8 @@ def extract_document(path: str, ext: str, doc_id: str) -> dict:
     chars_total = sum(ln.chars for ln in lines)
     log.info("Extracted", doc=doc_id[:8], ext=ext, extractor=extractor, lines=len(lines),
              pages=page_count, ocr_pages=ocr_pages, chars=chars_total, ms=int((time.monotonic() - t0) * 1000))
-    return {"lines": [asdict(ln) for ln in lines], "extractor": extractor, "page_count": page_count,
-            "ocr_pages": ocr_pages, "chars_total": chars_total}
+    return {"lines": [ln.record() for ln in lines], "extractor": extractor, "page_count": page_count,
+            "ocr_pages": ocr_pages, "chars_total": chars_total, "recording": recording}
 
 
 # ---------------------------------------------------------- child process

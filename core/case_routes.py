@@ -54,22 +54,29 @@ from core.case_models import (
     BriefListOut, BriefOut, BriefRequestOut,
     CaseCreate, CaseDeleteOut, CaseListOut, CaseMetaOut, CaseOut, CaseSearchIn, CaseStatusOut, CaseUpdate,
     DocumentCompleteOut, DocumentDeleteOut, DocumentListOut, DocumentOut, DocumentPresignIn,
-    DocumentPresignOut, DownloadOut, SuggestionDecisionIn, SuggestionListOut, SuggestionOut,
-    UploadLinkCreatedOut, UploadLinkIn, UploadLinkOut, UploadLinkSendIn,
+    DocumentPresignOut, DownloadOut, SpeakerNamesIn, SuggestionDecisionIn, SuggestionListOut, SuggestionOut,
+    TranscriptOut, UploadLinkCreatedOut, UploadLinkIn, UploadLinkOut, UploadLinkSendIn,
 )
+from core.case_ingest import parse_sidecar
 from core.case_playbook import load_playbook
 from core.case_s3 import get_case_s3
-from core.case_sniff import SUPPORTED_TYPES, canonical_mime
+from core.case_sniff import SUPPORTED_TYPES, canonical_mime, is_media_ext
 from core.case_store import (
     ACTION_BRIEF_REQUEST, ACTION_CASE_CREATE, ACTION_CASE_DELETE, ACTION_CASE_UPDATE,
-    ACTION_DOC_DELETE, ACTION_DOC_DOWNLOAD, ACTION_LINK_CREATE, ACTION_LINK_OFF, ACTION_LINK_SEND,
+    ACTION_DOC_DELETE, ACTION_DOC_DOWNLOAD, ACTION_DOC_READ, ACTION_DOC_SPEAKERS, ACTION_DOC_TRANSCRIPT,
+    ACTION_LINK_CREATE, ACTION_LINK_OFF, ACTION_LINK_SEND,
     ACTION_SUGGESTION_APPROVE, ACTION_SUGGESTION_REJECT, ACTION_SUGGESTION_REOPEN, CASE_VIEWS,
     KIND_CONFLICT,
     SUGGESTION_APPROVED, SUGGESTION_PENDING, SUGGESTION_REJECTED, SUGGESTION_STATUSES,
     CaseLimitError, CaseStoreProtocol, get_case_store,
 )
-from core.case_uploads import cfg, finish_upload, max_case_bytes, max_docs, max_file_bytes, start_upload
-from core.logger import get_request_id
+from core.case_transcribe import clock, max_minutes, recording_notes, recordings_on
+from core.case_uploads import (
+    cfg, finish_upload, job_max_attempts, max_case_bytes, max_docs, max_file_bytes, start_upload,
+)
+from core.logger import get_logger, get_request_id, short_err
+
+log = get_logger("CaseRoutes")
 
 DOC_LIST_MAX_LIMIT = 500
 
@@ -138,6 +145,7 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
                 "filename_max": FILENAME_MAX, "max_file_bytes": max_file_bytes(),
                 "max_docs_per_case": max_docs(), "max_bytes_per_case": max_case_bytes(),
                 "supported_extensions": sorted(SUPPORTED_TYPES),
+                "recordings": {"max_minutes": max_minutes()} if recordings_on() else None,   # None: stored, not read
                 "client_upload": ({"days": link_days(), "max_files": link_max_files(), "max_bytes": link_max_bytes(),
                                    "email": email_ready()}                    # False: copy the link, no "Send link"
                                   if client_upload_enabled() else None),
@@ -474,6 +482,94 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
                                  request_id=_req_id(request))
         return DownloadOut(url=url, expires_at=datetime.now(timezone.utc) + timedelta(seconds=ttl),
                            filename=doc["filename"], size_bytes=int(doc["size_bytes"]), content_type=content_type)
+
+    # ---- recordings ----------------------------------------------------------
+
+    @router.get("/{case_id}/documents/{doc_id}/transcript", response_model=TranscriptOut)
+    @_rl
+    async def transcript(
+        request: Request,
+        case_id: str,
+        doc_id: str,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+        s3=Depends(get_case_s3),
+    ):
+        """The words of one recording with times and voices."""
+        doc = await store.get_document(case_id, doc_id, user_id)
+        if doc is None:
+            raise _not_found("Document")
+        if not doc.get("recording") or not doc.get("text_key"):
+            raise HTTPException(status_code=409, detail={"code": "no_transcript", "status": doc["status"]})
+        try:
+            lines = parse_sidecar(await asyncio.to_thread(s3.get_bytes, doc["text_key"]))
+        except Exception as e:
+            log.warning("Transcript not loaded", case=doc["case_id"][:8], doc=doc["doc_id"][:8], error=short_err(e))
+            raise HTTPException(status_code=503, detail={"code": "storage_error", "doc_id": doc["doc_id"]})
+        await store.record_audit(doc["case_id"], user_id, ACTION_DOC_TRANSCRIPT, object_id=doc["doc_id"],
+                                 request_id=_req_id(request))
+        return TranscriptOut(
+            doc_id=doc["doc_id"], recording=doc["recording"], notes=recording_notes(doc["recording"], doc["ext"]),
+            names_in_case=await store.speaker_names(case_id, user_id),
+            lines=[{"n": ln["page"], "at": clock(ln["start"]), "start": ln["start"], "end": ln["end"],
+                    "speaker": ln.get("speaker") or "", "text": ln["text"]} for ln in lines])
+
+    @router.put("/{case_id}/documents/{doc_id}/speakers", response_model=DocumentOut)
+    @_rl
+    async def name_speakers(
+        request: Request,
+        case_id: str,
+        doc_id: str,
+        body: SpeakerNamesIn,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        """Who the voices are, as the advocate says. Nothing is guessed; the
+        next brief uses the names."""
+        doc = await store.get_document(case_id, doc_id, user_id)
+        if doc is None:
+            raise _not_found("Document")
+        known = {s["id"] for s in (doc.get("recording") or {}).get("speakers") or []}
+        if not known:
+            raise HTTPException(status_code=409, detail={"code": "no_transcript", "status": doc["status"]})
+        unknown = sorted(set(body.names) - known)
+        if unknown:
+            raise HTTPException(status_code=422, detail={"code": "unknown_speaker", "speakers": unknown[:10]})
+        out = await store.name_speakers(case_id, doc_id, user_id, body.names)
+        if out is None:
+            raise _not_found("Document")
+        await store.record_audit(doc["case_id"], user_id, ACTION_DOC_SPEAKERS, object_id=doc["doc_id"],
+                                 request_id=_req_id(request))
+        return out
+
+    @router.post("/{case_id}/documents/{doc_id}/read", response_model=DocumentOut)
+    @_rl
+    async def read_recording(
+        request: Request,
+        case_id: str,
+        doc_id: str,
+        user_id: str = Depends(resolve_case_user),
+        store: CaseStoreProtocol = Depends(get_case_store),
+    ):
+        """Queue a recording that was stored while recordings were not read, or
+        whose reading failed. One that is waiting or already read comes back
+        unchanged."""
+        doc = await store.get_document(case_id, doc_id, user_id)
+        if doc is None:
+            raise _not_found("Document")
+        if not is_media_ext(doc["ext"]):
+            raise HTTPException(status_code=409, detail={"code": "not_a_recording"})
+        if not recordings_on():
+            raise HTTPException(status_code=409, detail={"code": "recordings_off"})
+        if not doc.get("stored"):                    # refused at upload: there is no file to read
+            raise HTTPException(status_code=409, detail={"code": "not_stored", "status": doc["status"]})
+        out = await store.requeue_document(case_id, doc_id, user_id, max_attempts=job_max_attempts())
+        if out is None:
+            raise _not_found("Document")
+        if out["status"] != doc["status"]:
+            await store.record_audit(doc["case_id"], user_id, ACTION_DOC_READ, object_id=doc["doc_id"],
+                                     request_id=_req_id(request))
+        return out
 
     @router.delete("/{case_id}/documents/{doc_id}", response_model=DocumentDeleteOut)
     @_rl

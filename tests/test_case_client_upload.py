@@ -205,9 +205,11 @@ def test_a_client_agrees_once_per_case(env, monkeypatch):
     assert env.page(env.link(cid)["code"]).json()["consent"]["agreed"] is True
 
 
-def test_the_paragraph_names_the_outside_ai_service_in_both_languages():
+def test_the_paragraph_says_outside_ai_services_are_used_in_both_languages():
     """The client never sees the Terms of Use, so this is the only place they are told."""
-    assert all("AI" in t and "Google" in t for t in consent.TEXT.values())
+    assert "Outside AI services" in consent.TEXT["en"] and "outside India" in consent.TEXT["en"]
+    assert "बाहेरील AI" in consent.TEXT["mr"] and "भारताबाहेर" in consent.TEXT["mr"]
+    assert "recordings" in consent.TEXT["en"] and "रेकॉर्डिंग" in consent.TEXT["mr"]
 
 
 def test_a_file_from_the_link_is_treated_like_the_lawyers_own(ready):

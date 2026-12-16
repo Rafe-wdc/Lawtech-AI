@@ -15,6 +15,10 @@ Source: the Case Workspace lawyer questionnaire.
   is therefore ``confirmed`` at its 9 Dec value, ``decided_by`` him on that
   date. The switches stay: a later "no" is still a value change here, not a
   rebuild.
+* On 2026-12-16 the India-only rule for recordings was lifted (answer relayed by
+  the product owner; the sheet does not name who answered). The same sheet says
+  clients have not been told about outside AI services and have not agreed, so a
+  recording goes to one only after that person has been told and has agreed.
 
 ``core/case_rules.py`` validates and loads this module; the brief generator
 (``core/case_brief*.py``) reads it on the request path.
@@ -34,6 +38,10 @@ PROVENANCE: dict = {
                          "not ticked: Q1 yes (keep all three B1 additions), Q2 option B (met_flagged), "
                          "Q3 India-only recordings, no objection to the Part 3 defaults. Every switch "
                          "confirmed at its 9 Dec value.",
+    "recordings_rule_changed": "2026-12-16",
+    "recordings_rule_note": "Follow-up answers of 16 Dec 2026, relayed by the product owner, writer "
+                            "not named: the India-only rule for recordings does not need to stay. No "
+                            "disclosure or consent had been taken from advocates or clients by then.",
 }
 
 ROLES: list[str] = ["advocate", "associate"]
@@ -197,8 +205,9 @@ APPROVALS: list[dict] = [
 # One switch per item of the 9 Dec proposal layer. ``value`` is what we build
 # with (the stricter reading unless noted); ``if_no`` is what changes if the
 # advocate ever says no. All confirmed by him on 2026-12-11 at these values
-# (sign-off sheet, highlighted). To reverse one later: change ``value`` and
-# update ``decided_by`` / ``decided_on``; nothing else moves.
+# (sign-off sheet, highlighted), except the recordings rule, lifted 2026-12-16.
+# To reverse one later: change ``value`` and update ``decided_by`` /
+# ``decided_on``; nothing else moves.
 _SRC = "proposal layer 2026-12-09; confirmed by the advocate 2026-12-11 (sign-off sheet, highlighted)"
 _DECIDED = {"status": "confirmed", "source": _SRC, "decided_by": "Sagar Dipak Giri",
             "decided_on": "2026-12-11"}
@@ -248,11 +257,15 @@ PROVISIONAL: dict[str, dict] = {
                  "revert to ordinary statements with a page reference.",
     },
     "h3_recordings_india_only": {
-        "value": True, "stricter": True, **_DECIDED,
-        "description": "Recordings are processed in India only. If the transcription provider "
-                       "cannot be verified to process in India, recordings are not transcribed at "
-                       "all. Documents are handled separately from this decision.",
-        "if_no": "A non-India provider may be used with client disclosure and safeguards.",
+        "value": False, "stricter": False, "status": "confirmed",
+        "source": "confirmed India-only by the advocate 2026-12-11; lifted by the follow-up answers "
+                  "of 2026-12-16 (relayed by the product owner)",
+        "decided_by": "Not named (relayed by the product owner)", "decided_on": "2026-12-16",
+        "description": "True = recordings are processed in India only, and not transcribed at all "
+                       "when the provider cannot be verified. False = a provider outside India may be "
+                       "used, but only for people who have been told and have agreed (Terms of "
+                       "Service for the lawyer, config/case_client_consent.py for the client).",
+        "if_no": "Already lifted. Set True to go back to India-only.",
     },
     "e2_rejected_suggestions": {
         "value": {"reopen": "only_if_new_document_contradicts_rejection_reason", "show_once": True,

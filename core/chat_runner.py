@@ -55,7 +55,7 @@ class ChatRunnerInputs:
     cite_appendix: bool | None = None           # Drafting: include REFERENCES & CITATIONS block
     regenerate_of: str | None = None            # Sagar bug #5: refine previous response
     user_id: str | None = None                  # app user id from the payload -> threads.user_id
-    user_role: str | None = None                # "lawyer" | "non_lawyer" from the user's profile
+    user_role: str | None = None                # "lawyer" | "non_lawyer" | "no_login" (core/lawyer_identity.py)
     run_id: str | None = None                   # background run: makes the turn save idempotent
     enable_cache: bool = True                   # /chat disables for uploads
     enable_quality_scoring: bool = True         # 10% sampling
@@ -126,6 +126,10 @@ def _role_question(i: "ChatRunnerInputs") -> dict | None:
         from core.user_role import role_question_event
         event = role_question_event(i.query, i.user_role)
         if event:
+            from core.lawyer_directory import is_db
+            if is_db():                      # lawyers can ask to be listed only where we keep a list
+                from config.lawyer_listing import LISTING_CARD
+                event["data"]["if_lawyer"] = LISTING_CARD
             log.info("Role question emitted", endpoint=i.endpoint_name,
                      guess=event["data"]["guess"],
                      confidence=event["data"]["confidence"])

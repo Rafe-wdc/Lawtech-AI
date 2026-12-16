@@ -561,6 +561,20 @@ CASE_EMAIL_USER = os.getenv("CASE_EMAIL_USER", "").strip()                      
 CASE_EMAIL_PASSWORD = _MaskedStr(os.getenv("CASE_EMAIL_PASSWORD", "").strip())           # its app password
 CASE_EMAIL_HOST = os.getenv("CASE_EMAIL_HOST", "").strip() or "smtp.office365.com"
 CASE_EMAIL_PORT = int(os.getenv("CASE_EMAIL_PORT", "587") or 587)                        # must offer STARTTLS
+# Lawyer recommendation (core/lawyer_directory.py). LAWYER_DIRECTORY=db turns on its
+# tables and routes; sign-in is checked as CASE_AUTH_MODE says. Email codes use the
+# CASE_EMAIL_* mailbox, SMS codes SmartPing. With a piece missing, that code is not
+# sent and the route says so.
+LAWYER_CODE_SECRET = _MaskedStr(os.getenv("LAWYER_CODE_SECRET", "").strip())             # random; scrambles stored codes
+LAWYER_REVIEW_KEY = _MaskedStr(os.getenv("LAWYER_REVIEW_KEY", "").strip())               # the team's key for approvals
+LAWYER_SMS_DAILY_MAX = int(os.getenv("LAWYER_SMS_DAILY_MAX", "500") or 500)              # whole service: caps the SMS bill
+SMARTPING_URL = os.getenv("SMARTPING_URL", "").strip() or "https://pgapi.smartping.ai/fe/api/v1/send"
+SMARTPING_USERNAME = os.getenv("SMARTPING_USERNAME", "").strip()
+SMARTPING_PASSWORD = _MaskedStr(os.getenv("SMARTPING_PASSWORD", "").strip())
+SMARTPING_SENDER_ID = os.getenv("SMARTPING_SENDER_ID", "").strip()
+SMARTPING_ENTITY_ID = os.getenv("SMARTPING_ENTITY_ID", "").strip()
+SMARTPING_OTP_TEMPLATE_ID = os.getenv("SMARTPING_OTP_TEMPLATE_ID", "").strip()
+SMARTPING_OTP_TEMPLATE = os.getenv("SMARTPING_OTP_TEMPLATE", "").strip()                 # exactly as registered, with {otp}
 CASE_JOB_MAX_ATTEMPTS = int(os.getenv("CASE_JOB_MAX_ATTEMPTS", "4") or 4)     # ingest jobs created at complete
 
 # Slice 3: the queue worker (workers/case_worker.py), ingestion and purge.

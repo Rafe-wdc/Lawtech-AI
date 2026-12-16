@@ -287,8 +287,15 @@ Show as clickable chips that pre-fill the input.
 }}
 ```
 
-Sent after the answer, at most once per answer, only when the request carried no
-`user_role` and the question was not clearly a lawyer's.
+Sent after the answer, at most once per answer, only when the role is not known yet
+and the question was not clearly a lawyer's.
+
+**Where the server keeps its own lawyer list (`LAWYER_DIRECTORY=db`), the AI backend
+stores the answer.** Follow "Saving answers and the lawyer's form" below instead of
+steps 2 and 3 here: send the access token with every request, save the tap with
+`PUT /pyapi/lawyer-reco/role`, and leave `user_role` out. `data` then also has
+`if_lawyer`: the question to show right after "Yes, I'm a lawyer". Without a valid
+token no question is sent, because the answer could not be saved.
 
 1. Show the question with the two options. There is no Skip: the user has to pick
    one, so keep the message box disabled until they do.
@@ -380,20 +387,92 @@ POST /pyapi/lawyers/recommend        (JSON, same X-API-Key as the other calls)
     {"id": "sample-002", "name": "Adv. Meera (Sample)", "profile_url": null, "city": "Pune",
      "practice_areas": ["Marriage and family (divorce, maintenance, child custody)"],
      "languages": ["English", "Hindi", "Marathi"], "years_experience": 17,
+     "bar_council": null, "enrolled_since": null, "top_cases": [],
+     "phone": "+910000000000", "email": "sample-002@example.com", "photo": null,
      "nearness": "nearby", "nearness_label": "Near you"}
   ],
   "message": null
 }
 ```
 
-Up to 5 lawyers, nearest first; show them in the order sent. When nobody matches,
+Up to 5 lawyers, nearest first. Lawyers equally near take turns from day to day:
+show them in the order sent, and add no rating, ranking or "top lawyer" label
+(Bar Council rules). When nobody matches,
 `lawyers` is empty and `message` is the text to show. `422` means the case type or
 pin code is not valid, `503` that no lawyer list is connected.
 
-**The lawyers are sample data for now** (`mock: true`, names ending in
-"(Sample)"), served only where the server sets `LAWYER_DIRECTORY=mock`. Real
-lawyers will come in the same shape with `mock: false`. Never show a reply with
-`mock: true` to real users.
+With `LAWYER_DIRECTORY=mock` the lawyers are invented (`mock: true`, names ending in
+"(Sample)"): never show such a reply to real users. With `LAWYER_DIRECTORY=db` they
+are lawyers our team approved (`mock: false`), the access token is required, and
+`"own_area": true` in the request keeps the pin code for next time (send it only when
+the person lives there, not when just the case is there). One person can search 30
+times an hour (then 429), because the replies carry phone numbers.
+
+`photo` is a `data:image/jpeg;base64,...` address, at most 400 pixels a side, ready for
+`<img src>`; `null` when the lawyer gave none (show initials). Show `phone` and `email`
+as plain contact details. Do not save the reply or send it to analytics tools.
+
+### Saving answers and the lawyer's form (`LAWYER_DIRECTORY=db`)
+
+All under `/pyapi/lawyer-reco`, with `X-API-Key` and `Authorization: Bearer <access
+token>`. Send the same `Authorization` header with `/search/stream` and `/chat`,
+with and without files. The user is whoever the token says; no user id is accepted.
+
+| Call | Body | Use |
+|---|---|---|
+| `GET /meta` | | choices for the dropdowns, consent text and its `version`, code and photo limits |
+| `GET /me` | | everything saved about this user; `login_email` is only for pre-filling |
+| `PUT /role` | `{"role": "lawyer"}` | the answer to `role_question`, or a later correction |
+| `PUT /listing-answer` | `{"answer": "yes"}` | "Do you want to be listed?"; a later `no` takes the lawyer off the list |
+| `PUT /contact` | `{"name", "email", "phone"}` | Indian mobile numbers; a changed email or phone must be confirmed again |
+| `POST /codes` | `{"channel": "email"}` or `"sms"` | sends a 6-digit code, valid 5 minutes |
+| `POST /codes/check` | `{"channel", "code"}` | confirms the email or phone |
+| `PUT /listing` | see below | the lawyer's form |
+| `PUT /listing/id-card` | form field `file` | JPG, PNG or PDF, up to 5 MB |
+| `PUT /listing/photo` | form field `file` | optional photo users will see: JPG or PNG, up to 5 MB |
+| `DELETE /listing/photo` | | takes the photo down; the lawyer stays listed |
+| `POST /listing/submit` | | sends it to our team |
+| `DELETE /me` | | deletes everything saved about this user |
+
+```json
+{"bar_council": "maharashtra_goa", "enrolment_number": "MAH/1234/2012", "enrolment_year": 2012,
+ "case_types": ["family", "property"], "languages": ["en", "mr"],
+ "top_cases": [{"title": "Asha Devi v. State of Maharashtra", "court": "Bombay High Court",
+                "case_number": "WP 1234/2019", "year": 2019}],
+ "office_pin_code": "411001", "office_city": "Pune",
+ "consent": true, "consent_version": "<version from /meta>"}
+```
+
+`top_cases` is optional: up to 5, all four fields needed for each. Show the hint from
+`/meta` (`top_cases.hint`) above it. In the list of recommended lawyers `top_cases` is
+empty unless the server shows past cases (off for now); show the block only when it
+has entries, and never add "won" or a success rate.
+
+Every `PUT`, `/codes/check` and `/listing/submit` answers with the same object as
+`GET /me`, so redraw from it. Order for a lawyer: role, listing answer, contact, both
+codes, form, ID card, photo (optional), submit. Tell the lawyer next to the phone and
+email fields that users will see them. `listing.status` is `draft`, `waiting` (our team is
+checking), `approved`, `rejected` (show `listing.reason`) or `withdrawn`. Warn before
+saving a change to the name, phone, email or Bar Council details of a listed lawyer, or
+a new photo or a new or changed past case:
+it takes them off the list until our team has checked again.
+
+Errors carry `detail.code`:
+
+| HTTP | `detail.code` | Show or do |
+|---|---|---|
+| 401 | `token_missing`, `token_invalid`, `token_expired` | refresh the token and try again |
+| 403 | `user_blocked` | the account is blocked |
+| 409 | `not_complete` | `detail.missing` lists what is left: `contact`, `email_code`, `sms_code`, `listing`, `id_card` |
+| 409 | `enrolment_already_listed` | this enrolment number is already listed; contact support |
+| 409 | `role_not_answered`, `not_a_lawyer`, `contact_missing`, `listing_missing`, `already_confirmed`, `already_approved` | reload `GET /me` and redraw |
+| 413, 422 | `file_too_large`, `file_type` | the file is too big or of a type not accepted here (`detail.types`) |
+| 422 | `wrong_code` | wrong code, `detail.tries_left` left |
+| 422 | `code_expired`, `too_many_tries` | ask for a new code |
+| 422 | `address_refused` | the email address does not exist |
+| 422 | `validation_error` | `detail.fields` names the field and the reason |
+| 429 | `wait_before_resend`, `too_many_codes` | try again after `detail.retry_after` seconds |
+| 503 | `code_not_sent`, `codes_paused`, `auth_unavailable` | try again later |
 
 ### `done` — stream ended
 ```json

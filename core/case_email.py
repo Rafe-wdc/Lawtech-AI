@@ -117,29 +117,37 @@ def build_link_email(*, to: str, code: str, from_name: str, days: int, reply_to:
     return msg
 
 
+def mailbox_ready() -> bool:
+    """The mailbox itself is set up, whatever the email is for."""
+    return not {"CASE_EMAIL_USER", "CASE_EMAIL_PASSWORD"} & set(missing_settings())
+
+
+def deliver(msg: EmailMessage) -> None:
+    """Returns once the mail service has taken it; ``EmailNotSent`` if not."""
+    taken = False
+    try:
+        with smtplib.SMTP(_setting("CASE_EMAIL_HOST"), cfg("CASE_EMAIL_PORT", 587), timeout=_TIMEOUT_S) as server:
+            server.starttls(context=ssl.create_default_context())        # no TLS on offer: it stops here
+            server.login(_setting("CASE_EMAIL_USER"), _setting("CASE_EMAIL_PASSWORD"))
+            server.send_message(msg)
+            taken = True
+    except smtplib.SMTPRecipientsRefused as e:
+        codes = [c for c, _ in e.recipients.values()]
+        lasting = bool(codes) and all(500 <= c < 600 for c in codes)           # 4xx: "not now", the address may be fine
+        log.warning("Email refused", code=codes[0] if codes else 0)
+        raise EmailNotSent(ADDRESS_REFUSED if lasting else SERVICE_ERROR) from None
+    except (smtplib.SMTPException, OSError) as e:
+        if taken:                                          # only the goodbye failed: the email is on its way
+            return
+        log.warning("Email not sent", error=type(e).__name__, code=getattr(e, "smtp_code", 0))
+        raise EmailNotSent(SERVICE_ERROR) from None
+
+
 class LinkMailer:
     """One connection per email: a lawyer sends a handful a day."""
 
     def send_link(self, *, to: str, code: str, from_name: str, days: int, reply_to: str = "") -> None:
-        """Returns once the mail service has taken it; ``EmailNotSent`` if not."""
-        msg = build_link_email(to=to, code=code, from_name=from_name, days=days, reply_to=reply_to)
-        taken = False
-        try:
-            with smtplib.SMTP(_setting("CASE_EMAIL_HOST"), cfg("CASE_EMAIL_PORT", 587), timeout=_TIMEOUT_S) as server:
-                server.starttls(context=ssl.create_default_context())        # no TLS on offer: it stops here
-                server.login(_setting("CASE_EMAIL_USER"), _setting("CASE_EMAIL_PASSWORD"))
-                server.send_message(msg)
-                taken = True
-        except smtplib.SMTPRecipientsRefused as e:
-            codes = [c for c, _ in e.recipients.values()]
-            lasting = bool(codes) and all(500 <= c < 600 for c in codes)           # 4xx: "not now", the address may be fine
-            log.warning("Client email refused", code=codes[0] if codes else 0)
-            raise EmailNotSent(ADDRESS_REFUSED if lasting else SERVICE_ERROR) from None
-        except (smtplib.SMTPException, OSError) as e:
-            if taken:                                          # only the goodbye failed: the email is on its way
-                return
-            log.warning("Client email not sent", error=type(e).__name__, code=getattr(e, "smtp_code", 0))
-            raise EmailNotSent(SERVICE_ERROR) from None
+        deliver(build_link_email(to=to, code=code, from_name=from_name, days=days, reply_to=reply_to))
 
 
 def get_link_mailer() -> Optional[LinkMailer]:

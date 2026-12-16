@@ -12,6 +12,9 @@ on:
     paths:
       - "core/case_*.py"
       - "core/jwt_auth.py"
+      - "core/lawyer_*.py"
+      - "config/lawyer_listing.py"
+      - "tests/test_lawyer_reco.py"
       - "config/case_types.py"
       - "config/case_rules.py"
       - "config/case_client_consent.py"
@@ -73,4 +76,5 @@ jobs:
           tests/test_case_screens.py tests/test_case_client_upload.py tests/test_case_send_link.py
           tests/test_case_store_pg.py tests/test_case_store_pg_docs.py tests/test_case_store_pg_jobs.py
           tests/test_case_store_pg_briefs.py tests/test_case_store_pg_links.py
+          tests/test_lawyer_reco.py
           -q -p no:cacheprovider

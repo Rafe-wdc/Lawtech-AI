@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -44,18 +46,21 @@ def test_other_returns_any_practice():
     assert set(_ids(both, "other")) == {"fam", "crim"}
 
 
-def test_nearest_first_then_experience():
+def test_nearest_first():
     lawyers = [_lawyer("region", pin_code="413001", years_experience=30),
                _lawyer("near_junior", pin_code="411038", years_experience=2),
                _lawyer("near_senior", pin_code="411004", years_experience=20),
                _lawyer("same", years_experience=1),
                _lawyer("other_state", pin_code="560001", years_experience=40)]
-    assert _ids(lawyers) == ["same", "near_senior", "near_junior", "region"]
-    assert _ids(lawyers, limit=2) == ["same", "near_senior"]
+    ids = _ids(lawyers)
+    assert ids[0] == "same" and set(ids[1:3]) == {"near_junior", "near_senior"} and ids[3:] == ["region"]
+    assert _ids(lawyers, limit=2) == ids[:2]
 
 
-def test_years_not_given_goes_last_at_the_same_distance():
-    assert _ids([_lawyer("a", years_experience=None), _lawyer("b", years_experience=1)]) == ["b", "a"]
+def test_years_of_experience_do_not_rank_lawyers():
+    """Equally near: each comes first on some days, whatever their years."""
+    pair = [_lawyer("senior", years_experience=30), _lawyer("junior", years_experience=None)]
+    assert {_ids(pair, day=date(2027, 1, d))[0] for d in range(1, 29)} == {"senior", "junior"}
 
 
 # --- The sample list --------------------------------------------------------
@@ -98,6 +103,7 @@ def test_endpoint_returns_sample_lawyers_marked_as_mock(client, monkeypatch):
     assert 0 < len(body["lawyers"]) <= ld.MAX_RESULTS
     first = body["lawyers"][0]
     assert first["city"] == "Pune" and first["nearness_label"]
+    assert first["phone"] == "+910000000000" and first["email"].endswith("@example.com")       # reach nobody
     assert not {"verified", "consent", "pin_code"} & set(first)
 
 

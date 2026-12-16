@@ -293,6 +293,12 @@ def verify_case_bearer(headers: Mapping[str, str]) -> tuple[str, str]:
     """(user_id, status) for this request's identity headers."""
     if not feature_enabled():
         return "", AUTH_OFF
+    return verify_bearer(headers)
+
+
+def verify_bearer(headers: Mapping[str, str]) -> tuple[str, str]:
+    """The sign-in check itself, whatever feature asks for it (the lawyer
+    recommendation uses it too, see core/lawyer_identity.py)."""
     if not auth_configured():
         return "", AUTH_UNCONFIGURED
     auth = _header(headers, "Authorization")
@@ -345,11 +351,16 @@ def resolve_case_user(request: Request) -> str:
                       "case routes fail closed", mode=auth_mode()[:16])
         raise HTTPException(status_code=403, detail="Case workspace is enabled but its sign-in check "
                                                     "is not configured on this server")
+    raise sign_in_error(status)
+
+
+def sign_in_error(status: str) -> HTTPException:
+    """The HTTP answer for a token that was not accepted."""
     if status == AUTH_BLOCKED:
-        raise HTTPException(status_code=403, detail={"code": "user_blocked",
-                                                     "message": "This account is blocked"})
+        return HTTPException(status_code=403, detail={"code": "user_blocked",
+                                                      "message": "This account is blocked"})
     if status == AUTH_UNAVAILABLE:
-        raise HTTPException(status_code=503, detail={"code": "auth_unavailable",
-                                                     "message": "Sign-in check unavailable; retry shortly"})
+        return HTTPException(status_code=503, detail={"code": "auth_unavailable",
+                                                      "message": "Sign-in check unavailable; retry shortly"})
     code, message = _401.get(status, _401[AUTH_INVALID])
-    raise HTTPException(status_code=401, detail={"code": code, "message": message})
+    return HTTPException(status_code=401, detail={"code": code, "message": message})

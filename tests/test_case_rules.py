@@ -86,6 +86,8 @@ def test_every_switch_was_confirmed_by_the_advocate_on_11_dec(rules):
     assert set(rules.confirmed_switches()) == set(rules.provisional)
     for sid, sw in rules.provisional.items():
         assert sw.status == "confirmed", sid
+        if sid == "h3_recordings_india_only":       # changed later, see the test below
+            continue
         assert sw.decided_by == "Sagar Dipak Giri" and str(sw.decided_on) == "2026-12-11", sid
         assert sw.source.startswith("proposal layer 2026-12-09") and "confirmed" in sw.source, sid
         assert sw.description and sw.if_no, sid
@@ -94,7 +96,15 @@ def test_every_switch_was_confirmed_by_the_advocate_on_11_dec(rules):
 def test_the_three_sign_off_questions_landed(rules):
     assert rules.provisional_enabled("b1_additions") is True                      # Q1 yes
     assert rules.provisional_value("b1a_return_reason_mode") == "met_flagged"      # Q2 option B
-    assert rules.provisional_enabled("h3_recordings_india_only") is True           # Q3 India only
+
+
+def test_the_india_only_rule_for_recordings_was_lifted_on_16_dec(rules):
+    sw = rules.switch("h3_recordings_india_only")
+    assert sw.value is False and str(sw.decided_on) == "2026-12-16"
+    assert "2026-12-11" in sw.source and "lifted" in sw.source      # the earlier answer stays on record
+    assert sw.decided_by != "Sagar Dipak Giri"                      # the answer sheet names nobody
+    assert "have agreed" in sw.description                          # lifted, but not without consent
+    assert rules.provenance["recordings_rule_changed"] == "2026-12-16"
 
 
 def test_lift_the_hold_list_is_present_with_stricter_defaults(rules):
@@ -105,7 +115,6 @@ def test_lift_the_hold_list_is_present_with_stricter_defaults(rules):
     for x in c3:
         # "state" is allowed only where the advocate's own D1 row conditions it
         assert x["handling"] in ("flag", "never") or (x["handling"] == "state" and x.get("condition")), x
-    assert rules.provisional_enabled("h3_recordings_india_only") is True
     assert rules.provisional_value("e2_rejected_suggestions")["reopen"].startswith("only_if")
     assert rules.provisional_value("e3_client_questions_delivery") == "internal_only"
     assert rules.provisional_value("h1_purge")["grace_days"] == 7

@@ -300,10 +300,15 @@ class FakeCaseStore:
                 raise CaseLimitError("email_limit")
         self._end_links(case_id)
         now = self._now()
+        agreed = max((x for x in self.links if x["case_id"] == case_id and x["consent_at"]
+                      and x["consent_at"] >= x["created_at"]
+                      and (x["sent_to"] == send_to or not x["sent_to"] or not send_to)),
+                     key=lambda x: x["consent_at"], default={})
         self.links.append({"link_id": str(uuid.uuid4()), "case_id": case_id, "owner_user_id": owner_user_id,
                            "token_hash": token_hash, "from_name": from_name, "max_files": max_files,
                            "max_bytes": max_bytes, "created_at": now, "expires_at": now + timedelta(days=days),
-                           "revoked_at": None, "first_opened_at": None, "consent_at": None, "consent_version": None,
+                           "revoked_at": None, "first_opened_at": None, "consent_at": agreed.get("consent_at"),
+                           "consent_version": agreed.get("consent_version"), "consent_lang": agreed.get("consent_lang"),
                            "sent_to": send_to, "sent_at": None, "send_error": None})
         return self._link_out(self.links[-1])
 

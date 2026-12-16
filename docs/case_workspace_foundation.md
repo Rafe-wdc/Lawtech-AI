@@ -152,9 +152,11 @@ The lawyer clicks "Send link" and we email the client a link for the case, or th
 | Method and path | Does | Errors |
 |---|---|---|
 | `GET` (the prefix itself) | What the page shows: `from_name`, `expires_at`, `consent` (`agreed`, `version`, `text` in `en` and `mr`), `limits` (`max_file_bytes`, `files_left`, `bytes_left`, `extensions`), `files` sent through this link. Opening it uses nothing up. | 404 `link_not_found`; 410 `link_expired`, `link_off` |
-| `POST /consent` body `{"version", "lang"}` | Records what the client agreed to. | 409 `consent_changed` (reload the page) |
+| `POST /consent` body `{"version", "lang"}` | Records what the client agreed to. Asked once per case: when `consent.agreed` is already `true`, the page skips the paragraph. | 409 `consent_changed` (reload the page) |
 | `POST /documents/presign` | Same body as the lawyer's presign; answers `file_id` and `upload`. | 403 `consent_required`; 413 `link_file_cap`, `link_bytes_cap`, `file_too_large`; 422 `unsupported_type` |
 | `POST /documents/{file_id}/complete` | Same checks as the lawyer's complete. | 404 `file_not_found`; 409 / 422 as in Upload flow |
+
+**Consent is asked once per case.** A new link keeps the consent given on an earlier link of the same case, with the time the client agreed (so `consent_at` can be earlier than the link). It is asked again only when the wording changes (`VERSION` in `config/case_client_consent.py`), when the new link is emailed to a different address than the one that agreed, or for another case. The client has no account and never sees the Terms of Use, so the paragraph itself says that an outside AI service reads the papers.
 
 A file is `uploading`, `received` or `rejected` to the client. Whether we could read it, or already had it, is for the lawyer only. The answers never carry the case id, title, parties or the lawyer's own files, and there is no download or delete. Received files are read automatically; a brief runs only when the lawyer asks. Calls are limited to 300 a minute per address and 120 per link (never per `X-API-Key`, which anyone can make up), so `TRUSTED_PROXY_IPS` must be set behind nginx. Deleting the case ends the link, archiving it pauses the link, and the purge blanks `from_name` and `sent_to`. The case's `client_phone` is kept for a later one-time code; nothing uses it yet.
 

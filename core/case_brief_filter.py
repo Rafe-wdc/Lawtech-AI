@@ -31,6 +31,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel
 
+from core.case_amounts import FLAGGED as AMOUNTS_FLAGGED, flag_text, mark as amount_mark
 from core.case_brief_prompt import Pack
 from core.case_brief_schema import BriefDraft, Check, Cite
 from core.case_deadlines import compute_deadlines, conflict_key, conflict_signature, month_only, parse_iso_date
@@ -210,6 +211,7 @@ class _Ctx:
         self.unverified: list[dict] = []
         self.statute_ok = False
         self._pages: dict[str, PageIndex] = {}
+        self._amount_flags: dict[int, str] = {}       # id(cite) -> its "Check this amount" flag
 
     def check(self, rule: str, action: str, section: str, detail: str = "") -> None:
         self.checks.append(Check(rule=rule, action=action, section=section, detail=detail[:300]))
@@ -249,6 +251,13 @@ class _Ctx:
                             at=clock(seg["start"]) if seg else None, at_seconds=int(seg["start"]) if seg else None,
                             speaker=doc.voice(seg.get("speaker")) if seg else "",
                             quote_found_at=clock(other["start"]) if other else None)
+                heard = (seg or {}).get("amount_check") or {}
+                if heard.get("status") in AMOUNTS_FLAGGED:
+                    # The line's amount was heard differently a second time (or could not be): the
+                    # cite says so wherever it is shown. The words and the model's text stay as they are.
+                    cite["amount_check"] = amount_mark(heard)
+                    self._amount_flags[id(cite)] = flag_text(heard, place(cite) or label)
+                    self.check("amount_" + heard["status"], "flagged", section, place(cite) or label)
             if found in (NOT_FOUND, OTHER_PAGE):
                 elsewhere = cite.get("quote_found_at") or (f"p.{found_on}" if found == OTHER_PAGE else "")
                 self.check("quote_" + found, "flagged", section,
@@ -265,11 +274,16 @@ class _Ctx:
             self._pages[doc.label] = PageIndex(doc.lines)
         return self._pages[doc.label].check(quote, page)
 
+    def amount_flags(self, cites: list[dict]) -> list[str]:
+        """"Check this amount" for every cited recording line whose amount a
+        second listening heard differently. Not under C3: it is a finding."""
+        return list(dict.fromkeys(self._amount_flags[id(c)] for c in cites or [] if id(c) in self._amount_flags))
+
     def source_flags(self, cites: list[dict]) -> list[str]:
         """C3: what the source itself makes doubtful, whatever it says."""
+        flags = self.amount_flags(cites)
         if not self.rules.provisional_enabled("c3_never_trust"):
-            return []
-        flags = []
+            return flags
         if any(c.get("ocr") for c in cites):
             flags.append("From OCR text: verify amounts, names and dates against the scan.")
         if any(c.get("recording") for c in cites):
@@ -608,8 +622,9 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         t, flags = cx.screen(p.point, "strengths_and_risks")
         if t is None:
             continue
-        points.append({"kind": p.kind, "point": t, "cites": cx.resolve(p.cites, "strengths_and_risks"),
-                       "mode": "flag", "flags": flags})
+        cites = cx.resolve(p.cites, "strengths_and_risks")
+        points.append({"kind": p.kind, "point": t, "cites": cites, "mode": "flag",
+                       "flags": flags + cx.amount_flags(cites)})
     sec["strengths_and_risks"] = {"items": points, "note": "Flags for the advocate, not assessments. "
                                                              "The other side's arguments are under Issues."}
 

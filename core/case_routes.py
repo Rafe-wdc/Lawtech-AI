@@ -43,6 +43,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 
 from config.case_types import MATTER_TYPES, SIDES, STAGES, as_suggestions
 from core.auth import require_user_key
+from core.case_amounts import CHECK_THIS, FLAGGED as AMOUNTS_FLAGGED, mark as amount_mark
 from core.case_auth import resolve_case_user
 from core.case_client_upload import (
     client_upload_enabled, hash_code, link_days, link_max_bytes, link_max_files, new_code,
@@ -508,11 +509,17 @@ def build_case_router(limiter=None, limit_value: Optional[Callable[[], str] | st
             raise HTTPException(status_code=503, detail={"code": "storage_error", "doc_id": doc["doc_id"]})
         await store.record_audit(doc["case_id"], user_id, ACTION_DOC_TRANSCRIPT, object_id=doc["doc_id"],
                                  request_id=_req_id(request))
+        notes = recording_notes(doc["recording"], doc["ext"])
+        marked = sum(1 for ln in lines if (ln.get("amount_check") or {}).get("status") in AMOUNTS_FLAGGED)
+        if marked:
+            notes.append(f"{marked} line(s) marked \"{CHECK_THIS}\": a second listening heard a different amount, "
+                         "or could not be done. The words were left as first written down: listen to the recording.")
         return TranscriptOut(
-            doc_id=doc["doc_id"], recording=doc["recording"], notes=recording_notes(doc["recording"], doc["ext"]),
+            doc_id=doc["doc_id"], recording=doc["recording"], notes=notes,
             names_in_case=await store.speaker_names(case_id, user_id),
             lines=[{"n": ln["page"], "at": clock(ln["start"]), "start": ln["start"], "end": ln["end"],
-                    "speaker": ln.get("speaker") or "", "text": ln["text"]} for ln in lines])
+                    "speaker": ln.get("speaker") or "", "text": ln["text"],
+                    "amount_check": amount_mark(ln.get("amount_check"))} for ln in lines])
 
     @router.put("/{case_id}/documents/{doc_id}/speakers", response_model=DocumentOut)
     @_rl

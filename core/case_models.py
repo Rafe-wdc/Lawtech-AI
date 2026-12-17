@@ -255,6 +255,7 @@ class RecordingOut(BaseModel):
     languages: list[str] = Field(default_factory=list)      # hi, mr, gu, en ... the most spoken first
     labels_may_repeat: bool = False           # one person may have two labels (recordings over 14 minutes)
     unheard_s: int = 0                        # seconds of sound no words were written down for
+    amounts_to_check: int = 0                 # lines marked "Check this amount" by the second listening
 
 
 class DocumentOut(BaseModel):
@@ -284,6 +285,14 @@ class DocumentOut(BaseModel):
     recording: Optional[RecordingOut] = None  # audio and video that was read
 
 
+class AmountCheckOut(BaseModel):
+    """A line that names an amount, heard a second time by another model that
+    was not shown the words. The words are never changed."""
+    status: str                               # same | differs | not_checked
+    note: str = ""                            # "Check this amount" when differs or not_checked
+    second_listening: list[str] = Field(default_factory=list)   # what was heard again: ["₹4,500"]
+
+
 class TranscriptLine(BaseModel):
     n: int                                    # what a brief's cite calls ``segment``
     at: str                                   # "12:30"
@@ -291,6 +300,7 @@ class TranscriptLine(BaseModel):
     end: float
     speaker: str = ""                         # speaker id; "" when nobody was heard
     text: str
+    amount_check: Optional[AmountCheckOut] = None   # only on lines that name an amount
 
 
 class TranscriptOut(BaseModel):
@@ -440,6 +450,19 @@ class CaseStatusOut(BaseModel):
 
 # --- slice 4: brief + suggestions --------------------------------------------
 
+# Which AI model wrote a brief stays in the database (case_briefs.model_requested,
+# model_version and meta) and never reaches the browser: the user's decision of
+# 16-17 Dec 2026 is that no screen names the AI companies or their models.
+HIDDEN_FROM_BROWSER = frozenset({"model_requested", "model_version"})
+_MODEL_NAMES = re.compile(r"(?:models/)?\b(?:gemini|gemma|claude|gpt)[\w.\-]*", re.I)
+_COMPANY_NAMES = re.compile(r"\b(?:google|anthropic|openai)\b", re.I)
+
+
+def without_model_names(text: Optional[str]) -> Optional[str]:
+    """An error detail as the browser may see it: model and company names out."""
+    return _COMPANY_NAMES.sub("the provider", _MODEL_NAMES.sub("the AI model", text)) if text else text
+
+
 class BriefSummaryOut(BaseModel):
     """A brief without its body (lists, status polling)."""
     model_config = ConfigDict(extra="ignore")
@@ -450,12 +473,20 @@ class BriefSummaryOut(BaseModel):
     job_id: Optional[str] = None
     requested_by: str
     playbook_id: Optional[str] = None
-    model_requested: Optional[str] = None
-    model_version: Optional[str] = None
     error_code: Optional[str] = None
     error_detail: Optional[str] = None
     inputs: dict = Field(default_factory=dict)
     meta: dict = Field(default_factory=dict)
+
+    @field_validator("meta", mode="before")
+    @classmethod
+    def _meta(cls, v):
+        return {k: x for k, x in (v or {}).items() if k not in HIDDEN_FROM_BROWSER}
+
+    @field_validator("error_detail", mode="before")
+    @classmethod
+    def _detail(cls, v):
+        return without_model_names(v)
     created_at: datetime
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None

@@ -10,6 +10,8 @@ process:
       -> one call per part to CASE_TRANSCRIBE_MODEL (word times + speakers)
       -> parts joined: the shared minutes say which voice is which
       -> one sidecar line per turn, numbered, with start, end and speaker
+      -> every line that names an amount heard again by another model
+         (core/case_amounts.py); a disagreement is marked, never corrected
 
 Why parts: the model separates speakers only in audio of up to 15 minutes and
 numbers them afresh in every call. In the two shared minutes both calls heard
@@ -441,12 +443,15 @@ def max_minutes() -> int:
 
 # ----------------------------------------------------------------- the branch
 
-def extract_recording(path: str, ext: str, doc_id: str, *, call: Optional[Callable] = None) -> dict:
+def extract_recording(path: str, ext: str, doc_id: str, *, call: Optional[Callable] = None,
+                      hear: Optional[Callable] = None) -> dict:
     """One recording -> the same result shape as ``extract_document`` plus
-    ``recording`` (length, speakers, languages). ``call(mp3) -> (words,
-    usage)`` replaces the model in tests."""
+    ``recording`` (length, speakers, languages, amounts to check). ``call(mp3)
+    -> (words, usage)`` and ``hear(mp3) -> (amounts, usage)`` replace the
+    models in tests."""
     import numpy as np
     from core import settings as S
+    from core.case_amounts import check_amounts
 
     t0 = time.monotonic()
     model = resolve_model()
@@ -471,20 +476,29 @@ def extract_recording(path: str, ext: str, doc_id: str, *, call: Optional[Callab
         with ThreadPoolExecutor(max_workers=max(1, int(S.CASE_TRANSCRIBE_PARALLEL)),
                                 thread_name_prefix="case-asr") as ex:
             answers = list(ex.map(one, spans))
+
+        words, unsure = join_parts([(span, w) for span, (w, _) in zip(spans, answers)])
+        if not words:
+            raise ExtractError("no_speech", "no words heard", permanent=True)
+        unheard = unheard_spans(words, loud)
+        rows = to_turns(words) + [{"start": a, "end": b, "speaker": "", "text": UNHEARD} for a, b in unheard]
+        rows.sort(key=lambda r: r["start"])
+
+        def clip(lo: float, hi: float) -> bytes:
+            a, b = int(lo * RATE), int(min(hi, duration) * RATE)
+            return to_mp3(np.fromfile(raw, "<i2", count=max(0, b - a), offset=2 * a))
+
+        # Every line that names an amount is heard again (core/case_amounts.py), from the sound, before it goes.
+        amounts = check_amounts(rows, clip, doc_id=doc_id, parallel=int(S.CASE_TRANSCRIBE_PARALLEL),
+                                **({"hear": hear} if hear else {}))
     finally:
         try:
             os.remove(raw)
         except OSError:
             pass
 
-    words, unsure = join_parts([(span, w) for span, (w, _) in zip(spans, answers)])
-    if not words:
-        raise ExtractError("no_speech", "no words heard", permanent=True)
-    unheard = unheard_spans(words, loud)
-    rows = to_turns(words) + [{"start": a, "end": b, "speaker": "", "text": UNHEARD} for a, b in unheard]
-    rows.sort(key=lambda r: r["start"])
-    lines = [Line("segment", i + 1, i, r["text"], "asr", None, len(r["text"]),
-                  start=r["start"], end=r["end"], speaker=r["speaker"]) for i, r in enumerate(rows)]
+    lines = [Line("segment", i + 1, i, r["text"], "asr", None, len(r["text"]), start=r["start"], end=r["end"],
+                  speaker=r["speaker"], amount_check=r.get("amount_check")) for i, r in enumerate(rows)]
 
     speakers: dict[str, dict] = {}
     for r in rows:
@@ -498,17 +512,19 @@ def extract_recording(path: str, ext: str, doc_id: str, *, call: Optional[Callab
             talk[w.lang] = talk.get(w.lang, 0.0) + (w.end - w.start)
     tokens = {k: sum(u.get(k, 0) for _, u in answers) for k in ("input", "output")}
     from core.token_tracker import _estimate_cost_usd
-    usd = round(_estimate_cost_usd(model, tokens["input"], tokens["output"]), 6)
+    usd = round(_estimate_cost_usd(model, tokens["input"], tokens["output"]) + amounts["usd"], 6)
+    to_check = amounts["differs"] + amounts["not_checked"]
     log.info("Recording transcribed", doc=doc_id[:8], ext=ext, seconds=int(duration), parts=len(spans),
-             words=len(words), lines=len(lines), speakers=len(speakers), unheard=len(unheard), usd=usd,
-             ms=int((time.monotonic() - t0) * 1000))
+             words=len(words), lines=len(lines), speakers=len(speakers), unheard=len(unheard),
+             amount_lines=amounts["lines"], amounts_to_check=to_check, usd=usd, ms=int((time.monotonic() - t0) * 1000))
     return {
         "lines": lines, "extractor": "asr", "page_count": None,
         "recording": {
             "duration_s": int(round(duration)), "speakers": list(speakers.values()),
             "languages": [k for k, v in sorted(talk.items(), key=lambda kv: -kv[1]) if v >= 0.05 * sum(talk.values())],
             "labels_may_repeat": unsure, "unheard_s": int(sum(b - a for a, b in unheard)),
-            "parts": len(spans), "model": model, "usage": tokens, "usd": usd,
+            "amounts_to_check": to_check,
+            "parts": len(spans), "model": model, "usage": tokens, "usd": usd, "second_listening": amounts,
         },
     }
 

@@ -596,6 +596,9 @@ CASE_TRANSCRIBE_MODEL = os.getenv("CASE_TRANSCRIBE_MODEL", "").strip() or "gemin
 CASE_RECORDING_MAX_MINUTES = int(os.getenv("CASE_RECORDING_MAX_MINUTES", "180") or 180)
 CASE_RECORDING_TIMEOUT_SEC = int(os.getenv("CASE_RECORDING_TIMEOUT_SEC", "3600") or 3600)  # child process killed after this
 CASE_TRANSCRIBE_PARALLEL = int(os.getenv("CASE_TRANSCRIBE_PARALLEL", "4") or 4)            # parts of one recording at a time
+# Every transcript line that names an amount is heard again by this model, which
+# is not shown the transcript (core/case_amounts.py). Runs whenever recordings do.
+CASE_AMOUNT_CHECK_MODEL = os.getenv("CASE_AMOUNT_CHECK_MODEL", "").strip() or "gemini-3.8-flash"
 CASE_WORKER_METRICS_PORT = int(os.getenv("CASE_WORKER_METRICS_PORT", "0") or 0)    # 0 = no metrics listener
 CASE_WORKER_STALE_SEC = int(os.getenv("CASE_WORKER_STALE_SEC", "180") or 180)      # health: worker considered gone
 

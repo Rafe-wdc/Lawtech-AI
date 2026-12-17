@@ -107,7 +107,7 @@ def sidecar_bytes(lines: list[dict], doc_id: str, duplicate_of: Optional[str] = 
             "heading": ln.get("heading"), "text": ln["text"], "source": ln["source"],
             "confidence": ln.get("confidence"), "chars": ln["chars"],
         }
-        rec.update({k: ln[k] for k in ("start", "end", "speaker") if ln.get(k) is not None})      # recordings
+        rec.update({k: ln[k] for k in ("start", "end", "speaker", "amount_check") if ln.get(k) is not None})  # recordings
         if duplicate_of:
             rec["duplicate_of"] = duplicate_of
         out.append(json.dumps(rec, ensure_ascii=False))

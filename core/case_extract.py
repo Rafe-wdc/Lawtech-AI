@@ -58,8 +58,8 @@ class Line:
     """One sidecar record. ``unit`` is ``page`` (PDF, image), ``section``
     (DOCX, TXT, MD), ``sheet`` (XLSX, CSV) or ``segment`` (one turn of a
     recording). ``page`` is 1-based for pages and segments and ``None``
-    otherwise; ``index`` is the 0-based ordinal. ``start``, ``end`` (seconds)
-    and ``speaker`` (``S1``, ``S2`` ...) belong to segments only."""
+    otherwise; ``index`` is the 0-based ordinal. ``start``, ``end`` (seconds),
+    ``speaker`` (``S1``, ``S2`` ...) and ``amount_check`` belong to segments only."""
     unit: str
     page: Optional[int]
     index: int
@@ -71,10 +71,13 @@ class Line:
     start: Optional[float] = None
     end: Optional[float] = None
     speaker: Optional[str] = None
+    amount_check: Optional[dict] = None   # segments that name an amount: the second listening (core/case_amounts.py)
 
     def record(self) -> dict:
         out = asdict(self)
-        return out if self.unit == "segment" else {k: v for k, v in out.items() if k not in ("start", "end", "speaker")}
+        if self.unit != "segment":
+            return {k: v for k, v in out.items() if k not in ("start", "end", "speaker", "amount_check")}
+        return out if self.amount_check else {k: v for k, v in out.items() if k != "amount_check"}
 
 
 class ExtractError(Exception):

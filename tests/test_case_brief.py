@@ -5,6 +5,7 @@ FakeCaseS3 stand in for Postgres and S3 (the SQL is covered by
 tests/test_case_store_pg_briefs.py)."""
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from datetime import date
@@ -523,8 +524,14 @@ def test_brief_end_to_end_through_routes_and_worker(env):
     g = env.client.get(f"/pyapi/cases/{cid}/brief", headers=U1)
     assert g.status_code == 200, g.text
     body = g.json()
-    assert body["status"] == "ready" and body["model_version"] == "gemini-3.8-flash"
-    assert body["playbook_id"] == "cheque_dishonour_ni138"
+    assert body["status"] == "ready" and body["playbook_id"] == "cheque_dishonour_ni138"
+    # which model wrote it is kept, but never sent to the browser (user, 17 Dec 2026)
+    kept = env.store.briefs[body["brief_id"]]
+    assert kept["model_version"] == kept["meta"]["model_version"] == "gemini-3.8-flash"
+    for shown in (body, r.json(), env.client.get(f"/pyapi/cases/{cid}/briefs", headers=U1).json(),
+                  env.client.get(f"/pyapi/cases/{cid}/briefs/{body['brief_id']}", headers=U1).json()):
+        assert "model_requested" not in json.dumps(shown) and "model_version" not in json.dumps(shown)
+        assert "gemini" not in json.dumps(shown).lower()
     assert [s["id"] for s in body["brief"]["sections"]][0] == "snapshot"
     assert body["brief"]["footer"].startswith("AI-prepared")
     assert body["checks"] and body["meta"]["documents_used"][0]["label"] == "D1"
@@ -613,13 +620,17 @@ def test_permanent_model_error_fails_the_brief_visibly(env):
     cid = _ready_case(env)
 
     def bad(prompt):
-        raise BriefModelError("CASE_BRIEF_MODEL='x' is not a model the brief has been run on")
+        raise BriefModelError("CASE_BRIEF_MODEL='x' is not a model the brief has been run on "
+                              "(gemini-3.8-flash); Google says models/gemini-x is not available")
     env.worker.brief_llm = bad
     env.client.post(f"/pyapi/cases/{cid}/brief", headers=U1)
     assert env.worker.run_once() == "failed"
     b = env.client.get(f"/pyapi/cases/{cid}/brief", headers=U1).json()
     assert b["status"] == "failed" and b["error_code"] == "model_error"
     assert "CASE_BRIEF_MODEL" in b["error_detail"] and b["brief"] is None
+    # the browser is not told which model or company: the stored row still says it
+    assert b["error_detail"].endswith("(the AI model); the provider says the AI model is not available")
+    assert "gemini" in env.store.briefs[b["brief_id"]]["error_detail"]
     # a new request is allowed after a failure
     assert env.client.post(f"/pyapi/cases/{cid}/brief", headers=U1).status_code == 202
 

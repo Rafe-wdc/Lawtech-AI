@@ -18,6 +18,7 @@ import httpx
 import numpy as np
 import pytest
 
+from core import case_amounts as ca
 from core import case_transcribe as ct
 from core import settings as _settings
 from core.case_brief import generate_brief
@@ -79,7 +80,11 @@ def on(monkeypatch):
         calls.append(mp3)
         return [W(w.text, w.start, w.end, w.speaker, w.lang) for w in CALL], dict(USAGE)
     monkeypatch.setattr(ct, "call_model", fake)
+    monkeypatch.setattr(ca, "hear_amounts", lambda mp3, **kw: (list(HEARD_AGAIN), {"input": 90, "output": 20}))
     return calls
+
+
+HEARD_AGAIN = [450000.0]        # what the second listening hears in CALL's money line, unless a test says otherwise
 
 
 # ------------------------------------------------------------------ parts
@@ -606,6 +611,171 @@ def test_paper_lines_keep_their_old_shape():
     line = {"unit": "page", "page": 1, "index": 0, "text": "x", "source": "text", "chars": 1}
     assert set(json.loads(sidecar_bytes([line], "d"))) == {"doc_id", "unit", "page", "index", "heading", "text",
                                                            "source", "confidence", "chars"}
+
+
+# --------------------------------------------------- amounts heard again
+
+@pytest.mark.parametrize("text, amounts, in_words", [
+    ("इसके अलावा ₹45 हज़ार की मंथली मेंटेनेंस फीस", [45000], False),
+    ("इसके अलावा ₹4,500 की मंथली मेंटेनेंस फीस", [4500], False),
+    ("₹1 लाख 50 हज़ार का पुराना डिपॉजिट। 50 हज़ार एडिशनल, टोटल 2 लाख हो जाएगा।", [150000, 50000, 200000], False),
+    ("15 मार्च, 2021 को चेक नंबर 402155 से ₹1,50,000 दिए थे।", [150000], False),
+    ("जिसमें 38,500 का ख़र्चा आया था", [38500], False),
+    ("Rs. 5,000/- only, then Rs 4.5 lakh and INR 25000", [5000, 450000, 25000], False),
+    ("साढ़े 4 हज़ार रुपये, डेढ़ लाख और ढाई लाख रुपए", [4500, 150000, 250000], False),
+    ("50 हजारांचा चेक; ૫૦ હજારનો ચેક; रु 5000", [50000, 50000, 5000], False),
+    ("I paid 45 thousand rupees. 12 June 2026 ko 4,50,000 ka cheque diya.", [45000, 450000], False),
+    # no sign of money: dates, times, percentages and code numbers are never amounts
+    ("यूटीआर 98234110, रसीद ED459821034IN, 10 अगस्त, 2023 को 11:00 बजे, 10% सालाना, शुरु 5000 से", [], False),
+    ("the place was 5 km away, hours 5 later", [], False),
+    # amounts in words, and words that only look like money, go to the text reader
+    ("अनामत रक्कम एक लाख रुपये घेतली होती.", [], True),
+    ("तीस हजारी कोर्ट में", [], True),
+    ("₹2 लाख का डिपॉजिट, और मुझे लाखो का नुकसान", [200000], True),
+])
+def test_amounts_are_read_from_a_line_by_their_sign_of_money(text, amounts, in_words):
+    assert ca.line_amounts(text) == ([float(x) for x in amounts], in_words)
+
+
+def test_amounts_are_written_the_indian_way():
+    assert [ca.rupees(x) for x in (999, 4500, 150000, 12345678, 4500.5)] == [
+        "₹999", "₹4,500", "₹1,50,000", "₹1,23,45,678", "₹4,500.50"]
+
+
+def _rows():
+    return [{"start": 0.5, "end": 3.0, "speaker": "S1", "text": "Cheque kab diya tha?"},
+            {"start": 3.2, "end": 8.0, "speaker": "S2", "text": "इसके अलावा ₹45 हज़ार की मंथली फीस"},
+            {"start": 9.0, "end": 12.0, "speaker": "S1", "text": "तीस हजारी कोर्ट में, एक लाख रुपये"},
+            {"start": 12.0, "end": 40.0, "speaker": "", "text": ct.UNHEARD}]
+
+
+def test_only_lines_with_amounts_are_heard_again_each_from_its_own_seconds():
+    rows, clips, texts = _rows(), [], []
+
+    def read_words(t):
+        texts.extend(t)
+        return [[100000.0]], {"input": 40, "output": 5}
+    out = ca.check_amounts(rows, lambda a, b: clips.append((a, b)) or b"ID3", model="gemini-3.8-flash", api_key="k",
+                           hear=lambda mp3: ([4500.0, 9.0], {"input": 90, "output": 20}), read_words=read_words)
+    assert sorted((round(a, 2), round(b, 2)) for a, b in clips) == [(2.2, 9.0), (8.0, 13.0)]   # lines 2 and 3 only,
+    # each with a second either side
+    assert texts == ["तीस हजारी कोर्ट में, एक लाख रुपये"]          # words go to the text reader, never the sound
+    assert rows[1]["text"] == "इसके अलावा ₹45 हज़ार की मंथली फीस"       # the words are never changed
+    assert rows[1]["amount_check"] == {"status": "differs", "first": [45000.0], "second": [4500.0, 9.0]}
+    assert rows[2]["amount_check"]["status"] == "differs" and "amount_check" not in rows[0]
+    assert (out["lines"], out["differs"], out["not_checked"], out["model"]) == (2, 2, 0, "gemini-3.8-flash")
+    assert out["usage"] == {"input": 220, "output": 45} and out["usd"] > 0
+    assert ca.mark(rows[1]["amount_check"]) == {"status": "differs", "note": "Check this amount",
+                                                "second_listening": ["₹4,500", "₹9"]}
+
+    rows = _rows()
+    ca.check_amounts(rows, lambda a, b: b"ID3", model="gemini-3.8-flash", api_key="k",
+                     hear=lambda mp3: ([45000.0, 100000.0], {}), read_words=lambda t: ([[]], {}))
+    assert rows[1]["amount_check"]["status"] == "same" and ca.mark(rows[1]["amount_check"])["note"] == ""
+    assert "amount_check" not in rows[2]                            # the court's name is not an amount
+
+
+def test_what_could_not_be_heard_again_is_marked_too(monkeypatch):
+    def broken(mp3):
+        raise ca.AmountCallError("http 503")
+    rows = _rows()
+    out = ca.check_amounts(rows, lambda a, b: b"ID3", model="gemini-3.8-flash", api_key="k", hear=broken,
+                           read_words=lambda t: (_ for _ in ()).throw(ca.AmountCallError("http 503")))
+    assert [r.get("amount_check", {}).get("status") for r in rows] == [None, "not_checked", "not_checked", None]
+    assert out["not_checked"] == 2 and ca.mark(rows[1]["amount_check"])["note"] == "Check this amount"
+    # a model this code has not been run with is not used, and nothing else is used in its place
+    monkeypatch.setattr(_settings, "CASE_AMOUNT_CHECK_MODEL", "some-other-model", raising=False)
+    rows, heard = _rows(), []
+    out = ca.check_amounts(rows, lambda a, b: b"ID3", api_key="k", hear=lambda mp3: heard.append(mp3) or ([], {}))
+    assert heard == [] and out["model"] is None and rows[1]["amount_check"]["status"] == "not_checked"
+
+
+def _gen_answer(text, model="gemini-3.8-flash", finish="STOP"):
+    return {"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": finish}],
+            "modelVersion": model, "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 9,
+                                                     "thoughtsTokenCount": 30}}
+
+
+def test_the_second_listening_hears_the_sound_alone_and_only_from_its_own_model():
+    server = Server((503, {}), (200, _gen_answer('{"amounts": [{"rupees": 4500, "words": "साढ़े चार हज़ार"}, '
+                                                  '{"rupees": "1,50,000"}, {"rupees": null}]}')))
+    waits = []
+    heard, usage = ca.hear_amounts(b"ID3clip", model="gemini-3.8-flash", api_key="k-secret", post=server,
+                                   sleep=waits.append)
+    assert heard == [4500.0, 150000.0] and usage == {"input": 120, "output": 39} and waits == [5.0]
+    req = server.requests[-1]
+    assert req.url.endswith("/models/gemini-3.8-flash:generateContent") and "k-secret" not in req.url
+    parts = req.json["contents"][0]["parts"]
+    assert parts[0]["inlineData"]["mimeType"] == "audio/mp3" and parts[1]["text"] == ca._HEAR
+    assert len(parts) == 2                                         # nothing of the transcript goes with the sound
+    assert req.json["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
+    with pytest.raises(ca.AmountCallError) as e:
+        ca.hear_amounts(b"x", model="gemini-3.8-flash", api_key="k",
+                        post=Server((200, _gen_answer('{"amounts": []}', model="gemini-3.5-flash-lite"))))
+    assert e.value.permanent                                       # another model answered: refused, not used
+    # an answer that is not the JSON asked for is asked for again, then given up on
+    server = Server((200, _gen_answer('{"amounts": [{"rupees": 45')), (200, _gen_answer('[{"rupees": 4500}]')))
+    assert ca.hear_amounts(b"x", model="gemini-3.8-flash", api_key="k", post=server)[0] == [4500.0]
+    with pytest.raises(ca.AmountCallError) as e:
+        ca.hear_amounts(b"x", model="gemini-3.8-flash", api_key="k",
+                        post=Server(*[(200, _gen_answer('{"heard": "4500"}'))] * ca.PARSE_ATTEMPTS))
+    assert not e.value.permanent and "no list" in str(e.value)
+    texts = ["एक लाख रुपये", "तीस हजारी कोर्ट"]
+    server = Server((200, _gen_answer('{"lines": [{"id": 1, "rupees": [100000]}, {"id": 2, "rupees": []}]}')))
+    got, _ = ca.read_written_amounts(texts, model="gemini-3.8-flash", api_key="k", post=server)
+    assert got == [[100000.0], []]
+    assert "inlineData" not in json.dumps(server.requests[0].json)   # the text reader never hears the sound
+
+
+def test_a_misheard_amount_is_marked_in_the_transcript_and_kept_as_written(env, caplog):
+    env.mp.setattr(ca, "hear_amounts", lambda mp3, **kw: ([45000.0], {"input": 90, "output": 20}))
+    did = _upload(env)["doc_id"]
+    with caplog.at_level(logging.DEBUG):
+        assert env.worker.run_once() == "ready"
+    assert "45,000" not in caplog.text and "45000" not in caplog.text and "4,50,000" not in caplog.text
+    doc = env.client.get(_url(env, did), headers=U1).json()
+    assert doc["recording"]["amounts_to_check"] == 1 and "gemini" not in json.dumps(doc)
+    t = env.client.get(_url(env, did, "/transcript"), headers=U1).json()
+    first, money = t["lines"]
+    assert first["amount_check"] is None
+    assert money["text"] == "12 June 2026 ko 4,50,000 ka cheque diya."
+    assert money["amount_check"] == {"status": "differs", "note": "Check this amount", "second_listening": ["₹45,000"]}
+    assert any('1 line(s) marked "Check this amount"' in n for n in t["notes"])
+    kept = parse_sidecar(env.s3.get_bytes(text_key(env.cid, did)))
+    assert kept[1]["amount_check"] == {"status": "differs", "first": [450000.0], "second": [45000.0]}
+
+
+def test_a_brief_item_citing_a_marked_line_says_check_this_amount(monkeypatch):
+    segs = [_seg(1, 2.0, "S1", "चेक कब दिया था?"), _seg(2, 10.4, "S2", "मैंने ₹45 हज़ार का चेक दिया था।"),
+            _seg(3, 750.9, "S1", "नोटिस भेजा?"), _seg(4, 3729.0, "S2", "हां, ₹4,500 भेजे।")]
+    segs[1]["amount_check"] = {"status": "differs", "first": [45000.0], "second": [4500.0]}
+    segs[3]["amount_check"] = {"status": "same", "first": [4500.0], "second": [4500.0]}
+    draft = {"chronology": [{"date": "2026-08-05", "event": "Speaker 2 says a cheque was given.",
+                             "cites": [{"doc": "D2", "page": 2, "quote": "चेक दिया"}]},
+                            {"date": "2026-08-11", "event": "Speaker 2 says money was sent.",
+                             "cites": [{"doc": "D2", "page": 4, "quote": "भेजे"}]}],
+             "strengths_and_risks": [{"kind": "risk", "point": "The cheque amount rests on a recording.",
+                                      "cites": [{"doc": "D2", "page": 2}]}],
+             "parties": [{"name": "Speaker 2", "role": "drawer", "cites": [{"doc": "D2", "page": 2}]}]}
+    flag = "Check this amount: a second listening of D2 at 0:10 heard ₹4,500."
+    for c3 in (True, False):
+        rules = load_rules()
+        if not c3:
+            monkeypatch.setattr(type(rules), "provisional_enabled",
+                                lambda self, key, _orig=type(rules).provisional_enabled: key != "c3_never_trust"
+                                and _orig(self, key))
+        out = apply_filter(BriefDraft.model_validate(draft), pack=_pack(segs=segs), rules=load_rules(),
+                           playbook=load_playbook("cheque_dishonour_ni138"), today=date(2026, 12, 16))
+        sec = {s["id"]: s["content"] for s in out["sections"]}
+        marked, same = sec["chronology"]["events"]
+        assert flag in marked["flags"] and not any("Check this amount" in f for f in same["flags"])
+        assert marked["cites"][0]["amount_check"] == {"status": "differs", "note": "Check this amount",
+                                                      "second_listening": ["₹4,500"]}
+        assert "amount_check" not in same["cites"][0]
+        assert flag in sec["strengths_and_risks"]["items"][0]["flags"]
+        assert sec["snapshot"]["parties"][0]["cites"][0]["amount_check"]["note"] == "Check this amount"
+        assert any(c["rule"] == "amount_differs" for c in out["checks"])
+    monkeypatch.undo()
 
 
 # ------------------------------------------------------------------ postgres

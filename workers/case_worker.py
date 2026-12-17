@@ -7,7 +7,8 @@ and refreshes this worker's ``case_workers`` row. A missed renewal (the lock
 was reclaimed by another worker) stops the job without writing anything.
 
 Job types: ``ingest`` (core/case_ingest.py: download, sha256 dedupe,
-extraction in a killable child process, sidecar), ``purge``
+extraction in a killable child process, sidecar; a recording goes through
+core/case_transcribe.py there, with ``CASE_RECORDING_TIMEOUT_SEC``), ``purge``
 (core/case_purge.py: every object version under the deleted case or document,
 then the free-text fields on the tombstoned rows) and ``brief``
 (core/case_brief.py: sidecars -> prompt -> one guarded model call -> filter ->
@@ -49,6 +50,7 @@ from core.case_ingest import (
     IngestError, JobAborted, job_dir, remove_job_dir, run_ingest_job, sweep_case_tmp,
 )
 from core.case_purge import PurgeRefused, run_purge_job
+from core.case_sniff import is_media_ext
 from core.case_store import (
     DOC_DELETED, DOC_FAILED, DOC_PROCESSING, DOC_QUEUED,
     JOB_BRIEF, JOB_CANCELLED, JOB_DONE, JOB_FAILED, JOB_INGEST, JOB_PURGE,
@@ -121,12 +123,13 @@ class CaseWorker:
                  upload_expire_hours: int = 24, tmp_sweep_age_s: int = 3600, shutdown_grace_s: float = 30,
                  in_process: bool = False, extract_entry: str = DEFAULT_ENTRY, classify: bool = False,
                  job_types: Optional[Sequence[str]] = None, brief_llm=None, statute_lookup=None,
-                 idle_heartbeat_s: float = 60.0):
+                 idle_heartbeat_s: float = 60.0, recording_timeout_s: float = 3600):
         self.store, self.s3 = store, s3
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self.lock_ttl_s = int(lock_ttl_s)
         self.poll_s = float(poll_s)
         self.ingest_timeout_s = float(ingest_timeout_s)
+        self.recording_timeout_s = float(recording_timeout_s)
         self.tmp_root = tmp_root or os.path.join(os.getcwd(), "case_tmp")
         self.backoff_s = tuple(backoff_s) or DEFAULT_BACKOFF_S
         self.housekeeping_every_s = int(housekeeping_every_s)
@@ -313,7 +316,8 @@ class CaseWorker:
             return "cancelled"
         try:
             outcome = run_ingest_job(job, doc, store=self.store, s3=self.s3, tmp_root=self.tmp_root,
-                                     timeout_s=self.ingest_timeout_s, abort=abort, lost=lost,
+                                     timeout_s=(self.recording_timeout_s if is_media_ext(doc["ext"])
+                                                else self.ingest_timeout_s), abort=abort, lost=lost,
                                      in_process=self.in_process, entry=self.extract_entry, classify=self.classify)
         except JobAborted as a:
             if a.reason == "lock_lost" or lost.is_set():
@@ -439,7 +443,7 @@ def build_from_settings(store=None, s3=None, **overrides) -> CaseWorker:
     from core.case_store import get_case_store
     kw = dict(
         lock_ttl_s=st.CASE_JOB_LOCK_TTL_SEC, poll_s=st.CASE_WORKER_POLL_SEC,
-        ingest_timeout_s=st.CASE_INGEST_TIMEOUT_SEC, tmp_root=st.CASE_TMP_ROOT,
+        ingest_timeout_s=st.CASE_INGEST_TIMEOUT_SEC, recording_timeout_s=st.CASE_RECORDING_TIMEOUT_SEC, tmp_root=st.CASE_TMP_ROOT,
         backoff_s=parse_backoff(st.CASE_RETRY_BACKOFF_SEC), housekeeping_every_s=st.CASE_HOUSEKEEPING_INTERVAL_SEC,
         upload_expire_hours=st.CASE_UPLOAD_EXPIRE_HOURS, tmp_sweep_age_s=st.CASE_TMP_SWEEP_AGE_SEC,
         shutdown_grace_s=st.CASE_WORKER_SHUTDOWN_GRACE_SEC, classify=st.CASE_CLASSIFY_ON_INGEST,

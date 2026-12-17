@@ -29,12 +29,15 @@ import re
 from datetime import date, datetime, timezone
 from typing import Any, Optional
 
+from pydantic import BaseModel
+
 from core.case_brief_prompt import Pack
 from core.case_brief_schema import BriefDraft, Check, Cite
 from core.case_deadlines import compute_deadlines, conflict_key, conflict_signature, month_only, parse_iso_date
 from core.case_playbook import Playbook
-from core.case_quotes import NOT_FOUND, OTHER_PAGE, PageIndex
+from core.case_quotes import NOT_FOUND, OTHER_PAGE, PageIndex, place, places
 from core.case_rules import Rules
+from core.case_transcribe import clock
 
 # ------------------------------------------------------------ text screens
 _RE_OUTCOME = re.compile(
@@ -75,6 +78,7 @@ _RE_DEFECT_OF_PAPER = re.compile(
     r"it|this|these|they|both)\b[^.]{0,120}\b(is|are|was|were)\s+(defective|improper)\b", re.I)
 _RE_STATUTE = re.compile(r"\b(section|sec\.?|s\.)\s*\d+[A-Za-z]{0,2}(?:\s*\(\d+\))?(?:\s*\([a-z]\))?\s+(provides|states|"
                          r"says|requires|lays down|mandates|prescribes|stipulates|reads|declares|makes it)\b", re.I)
+HEARD_ONLY = "Heard in a recording: this shows it was said, not that it is true."
 # E1: a next step that concerns filing anything or a dated window is for the
 # advocate alone. Narrow on purpose: "notice" and "court" alone are not filing.
 _RE_FILING = re.compile(r"\b(file|filing|filed|complaint|appeal|petition|application|limitation|deadline|condonation|"
@@ -152,6 +156,46 @@ def split_sentences(text: str) -> list[str]:
     return out
 
 
+# "[D4 p.7]" as the model writes it, also "[D4 p.7 12:30]", "pp. 7-9" and "[D4 p.7, 9]".
+# Numbers after a comma count only when the list ends there: "D4 p.7, 12 June" is a date.
+_RE_TAG = re.compile(r"\b(?P<label>D\d+),? (?:pp?\.|pages?) ?(?P<list>\d+(?: ?[-–] ?\d+)?"
+                     r"(?:, ?(?:p\. ?)?\d+(?: ?[-–] ?\d+)?(?= ?[\],;)]))*)(?: \d{1,2}:\d{2}(?::\d{2})?)?")
+
+
+def _with_times(draft: BriefDraft, pack: Pack) -> BriefDraft:
+    """The model cites a place in a recording by its line number. In the words
+    the advocate reads, that becomes the time: ``[D4 at 12:30]``. Quotes are
+    left alone; the cites themselves are handled in ``_Ctx.resolve``."""
+    recordings = {d.label: d for d in pack.docs if d.recording}
+    if not recordings:
+        return draft
+
+    def when(m: re.Match) -> str:
+        doc = recordings.get(m.group("label"))
+        if doc is None:
+            return m.group(0)
+        out = []
+        for item in m.group("list").split(","):
+            ends = [doc.segments.get(int(n)) for n in re.findall(r"\d+", item)]
+            if not all(ends):
+                return m.group(0)
+            out.append("-".join(dict.fromkeys(clock(x["start"]) for x in ends)))
+        return f"{doc.label} at {', '.join(out)}"
+
+    def walk(x: Any) -> Any:
+        if isinstance(x, str):
+            return _RE_TAG.sub(when, x)
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        if isinstance(x, BaseModel):
+            for name in type(x).model_fields:
+                if name not in ("quote", "reason_verbatim"):
+                    setattr(x, name, walk(getattr(x, name)))
+        return x
+
+    return walk(draft.model_copy(deep=True))
+
+
 def _sentences(text: str) -> int:
     return len(split_sentences(text))
 
@@ -181,6 +225,13 @@ class _Ctx:
             if doc is None:
                 self.check("cite_unresolved", "removed", section, f"label {label or '?'} is not in the pack")
                 continue
+            seg = None
+            if doc.recording and page is not None:
+                seg = doc.segments.get(int(page))
+                if seg is None or int(page) in doc.unread_segments:
+                    rule = "cite_page_out_of_range" if seg is None else "cite_unread_page"
+                    self.check(rule, "removed", section, f"{label}: no such place was read in the recording")
+                    continue
             if page is not None and doc.page_count and not (1 <= int(page) <= int(doc.page_count)):
                 self.check("cite_page_out_of_range", "removed", section, f"{label} p.{page} of {doc.page_count}")
                 continue
@@ -189,12 +240,20 @@ class _Ctx:
                 continue
             quote = (d.get("quote") or "")[:240] or None
             found, found_on = self.quote_on_page(doc, quote, page)
+            cite = {"doc_id": doc.doc_id, "label": label, "page": page, "quote": quote,
+                    "quote_check": found, "quote_found_on": found_on if found == OTHER_PAGE else None,
+                    "ocr": bool(page is not None and int(page) in doc.ocr_page_set)}
+            if doc.recording:                        # a recording has times, not pages
+                other = doc.segments.get(cite["quote_found_on"] or 0)
+                cite.update(page=None, quote_found_on=None, recording=True, segment=page,
+                            at=clock(seg["start"]) if seg else None, at_seconds=int(seg["start"]) if seg else None,
+                            speaker=doc.voice(seg.get("speaker")) if seg else "",
+                            quote_found_at=clock(other["start"]) if other else None)
             if found in (NOT_FOUND, OTHER_PAGE):
-                self.check("quote_" + found, "flagged", section, f"{label} p.{page}" +
-                           (f", found on p.{found_on}" if found == OTHER_PAGE else ""))
-            out.append({"doc_id": doc.doc_id, "label": label, "page": page, "quote": quote,
-                        "quote_check": found, "quote_found_on": found_on if found == OTHER_PAGE else None,
-                        "ocr": bool(page is not None and int(page) in doc.ocr_page_set)})
+                elsewhere = cite.get("quote_found_at") or (f"p.{found_on}" if found == OTHER_PAGE else "")
+                self.check("quote_" + found, "flagged", section,
+                           (place(cite) or label) + (f", found at {elsewhere}" if elsewhere else ""))
+            out.append(cite)
         return out
 
     def quote_on_page(self, doc, quote: Optional[str], page) -> tuple[Optional[str], Optional[int]]:
@@ -206,10 +265,16 @@ class _Ctx:
             self._pages[doc.label] = PageIndex(doc.lines)
         return self._pages[doc.label].check(quote, page)
 
-    def ocr_flag(self, cites: list[dict]) -> Optional[str]:
-        if self.rules.provisional_enabled("c3_never_trust") and any(c.get("ocr") for c in cites):
-            return "From OCR text: verify amounts, names and dates against the scan."
-        return None
+    def source_flags(self, cites: list[dict]) -> list[str]:
+        """C3: what the source itself makes doubtful, whatever it says."""
+        if not self.rules.provisional_enabled("c3_never_trust"):
+            return []
+        flags = []
+        if any(c.get("ocr") for c in cites):
+            flags.append("From OCR text: verify amounts, names and dates against the scan.")
+        if any(c.get("recording") for c in cites):
+            flags.append("From a recording: check the words, the amounts and who is speaking.")
+        return flags
 
     def move_unverified(self, claim: str, section: str, why: str, source: str = "") -> None:
         self.unverified.append({"claim": claim, "source": source or "model", "why": why, "from_section": section})
@@ -268,11 +333,16 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
                  today: date, statute_texts: Optional[dict[str, str]] = None) -> dict:
     """Returns ``{"sections": [...], "deadlines": [...], "suggestions": [...],
     "checks": [...], "parties": [...], "anchors": [...], "unread_pages_total": n}``."""
+    draft = _with_times(draft, pack)
     cx = _Ctx(pack, rules, playbook)
     cx.statute_ok = bool(statute_texts)
     ph = rules.phrases
     on = rules.provisional_enabled
     sec: dict[str, Any] = {}
+
+    for d in pack.docs:
+        if d.recording and d.unnamed:
+            cx.check("c3_speaker", "flagged", "document_inventory", f"{d.label}: not named by the advocate: {', '.join(d.unnamed)}")
 
     # ---- parties (folded) and snapshot
     parties = []
@@ -291,6 +361,9 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
     if pack.unread_pages_total and not any("not read" in l.lower() for l in lines):
         note = f"{pack.unread_pages_total} page(s) not read (input budget); see the inventory."
         lines = (lines + [note])[:maxl] if len(lines) < maxl else lines[:maxl - 1] + [note]
+    if pack.recordings_cut and not any("recording" in l.lower() and "not read" in l.lower() for l in lines):
+        note = f"{pack.recordings_cut} recording(s) not read to the end (input budget); see the inventory."
+        lines = lines[:maxl - 1] + [note]
     if playbook is None and not any("checklist" in l.lower() for l in lines):
         lines = lines[:maxl - 1] + [NO_CHECKLIST]
     sec["snapshot"] = {"lines": lines, "parties": parties}
@@ -319,8 +392,11 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
     # ---- deadlines (row 1): code counts from the model's anchors
     anchors = []
     for a in draft.anchors:
-        anchors.append({"kind": a.kind, "date": a.date, "certainty": a.certainty, "basis": a.basis,
-                        "cites": cx.resolve(a.cites, "deadlines")})
+        cites = cx.resolve(a.cites, "deadlines")
+        # a date no paper shows is not "read from a document", whatever the model calls it
+        heard = a.certainty == "document" and cites and all(c.get("recording") for c in cites)
+        anchors.append({"kind": a.kind, "date": a.date, "certainty": "recording" if heard else a.certainty,
+                        "basis": a.basis, "cites": cites})
     rows = [r.model_dump() for r in compute_deadlines(playbook, anchors, today, contradictions)] if playbook else []
     for r in rows:
         if r["status"] != "computed":
@@ -369,9 +445,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         if not cites:
             cx.move_unverified(f"{ev.date or ''} {t}".strip(), "chronology", "no page reference")
             continue
-        f = cx.ocr_flag(cites)
-        if f:
-            flags.append(f)
+        flags.extend(cx.source_flags(cites))
         if month_only(parse_iso_date(ev.date), " ".join([ev.event] + [c.get("quote") or "" for c in cites])):
             flags.append("The papers give only the month, not the day.")
         events.append({"date": ev.date, "event": t, "cites": cites, "flags": flags})
@@ -403,9 +477,10 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
             if need_cites and not cites:
                 cx.move_unverified(t, section, "no page reference")
                 continue
-            of = cx.ocr_flag(cites)
-            if of:
-                flags.append(of)
+            flags.extend(cx.source_flags(cites))
+            if need_cites and all(c.get("recording") for c in cites):
+                # "Proved" next to words on a recording reads as if the words were true.
+                flags.append(HEARD_ONLY)
             out.append({"statement": t, "cites": cites, "flags": flags})
         return out
     facts = {
@@ -474,9 +549,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
         if status in ("met", "met_flagged") and not docs:
             status, gap = "gap", gap or ph["absent_document"]
             cx.check("evidence_without_documents", "rewritten", "evidence_table", el)
-        of = cx.ocr_flag(docs)
-        if of:
-            flags.append(of)
+        flags.extend(cx.source_flags(docs))
         table[el] = {"element": el, "status": status, "documents": docs, "gap": gap or "", "flags": flags}
     if playbook:
         memo = draft.return_memo
@@ -493,7 +566,7 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
             if e.id == "dishonoured" and memo is not None:
                 cites = cx.resolve(memo.cites, "evidence_table")
                 if memo.readable and memo.reason_verbatim:
-                    where = ", ".join(f"{c['label']} p.{c['page']}" for c in cites if c.get("page")) or "page not given"
+                    where = places(cites) or "page not given"
                     row["flags"].append(f"Return reason as written on the memo: \"{memo.reason_verbatim.strip()}\" "
                                         f"({where}). For advocate review.")
                     row["return_reason"] = {"verbatim": memo.reason_verbatim.strip(), "cites": cites}
@@ -571,6 +644,8 @@ def apply_filter(draft: BriefDraft, *, pack: Pack, rules: Rules, playbook: Optio
                     "what_it_is": (r.what_it_is if r else "") or "", "date": r.date if r else None,
                     "language": (r.language if r else "") or "", "pages": d.page_count, "ocr_pages": d.ocr_pages,
                     "unread_pages": d.unread_pages, "unread_sections": d.unread_sections,
+                    **({"recording": True, "length": clock(d.recording.get("duration_s") or 0),
+                        "unread_from": d.unread_from} if d.recording else {}),
                     "quality_flags": list(d.quality) + ([_tidy(q) for q in r.quality_flags] if r else [])})
     for x in pack.not_extracted:
         inv.append({"doc_id": x["doc_id"], "label": None, "kind": x.get("kind") or "", "ext": x.get("ext") or "",

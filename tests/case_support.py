@@ -29,6 +29,7 @@ from core.case_store import (
     ATTENTION_DAYS, BRIEF_COLUMNS, CASE_EDITABLE, DOC_COLUMNS, DOC_DEDUPE_TARGETS, DOC_STORED, DOC_UPLOADING,
     JOB_BRIEF, JOB_INGEST, JOB_PURGE, LINK_ATTEMPTS_PER_FILE, LINK_COLUMNS, LINK_EMAIL_GAP_SEC, LINK_EMAILS_PER_CASE,
     LINK_EMAILS_PER_OWNER, SUGGESTION_COLUMNS, CaseLimitError, cnr_pattern, get_case_store, rework_brief,
+    with_speaker_names,
 )
 from core.jwt_auth import mint_hs256
 
@@ -264,6 +265,32 @@ class FakeCaseStore:
                               "max_attempts": max_attempts, "run_after": self._now()})
         return self._doc_out(d)
 
+    # ---- recordings -----------------------------------------------------------
+
+    async def requeue_document(self, case_id, doc_id, owner_user_id, *, max_attempts):
+        d = self._doc(case_id, doc_id, owner_user_id)
+        if not d:
+            return None
+        if d["stored"] and d["status"] in ("unsupported", "failed") and self.cases[case_id]["status"] == "active":
+            d.update(status="queued", error_code=None, error_detail=None, updated_at=self._now())
+            self.jobs.append({"job_id": str(uuid.uuid4()), "case_id": case_id, "doc_id": doc_id,
+                              "type": JOB_INGEST, "status": "queued", "priority": 100, "attempts": 0,
+                              "max_attempts": max_attempts, "run_after": self._now()})
+        return self._doc_out(d)
+
+    async def name_speakers(self, case_id, doc_id, owner_user_id, names):
+        d = self._doc(case_id, doc_id, owner_user_id)
+        if not d or not d.get("recording"):
+            return None
+        d.update(recording=with_speaker_names(d["recording"], names), updated_at=self._now())
+        return self._doc_out(d)
+
+    async def speaker_names(self, case_id, owner_user_id):
+        if not self._case(case_id, owner_user_id):
+            return []
+        return sorted({s["name"] for d in self._case_docs(case_id) for s in (d.get("recording") or {}).get("speakers") or []
+                       if s.get("name")})
+
     # ---- client upload link ---------------------------------------------------
 
     def _end_links(self, case_id) -> None:
@@ -487,7 +514,7 @@ class FakeCaseStore:
 
     def finish_document_sync(self, doc_id, case_id, *, status, sha256=None, error_code=None, error_detail=None,
                              duplicate_of=None, page_count=None, chars_total=None, ocr_pages=0, extractor=None,
-                             text_key=None, meta_key=None, kind="", kind_confidence=0.0):
+                             text_key=None, meta_key=None, kind="", kind_confidence=0.0, recording=None):
         d = self.documents.get(doc_id)
         if not d or d["case_id"] != case_id or d["status"] != "processing":
             return None
@@ -496,7 +523,7 @@ class FakeCaseStore:
                  error_detail=(error_detail or "")[:200] or None, duplicate_of=duplicate_of,
                  page_count=page_count, chars_total=chars_total, ocr_pages=int(ocr_pages or 0),
                  extractor=extractor, text_key=text_key, meta_key=meta_key, kind=kind or "",
-                 kind_confidence=float(kind_confidence or 0), updated_at=now)
+                 kind_confidence=float(kind_confidence or 0), recording=recording, updated_at=now)
         if status == "ready":
             d["ready_at"] = now
         return self._doc_out(d)
@@ -560,7 +587,7 @@ class FakeCaseStore:
         d = self.documents.get(doc_id)
         if not d or d["case_id"] != case_id or d["status"] != "deleted":
             return False
-        d["filename"], d["purged_at"] = "", self._now()
+        d["filename"], d["recording"], d["purged_at"] = "", None, self._now()
         self.audit.append({"case_id": case_id, "user_id": "system", "action": "doc_purge",
                            "object_id": f"{doc_id}:{versions_deleted}", "request_id": None, "at": self._clock()})
         return True
@@ -575,7 +602,7 @@ class FakeCaseStore:
         n = 0
         for d in self.documents.values():
             if d["case_id"] == case_id and d["status"] == "deleted":
-                d["filename"], d["purged_at"] = "", self._now()
+                d["filename"], d["recording"], d["purged_at"] = "", None, self._now()
                 n += 1
         nb = ns = 0
         for b in self.briefs.values():
@@ -941,6 +968,7 @@ def enable_feature(monkeypatch, secret: str = TEST_SECRET, enabled: bool = True)
     monkeypatch.setattr(_settings, "CASE_CLIENT_LINK_MAX_FILES", 100, raising=False)
     monkeypatch.setattr(_settings, "CASE_CLIENT_LINK_MAX_GB", 2, raising=False)
     monkeypatch.setattr(_settings, "CASE_CLIENT_EMAIL_ENABLED", False, raising=False)      # tests of "Send link" switch it on
+    monkeypatch.setattr(_settings, "CASE_RECORDINGS_ENABLED", False, raising=False)        # tests of recordings too
 
 
 def make_client(store, s3: Optional[FakeCaseS3] = None, *, mount: bool = True) -> TestClient:

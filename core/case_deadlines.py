@@ -35,8 +35,9 @@ from dateutil.relativedelta import relativedelta
 
 from core.case_brief_schema import ANCHOR_KINDS, DeadlineRow
 from core.case_playbook import Deadline, Playbook
+from core.case_quotes import places
 
-UNCERTAIN = ("inferred", "client_word")
+UNCERTAIN = ("inferred", "client_word", "recording")      # "recording" is set by the filter, never by the model
 
 INDIA = timezone(timedelta(hours=5, minutes=30))
 CHOICES = ("a", "b", "both")
@@ -57,7 +58,8 @@ ANCHOR_LABELS = {
     "notice_receipt_date": "the date the notice was received or refused",
     "complaint_filed_date": "the date the complaint was filed",
 }
-_CERTAINTY_LABELS = {"inferred": "worked out from other facts", "client_word": "the client's word only"}
+_CERTAINTY_LABELS = {"inferred": "worked out from other facts", "client_word": "the client's word only",
+                     "recording": "only heard in a recording"}
 
 # A contradiction counts against an anchor only when both of its sides speak
 # about that event: two unrelated dates in one dispute must not cast doubt on
@@ -161,8 +163,7 @@ def other_dates(anchors: Iterable[dict], contradictions: Iterable[dict] = ()) ->
     out: dict[str, dict[date, str]] = {}
 
     def note(kind: str, d: date, cites: list[dict]) -> None:
-        where = ", ".join(dict.fromkeys(f"{c['label']} p.{c['page']}" for c in cites if c.get("label") and c.get("page")))
-        out.setdefault(kind, {}).setdefault(d, where)
+        out.setdefault(kind, {}).setdefault(d, places(cites))
 
     for a in anchors:
         kind, d = a.get("kind"), parse_iso_date(a.get("date"))
@@ -228,8 +229,7 @@ def _settle(anchors: Iterable[dict], contradictions: Iterable[dict]) -> tuple[li
             pick, drop = sorted(dm - do - elsewhere), sorted(do - dm)
             if len(pick) != 1 or not used & ({pick[0]} | set(drop)):
                 continue
-            where = ", ".join(dict.fromkeys(f"{x['label']} p.{x['page']}" for x in other.get("cites") or []
-                                            if x.get("label") and x.get("page")))
+            where = places(other.get("cites") or [])
             said = " and ".join(say_date(d) for d in drop)
             out = [a for a in out if a.get("kind") != kind or parse_iso_date(a.get("date")) not in {pick[0], *drop}]
             out.insert(0, {"kind": kind, "date": pick[0].isoformat(), "certainty": "document",

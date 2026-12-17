@@ -276,6 +276,12 @@ _SCHEMA_V7: list[str] = [
     "ALTER TABLE case_upload_links ADD COLUMN IF NOT EXISTS send_error TEXT",
 ]
 
+_SCHEMA_V8: list[str] = [
+    # What is known about an audio or video file once it was read: length,
+    # voices (with the names the advocate gave them), languages.
+    "ALTER TABLE case_documents ADD COLUMN IF NOT EXISTS recording JSONB",
+]
+
 MIGRATIONS: list[tuple[int, list[str]]] = [
     (1, _SCHEMA_V1),
     (2, _SCHEMA_V2),
@@ -284,6 +290,7 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
     (5, _SCHEMA_V5),
     (6, _SCHEMA_V6),
     (7, _SCHEMA_V7),
+    (8, _SCHEMA_V8),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]
@@ -329,6 +336,11 @@ class CaseStoreProtocol(Protocol):
     async def soft_delete_document(self, case_id: str, doc_id: str, owner_user_id: str,
                                    purge_after_days: int) -> Optional[dict]: ...
     async def soft_delete_case(self, case_id: str, owner_user_id: str, purge_after_days: int) -> Optional[dict]: ...
+    async def requeue_document(self, case_id: str, doc_id: str, owner_user_id: str, *,
+                               max_attempts: int) -> Optional[dict]: ...
+    async def name_speakers(self, case_id: str, doc_id: str, owner_user_id: str,
+                            names: dict[str, str]) -> Optional[dict]: ...
+    async def speaker_names(self, case_id: str, owner_user_id: str) -> list[str]: ...
     async def case_status(self, case_id: str, owner_user_id: str) -> Optional[dict]: ...
     # client upload link
     async def create_upload_link(self, case_id: str, owner_user_id: str, *, token_hash: str, from_name: str,
@@ -428,7 +440,8 @@ DOC_COLUMNS = (
     "doc_id", "case_id", "filename", "ext", "declared_mime", "sniffed_mime", "size_bytes",
     "sha256", "sse", "status", "error_code", "duplicate_of", "kind", "kind_confidence",
     "page_count", "chars_total", "ocr_pages", "extractor", "text_key", "meta_key",
-    "s3_key", "s3_version_id", "s3_etag", "stored", "source", "link_id", "created_at", "updated_at", "ready_at",
+    "s3_key", "s3_version_id", "s3_etag", "stored", "source", "link_id", "recording",
+    "created_at", "updated_at", "ready_at",
 )
 
 JOB_INGEST = "ingest"
@@ -450,6 +463,9 @@ ACTION_DOC_PRESIGN = "doc_presign"
 ACTION_DOC_COMPLETE = "doc_complete"
 ACTION_DOC_DOWNLOAD = "doc_download_url"
 ACTION_DOC_DELETE = "doc_delete"
+ACTION_DOC_TRANSCRIPT = "doc_transcript"      # the words of a recording were opened
+ACTION_DOC_SPEAKERS = "doc_speakers"          # voices named; the names are not in the audit row
+ACTION_DOC_READ = "doc_read"                  # a stored recording was sent to be read
 ACTION_LINK_CREATE = "upload_link_create"
 ACTION_LINK_SEND = "upload_link_send"         # object_id: <link>:sent, or <link>:<why it was not>
 ACTION_LINK_OFF = "upload_link_off"
@@ -578,6 +594,12 @@ def _row_to_doc(row: dict) -> dict:
         if isinstance(v, datetime) and not v.tzinfo:
             out[k] = v.replace(tzinfo=timezone.utc)
     return out
+
+
+def with_speaker_names(recording: dict, names: dict[str, str]) -> dict:
+    """``recording`` with the given names on its voices; the others keep theirs."""
+    return {**recording, "speakers": [{**s, "name": names.get(s["id"], s.get("name") or "")}
+                                      for s in recording.get("speakers") or []]}
 
 
 LINK_COLUMNS = (
@@ -1538,6 +1560,85 @@ class CaseStore:
                                (did, cid)).fetchone()
         return _row_to_doc(row) if row else None
 
+    # ----------------------------------------------------------- recordings
+
+    def _requeue_document_sync(self, case_id: str, doc_id: str, owner_user_id: str,
+                               max_attempts: int) -> Optional[dict]:
+        """A stored file that was not read (``unsupported``) or could not be
+        (``failed``) goes back to the queue with a new ingest job. Any other
+        row is returned as it is, so asking twice does nothing twice."""
+        cid, did = _as_uuid(case_id), _as_uuid(doc_id)
+        if cid is None or did is None:
+            return None
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            row = conn.execute(
+                """UPDATE case_documents d
+                      SET status = %s, error_code = NULL, error_detail = NULL, updated_at = now()
+                     FROM cases c
+                    WHERE d.doc_id = %s AND d.case_id = %s AND d.owner_user_id = %s AND d.stored
+                      AND d.status IN (%s, %s) AND c.case_id = d.case_id AND c.status = 'active'
+                RETURNING d.*""",
+                (DOC_QUEUED, did, cid, owner_user_id, DOC_UNSUPPORTED, DOC_FAILED)).fetchone()
+            if row is not None:
+                conn.execute(
+                    """INSERT INTO case_jobs (job_id, case_id, doc_id, type, status, max_attempts)
+                       VALUES (%s, %s, %s, %s, 'queued', %s)
+                       ON CONFLICT (doc_id, type) WHERE status IN ('queued','running') DO NOTHING""",
+                    (uuid.uuid4(), cid, did, JOB_INGEST, int(max_attempts)))
+            conn.commit()
+        if row is None:
+            return self._get_document_sync(case_id, doc_id, owner_user_id)
+        log.info("Document queued again", case=str(cid)[:8], doc=str(did)[:8])
+        return _row_to_doc(row)
+
+    async def requeue_document(self, case_id: str, doc_id: str, owner_user_id: str, *,
+                               max_attempts: int) -> Optional[dict]:
+        return await asyncio.to_thread(self._requeue_document_sync, case_id, doc_id, owner_user_id, max_attempts)
+
+    def _name_speakers_sync(self, case_id: str, doc_id: str, owner_user_id: str,
+                            names: dict[str, str]) -> Optional[dict]:
+        cid, did = _as_uuid(case_id), _as_uuid(doc_id)
+        if cid is None or did is None:
+            return None
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            row = conn.execute(
+                """SELECT recording FROM case_documents
+                    WHERE doc_id = %s AND case_id = %s AND owner_user_id = %s AND status <> 'deleted' FOR UPDATE""",
+                (did, cid, owner_user_id)).fetchone()
+            if row is None or not row["recording"]:
+                conn.rollback()
+                return None
+            row = conn.execute(
+                """UPDATE case_documents SET recording = %s::jsonb, updated_at = now()
+                    WHERE doc_id = %s RETURNING *""",
+                (json.dumps(with_speaker_names(row["recording"], names), ensure_ascii=False), did)).fetchone()
+            conn.commit()
+        return _row_to_doc(row)
+
+    async def name_speakers(self, case_id: str, doc_id: str, owner_user_id: str, names: dict[str, str]) -> Optional[dict]:
+        """Put the advocate's names on the voices of one recording; an empty
+        name takes it off again. ``None`` when there is no such recording."""
+        return await asyncio.to_thread(self._name_speakers_sync, case_id, doc_id, owner_user_id, names)
+
+    def _speaker_names_sync(self, case_id: str, owner_user_id: str) -> list[str]:
+        cid = _as_uuid(case_id)
+        if cid is None:
+            return []
+        self.ensure_schema()
+        with self._get_pool().connection() as conn:
+            rows = conn.execute(
+                """SELECT DISTINCT s->>'name' AS name
+                     FROM case_documents d, jsonb_array_elements(d.recording->'speakers') s
+                    WHERE d.case_id = %s AND d.owner_user_id = %s AND d.status <> 'deleted'
+                      AND COALESCE(s->>'name', '') <> '' ORDER BY 1 LIMIT 100""", (cid, owner_user_id)).fetchall()
+        return [r["name"] for r in rows]
+
+    async def speaker_names(self, case_id: str, owner_user_id: str) -> list[str]:
+        """The names already given in this case, offered for the next recording."""
+        return await asyncio.to_thread(self._speaker_names_sync, case_id, owner_user_id)
+
     def mark_processing_sync(self, doc_id: str, case_id: str) -> bool:
         """``queued`` (or ``processing`` after a reclaim) -> ``processing``.
         ``False`` when the row moved on (deleted, failed, ready): skip the job."""
@@ -1577,7 +1678,7 @@ class CaseStore:
                              chars_total: Optional[int] = None, ocr_pages: int = 0,
                              extractor: Optional[str] = None, text_key: Optional[str] = None,
                              meta_key: Optional[str] = None, kind: str = "",
-                             kind_confidence: float = 0.0) -> Optional[dict]:
+                             kind_confidence: float = 0.0, recording: Optional[dict] = None) -> Optional[dict]:
         """``processing`` -> ``ready`` | ``duplicate`` | ``failed`` | ``queued``
         (transient error, will be retried). Only from ``processing``, so a
         document deleted mid-job is never resurrected."""
@@ -1592,14 +1693,15 @@ class CaseStore:
                       SET status = %s, sha256 = COALESCE(%s, sha256), error_code = %s, error_detail = %s,
                           duplicate_of = %s, page_count = %s, chars_total = %s, ocr_pages = %s,
                           extractor = %s, text_key = %s, meta_key = %s,
-                          kind = %s, kind_confidence = %s,
+                          kind = %s, kind_confidence = %s, recording = %s::jsonb,
                           ready_at = CASE WHEN %s = 'ready' THEN now() ELSE ready_at END,
                           updated_at = now()
                     WHERE doc_id = %s AND case_id = %s AND status = %s
                 RETURNING *""",
                 (status, (sha256 or "").lower() or None, error_code, (error_detail or "")[:200] or None,
                  dup, page_count, chars_total, int(ocr_pages or 0), extractor, text_key, meta_key,
-                 kind or "", float(kind_confidence or 0), status, did, cid, DOC_PROCESSING),
+                 kind or "", float(kind_confidence or 0),
+                 json.dumps(recording, ensure_ascii=False) if recording else None, status, did, cid, DOC_PROCESSING),
             ).fetchone()
             conn.commit()
         if row is None:
@@ -1721,14 +1823,15 @@ class CaseStore:
             return {"case_id": str(cid), "doc_id": None, "s3_key": None, "purged_at": row["purged_at"]}
 
     def purge_document_row_sync(self, doc_id: str, case_id: str, versions_deleted: int = 0) -> bool:
-        """Blank the one free-text field of a tombstoned document row."""
+        """Blank the free text of a tombstoned document row: its filename and
+        the names given to the voices of a recording."""
         cid, did = _as_uuid(case_id), _as_uuid(doc_id)
         if cid is None or did is None:
             return False
         self.ensure_schema()
         with self._get_pool().connection() as conn:
             n = conn.execute(
-                """UPDATE case_documents SET filename = '', purged_at = now(), updated_at = now()
+                """UPDATE case_documents SET filename = '', recording = NULL, purged_at = now(), updated_at = now()
                     WHERE doc_id = %s AND case_id = %s AND status = %s""", (did, cid, DOC_DELETED)).rowcount
             if n:
                 conn.execute(
@@ -1739,7 +1842,7 @@ class CaseStore:
 
     def purge_case_rows_sync(self, case_id: str, versions_deleted: int = 0) -> dict:
         """Blank title, client_name, client_email, client_phone, opposite_party, case_number, cnr and
-        objective on the tombstoned case and the filename on every tombstoned document."""
+        objective on the tombstoned case, the filename and the voices' names on every tombstoned document."""
         cid = _as_uuid(case_id)
         if cid is None:
             return {"case": 0, "documents": 0, "briefs": 0, "suggestions": 0}
@@ -1753,7 +1856,7 @@ class CaseStore:
             d = 0
             if c:
                 d = conn.execute(
-                    """UPDATE case_documents SET filename = '', purged_at = now(), updated_at = now()
+                    """UPDATE case_documents SET filename = '', recording = NULL, purged_at = now(), updated_at = now()
                         WHERE case_id = %s AND status = %s""", (cid, DOC_DELETED)).rowcount
                 b = conn.execute(
                     """UPDATE case_briefs SET brief = NULL, checks = '[]'::jsonb, inputs = '{}'::jsonb,

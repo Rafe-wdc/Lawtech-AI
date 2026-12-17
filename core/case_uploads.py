@@ -8,8 +8,8 @@ and the name in the audit trail differ.
 Uploads never pass through this process. ``start_upload`` reserves a row and
 hands out a presigned PUT for an id-only key. ``finish_upload`` verifies the
 object with a HEAD (size, server-side encryption), sniffs its first 8 KB, then
-marks the row ``queued`` (plus an ``ingest`` job) or ``unsupported`` (audio and
-video, stored for later). A rejection marks the row ``failed`` with a code and
+marks the row ``queued`` (plus an ``ingest`` job) or, for audio and video while
+recordings are not read, ``unsupported`` (stored for later). A rejection marks the row ``failed`` with a code and
 deletes the object.
 
 Logging rule: ids, sizes, codes and outcomes only. Never a filename.
@@ -30,6 +30,7 @@ from core.case_store import (
     ACTION_DOC_COMPLETE, ACTION_DOC_PRESIGN, DOC_FAILED, DOC_QUEUED, DOC_UNSUPPORTED, DOC_UPLOADING,
     CaseLimitError, CaseStoreProtocol,
 )
+from core.case_transcribe import recordings_on
 from core.logger import get_logger, short_err
 
 log = get_logger("CaseUploads")
@@ -142,8 +143,8 @@ async def finish_upload(store: CaseStoreProtocol, s3, doc: dict, *, owner: str, 
         await reject("mime_mismatch", 422, head, sniffed)
 
     outcome, enqueue, hint = DOC_QUEUED, True, None
-    if is_media_ext(doc["ext"]):
-        outcome, enqueue = DOC_UNSUPPORTED, False          # stored; transcription comes later
+    if is_media_ext(doc["ext"]) and not recordings_on():
+        outcome, enqueue = DOC_UNSUPPORTED, False          # stored; read later with POST .../read
     else:
         # Same ETag and size as a stored sibling is a HINT for the UI. The
         # job is queued regardless: only the worker's sha256 can prove the

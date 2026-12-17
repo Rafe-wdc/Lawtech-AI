@@ -58,6 +58,19 @@ def words(text: str) -> list[str]:
     return [w for w in (squash(p) for p in re.split(r"[\s/|:;,.()\[\]-]+", rest)) if w]
 
 
+def place(cite: dict) -> str:
+    """Where a cite points, as it is printed: ``D3 p.2``, or ``D4 at 12:30``
+    for a recording. Empty when it names no place."""
+    label = cite.get("label")
+    if label and cite.get("at"):
+        return f"{label} at {cite['at']}"
+    return f"{label} p.{cite['page']}" if label and cite.get("page") else ""
+
+
+def places(cites: list[dict]) -> str:
+    return ", ".join(dict.fromkeys(filter(None, map(place, cites or []))))
+
+
 class PageIndex:
     """The squashed text of one document, by page (``None`` for text that has
     no page number: Word, plain text, spreadsheets)."""
@@ -106,4 +119,5 @@ class PageIndex:
                 and all(w in self.pages[page] for w in words(quote)))
 
 
-__all__ = ["FOUND", "NOT_FOUND", "OTHER_PAGE", "PageIndex", "numbers", "pieces", "squash", "words"]
+__all__ = ["FOUND", "NOT_FOUND", "OTHER_PAGE", "PageIndex", "numbers", "pieces", "place", "places", "squash",
+           "words"]

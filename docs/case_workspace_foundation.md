@@ -31,6 +31,11 @@ The case workspace is a feature-flagged router inside the existing API plus a se
 | `CASE_JOB_MAX_ATTEMPTS` | `4` | `max_attempts` on ingest jobs created at complete. |
 | `CASE_CLIENT_UPLOAD_ENABLED` | `0` | The client upload link: the lawyer's `/upload-link` routes and the public `/pyapi/case-upload`. Needs `CASE_WORKSPACE_ENABLED` too. Keep it off for real clients until the advocate's consent wording is in `config/case_client_consent.py`. |
 | `CASE_CLIENT_LINK_DAYS` | `14` | Life of a link. |
+| `CASE_RECORDINGS_ENABLED` | `0` | Write down audio and video. Off: they are stored as `unsupported`. Read by the API and the worker, so set it for both. |
+| `CASE_TRANSCRIBE_MODEL` | `gemini-transcribe-1` | The speech model. An answer from any other model is refused (`transcribe_model`). |
+| `CASE_RECORDING_MAX_MINUTES` | `180` | Longer recordings fail with `recording_too_long`. `/meta` shows it as `limits.recordings.max_minutes`. |
+| `CASE_RECORDING_TIMEOUT_SEC` | `3600` | Worker: replaces `CASE_INGEST_TIMEOUT_SEC` for audio and video. |
+| `CASE_TRANSCRIBE_PARALLEL` | `4` | Worker: parts of one recording read at the same time. |
 | `CASE_CLIENT_LINK_MAX_FILES`, `CASE_CLIENT_LINK_MAX_GB` | `100`, `2` | Caps of one link, fixed when it is made. The case's own caps still apply. |
 | `CASE_CLIENT_EMAIL_ENABLED` | `0` | "Send link" by email. Works only when every setting below is there too; `/meta` then says `client_upload.email: true`. Otherwise the lawyer copies the link. |
 | `CASE_CLIENT_UPLOAD_PAGE_URL` | empty | The app's upload page, `https`, without `#`. The emailed link is this plus `#<code>`. |
@@ -80,7 +85,7 @@ python scripts/mint_dev_jwt.py --user-id 42 --ttl 3600
 
 ## Schema
 
-Created in code by `core/case_store.py` under a transaction advisory lock, versioned in `case_schema_version`. Version 1 creates `cases`, `case_documents`, `case_jobs`, `case_audit`, `case_workers` and their indexes. Version 2 adds `case_documents.s3_etag` (plus a partial index) and `case_documents.stored`. The ETag is a **hint only**: `complete` reports a sibling with the same ETag and size as `duplicate_hint`, and the worker marks `duplicate` after it has hashed the bytes and found a `ready` sibling with the same SHA-256; extraction is never skipped on ETag + size alone (an ETag collision with different bytes is possible). `stored` is set when `complete` accepts the object and drives the caps, `doc_count` / `bytes_total` and download, so an ingest failure (object retained) and a complete-time rejection (object deleted) can both be `failed` without the accounting guessing from status. The migration backfills `stored` from the status of rows written by a version 1 server. Version 3 adds `purged_at` on `cases` and `case_documents` and `stopped_at` / `current_job_id` on `case_workers`. Version 4 (slice 4) adds `case_briefs`, `case_suggestions` and the one-brief-in-flight partial unique index on `case_jobs`. Version 5 adds `cases.opposite_party`, `case_briefs.open_deadline` (what the list screen shows without opening the brief) and `case_suggestions.choice`. Version 6 adds `case_upload_links` (one live link per case, only the SHA-256 of its code) and `case_documents.link_id`. Version 7 adds `cases.client_email`, `cases.client_phone` and `sent_to` / `sent_at` / `send_error` on `case_upload_links`. To migrate, append `(8, [statements])` to `MIGRATIONS`; never edit an applied version.
+Created in code by `core/case_store.py` under a transaction advisory lock, versioned in `case_schema_version`. Version 1 creates `cases`, `case_documents`, `case_jobs`, `case_audit`, `case_workers` and their indexes. Version 2 adds `case_documents.s3_etag` (plus a partial index) and `case_documents.stored`. The ETag is a **hint only**: `complete` reports a sibling with the same ETag and size as `duplicate_hint`, and the worker marks `duplicate` after it has hashed the bytes and found a `ready` sibling with the same SHA-256; extraction is never skipped on ETag + size alone (an ETag collision with different bytes is possible). `stored` is set when `complete` accepts the object and drives the caps, `doc_count` / `bytes_total` and download, so an ingest failure (object retained) and a complete-time rejection (object deleted) can both be `failed` without the accounting guessing from status. The migration backfills `stored` from the status of rows written by a version 1 server. Version 3 adds `purged_at` on `cases` and `case_documents` and `stopped_at` / `current_job_id` on `case_workers`. Version 4 (slice 4) adds `case_briefs`, `case_suggestions` and the one-brief-in-flight partial unique index on `case_jobs`. Version 5 adds `cases.opposite_party`, `case_briefs.open_deadline` (what the list screen shows without opening the brief) and `case_suggestions.choice`. Version 6 adds `case_upload_links` (one live link per case, only the SHA-256 of its code) and `case_documents.link_id`. Version 7 adds `cases.client_email`, `cases.client_phone` and `sent_to` / `sent_at` / `send_error` on `case_upload_links`. Version 8 adds `case_documents.recording`. To migrate, append `(9, [statements])` to `MIGRATIONS`; never edit an applied version.
 
 ## Endpoints
 
@@ -109,7 +114,7 @@ All under `/pyapi/cases`, all rate-limited with the gateway's per-key limiter.
 
 1. **presign**: body `{filename, size_bytes, content_type?, client_sha256?}`. The filename is sanitised (path, control and reserved characters removed, Unicode kept) and the extension decides the type; the server picks the canonical `Content-Type` and signs it. Key: `cases/{case_id}/raw/{doc_id}.{ext}`. The row is `uploading` and already holds a slot against the caps. `duplicate_hint` names an existing document with the same client hash (a warning for the UI, never enforced).
 2. **browser PUT** to `upload.url` with exactly `upload.headers`. Encryption comes from the bucket default.
-3. **complete**: HEAD (exists, size equals the declared size and is within the cap, `ServerSideEncryption` equals `CASE_S3_SSE`), then a ranged GET of the first 8 KB sniffed against the extension. Outcome: `queued` (+ one `ingest` job, enforced unique per document) or `unsupported` (audio and video: stored, no job, re-queued when transcription ships). The answer carries `stored: true` and, when a stored sibling has the same ETag and size, `duplicate_hint`; that hint is advisory and the job is queued regardless. Calling complete again returns the row unchanged.
+3. **complete**: HEAD (exists, size equals the declared size and is within the cap, `ServerSideEncryption` equals `CASE_S3_SSE`), then a ranged GET of the first 8 KB sniffed against the extension. Outcome: `queued` (+ one `ingest` job, enforced unique per document) or `unsupported` (audio and video while `CASE_RECORDINGS_ENABLED` is off: stored, no job; `POST …/read` queues them once it is on). The answer carries `stored: true` and, when a stored sibling has the same ETag and size, `duplicate_hint`; that hint is advisory and the job is queued regardless. Calling complete again returns the row unchanged.
 
 Rejections mark the row `failed` with `error_code`, delete the object (by version id) and answer:
 
@@ -124,7 +129,7 @@ Rejections mark the row `failed` with `error_code`, delete the object (by versio
 | `storage_error` | 503 | complete, S3 unreachable (row stays `uploading`, retry later) |
 | `not_downloadable` | 409 | download of a row that is not `stored` (`uploading`, rejected at complete, `expired`) |
 
-Supported extensions: `pdf docx xlsx csv txt md png jpg webp` (ingested; same set as the chat upload) and `mp3 wav m4a aac ogg opus flac amr mp4 mov mkv webm 3gp avi` (stored as `unsupported`). Images must match exactly (a PNG under `.jpg` is a mismatch); text extensions accept any clean UTF-8/UTF-16 text; executables, legacy `.doc`, zips that are not Word or Excel packages and unknown binaries are mismatches.
+Supported extensions: `pdf docx xlsx csv txt md png jpg webp` (ingested; same set as the chat upload) and `mp3 wav m4a aac ogg opus flac amr mp4 mov mkv webm 3gp avi` (see Recordings; stored as `unsupported` while the switch is off). Images must match exactly (a PNG under `.jpg` is a mismatch); text extensions accept any clean UTF-8/UTF-16 text; executables, legacy `.doc`, zips that are not Word or Excel packages and unknown binaries are mismatches.
 
 Document statuses: `uploading → queued | unsupported | failed`, then (slice 3) `queued → processing → ready | duplicate | failed`, housekeeping `uploading → expired` after 24 h, and `any → deleted` on soft delete. `duplicate` is only ever set by the worker, with `duplicate_of` pointing at the `ready` document whose SHA-256 matched.
 
@@ -164,7 +169,7 @@ A file is `uploading`, `received` or `rejected` to the client. Whether we could 
 
 ```
 # fast suites (no database, no AWS)
-EMBEDDING_SERVICE_URL=http://127.0.0.1:9 python -m pytest tests/test_case_jwt_auth.py tests/test_case_auth.py tests/test_case_auth_node.py tests/test_case_routes.py tests/test_case_health.py tests/test_case_sniff.py tests/test_case_s3.py tests/test_case_documents.py tests/test_case_extract.py tests/test_case_worker.py tests/test_case_brief.py tests/test_case_screens.py tests/test_case_client_upload.py tests/test_case_send_link.py -q
+EMBEDDING_SERVICE_URL=http://127.0.0.1:9 python -m pytest tests/test_case_jwt_auth.py tests/test_case_auth.py tests/test_case_auth_node.py tests/test_case_routes.py tests/test_case_health.py tests/test_case_sniff.py tests/test_case_s3.py tests/test_case_documents.py tests/test_case_extract.py tests/test_case_worker.py tests/test_case_brief.py tests/test_case_screens.py tests/test_case_client_upload.py tests/test_case_send_link.py tests/test_case_recordings.py -q
 
 # Postgres-backed suites (throwaway schema per run)
 docker run --rm -d --name case-pg -e POSTGRES_PASSWORD=t -p 5433:5432 postgres:16-alpine
@@ -217,8 +222,8 @@ Deployment: `deploy/systemd/lawttorney-case-worker.service` (enable when the fla
 | Attempt ends with | Document | Job |
 |---|---|---|
 | success | `ready` (or `duplicate`) | `done` |
-| permanent error (`encrypted_pdf`, `empty_pdf`, `corrupt_file`, `object_missing`, `size_mismatch`, `unsupported_type`) | `failed`, `error_code` set, object kept, still counted and downloadable | `failed` |
-| transient error (`extract_error`, `ocr_error`, `timeout`, `storage_error`, `internal`), attempts < max | back to `queued` with the last `error_code` | `queued`, `run_after = now + backoff` |
+| permanent error (`encrypted_pdf`, `empty_pdf`, `corrupt_file`, `object_missing`, `size_mismatch`, `unsupported_type`; recordings: `no_audio_track`, `no_speech`, `recording_too_long`, `transcribe_model`) | `failed`, `error_code` set, object kept, still counted and downloadable | `failed` |
+| transient error (`extract_error`, `ocr_error`, `transcribe_error`, `timeout`, `storage_error`, `internal`), attempts < max | back to `queued` with the last `error_code` | `queued`, `run_after = now + backoff` |
 | transient error at `max_attempts` | `failed` | `failed` |
 | reclaimed more often than `max_attempts` | `failed`, `worker_lost` | `failed`, `worker_lost` |
 | lock lost mid-job | untouched (the new owner continues) | untouched |
@@ -311,6 +316,28 @@ Where his cell lost its first word (B1 row 3, B2 rows 4 and 5, C1 Document inven
 
 **Settings.** `CASE_BRIEF_MODEL` (default the project's flash model), `CASE_BRIEF_THINKING_LEVEL` (`medium`), `CASE_BRIEF_TIMEOUT_SEC` (900), `CASE_BRIEF_MAX_INPUT_CHARS` (600,000), `CASE_BRIEF_MAX_OUTPUT_TOKENS` (65,535), `CASE_BRIEF_MAX_ATTEMPTS` (3).
 
-**Not in this slice.** Statute text retrieval for Applicable law (hook only); audio/video (listed as not processed; the India-only rule was lifted on 16 Dec 2026, but no provider is chosen and the reading is not built); the F1 OCR samples; the document-inventory placement confirmation; the evaluation run against the ten test cases.
+**Not in this slice.** Statute text retrieval for Applicable law (hook only); the F1 OCR samples; the document-inventory placement confirmation; the evaluation run against the ten test cases.
 
 **Reading the rules in code.** `mode` on a D1 row is `state`, `flag` or `never`; `requires` names the rendering conditions the filter must see before a state or flag passes (`counted_from_date_shown`, `phrase:absent_document`, `retrieved_text_shown`, `both_sources_shown`, `approval_status:pending`, `evidence_only_no_conclusion`). Computed deadlines are flag-only (row 1) and always show the date counted from and the computed date (B3). When the papers show two dates for the start (two dated anchors of one kind, or a contradiction in the brief where both sides speak about that event), the row is `computed_uncertain` and its flag gives the other date, its page and the last date it leads to; the code does not choose (row 8). A deadline marked `court_filing` in the playbook also flags a last day that falls on a Sunday; court holidays are not checked. **Case types with no playbook** (every type except cheque dishonour today): the advocate's answer A2 is "Show the brief without the missing-documents section and say clearly that no checklist exists for this case type. Never invent a checklist." `missing_documents`, `evidence_table` and `deadlines` then come back empty with `available: false` and a `note` to show in their place; the deadlines note tells the advocate to check limitation themselves, because an empty list must not read as "no deadline". Rule codes (`D1 row 7`, `E3`, `B1a`) stay in code and `checks`: they never appear in a brief, where `D1` means the first document. An absent document is always the D3 phrase; `NEVER_SAY_ABSENT_AS` is the floor of the filter's banned wordings.
+
+## Recordings (audio and video)
+
+Off by default (`CASE_RECORDINGS_ENABLED`). It also stays off if `h3_recordings_india_only` in `config/case_rules.py` is set back to `True`. Switch it on with test recordings only until the Terms of Service section about outside AI services is live.
+
+**How a recording is read** (`core/case_transcribe.py`, in the same child process as every other file). The sound track is decoded to 16 kHz mono with PyAV (no ffmpeg program on the server; nothing is kept from the picture). It is cut into parts of 14 minutes with 2 minutes of overlap, because the speech model separates voices only up to 15 minutes. Each part is sent inline with `store: false` and comes back as words with times and voice labels. Voice labels are matched across parts by who speaks at the same moment in the overlap; that is code, not a model. The words become lines of about 20 seconds, one voice per line. Sound that is loud enough to be speech but has no words gets its own line, "[Sound here, but no words were written down]", so a gap is visible.
+
+**Sidecar lines**: `{"unit":"segment","page":7,"start":750.9,"end":768.2,"speaker":"S1","source":"asr","text":"…"}`. `page` is the line number, so cites, quote checks and search work as for paper. Paper lines are unchanged.
+
+**`recording`** on a document row: `duration_s`, `speakers` (`id`, `label`, `name`, `first_at`, `seconds`), `languages`, `labels_may_repeat` (a voice in a later part could not be matched, so one person may appear under two numbers), `unheard_s`, `parts`. The model, usage and cost are stored but never returned.
+
+| Method and path | Does | Errors |
+|---|---|---|
+| `GET /documents/{doc_id}/transcript` | The lines with times and voices, names filled in. Audit `doc_transcript`. | 409 `no_transcript`; 503 `storage_error` |
+| `PUT /documents/{doc_id}/speakers` (body `{"names": {"S1": "…", "S2": ""}}`) | The advocate names the voices; an empty name takes it away. Audit `doc_speakers` (no names in it). The next brief uses them. | 409 `no_transcript`; 422 `unknown_speaker` |
+| `POST /documents/{doc_id}/read` | Queues a recording that was stored while the switch was off, or that failed. Asking twice queues once. Audit `doc_read`. | 409 `not_a_recording`, `recordings_off`, `not_stored` |
+
+**In the brief.** A cite to a recording has `page: null`, `recording: true`, `at` ("12:30"), `at_seconds` and `speaker`. Nobody is named or given a role unless the advocate named the voice; the check `c3_speaker` lists the recordings with unnamed voices. Every item that rests on a recording carries "From a recording: check the words, the amounts and who is speaking."; one that rests on recordings alone under `proved_by_documents` also carries "Heard in a recording: this shows it was said, not that it is true." A date heard only in a recording makes the deadline `uncertain`.
+
+**Measured on 16 Dec 2026** (recordings made for the test, no client data): a 48-minute meeting took 25 to 85 seconds and about 0.20 USD; the right voice for 99.7% of the talking time; line starts within 0.2 s for 95% of lines. Of its 528 numbers, one amount was misheard in two of five readings (4,500 written as 45,000); the rest were right every time. The error is random, so reading the same file again can give a different amount. On public sets of 20 speakers per language, wrong words were 5.5% in clean Hindi, 14.6% Marathi and 13.3% Gujarati, and 18 to 25% at telephone quality. So a transcript is a working aid: amounts, dates and names must be checked by ear, and the line's time is there for that. Not tested: a real AMR call recording, three or more people talking over each other.
+
+Tests: `tests/test_case_recordings.py`.

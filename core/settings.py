@@ -588,6 +588,14 @@ CASE_UPLOAD_EXPIRE_HOURS = int(os.getenv("CASE_UPLOAD_EXPIRE_HOURS", "24") or 24
 CASE_TMP_SWEEP_AGE_SEC = int(os.getenv("CASE_TMP_SWEEP_AGE_SEC", "3600") or 3600)  # leftover case_tmp dirs
 CASE_RETRY_BACKOFF_SEC = os.getenv("CASE_RETRY_BACKOFF_SEC", "30,120,600").strip() or "30,120,600"
 CASE_CLASSIFY_ON_INGEST = _truthy_env("CASE_CLASSIFY_ON_INGEST", "0")             # Gemini kind classification
+# Recordings (core/case_transcribe.py): audio and the sound of videos into text
+# with times and speakers. Off: they are stored and marked ``unsupported``. No
+# other model is ever used quietly; a new name must be added to SUPPORTED_MODELS.
+CASE_RECORDINGS_ENABLED = _truthy_env("CASE_RECORDINGS_ENABLED", "0")
+CASE_TRANSCRIBE_MODEL = os.getenv("CASE_TRANSCRIBE_MODEL", "").strip() or "gemini-transcribe-1"
+CASE_RECORDING_MAX_MINUTES = int(os.getenv("CASE_RECORDING_MAX_MINUTES", "180") or 180)
+CASE_RECORDING_TIMEOUT_SEC = int(os.getenv("CASE_RECORDING_TIMEOUT_SEC", "3600") or 3600)  # child process killed after this
+CASE_TRANSCRIBE_PARALLEL = int(os.getenv("CASE_TRANSCRIBE_PARALLEL", "4") or 4)            # parts of one recording at a time
 CASE_WORKER_METRICS_PORT = int(os.getenv("CASE_WORKER_METRICS_PORT", "0") or 0)    # 0 = no metrics listener
 CASE_WORKER_STALE_SEC = int(os.getenv("CASE_WORKER_STALE_SEC", "180") or 180)      # health: worker considered gone
 
